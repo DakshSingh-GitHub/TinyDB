@@ -1,0 +1,69 @@
+cmake_minimum_required(VERSION 3.24)
+
+project(TinyDB VERSION 0.1.0 LANGUAGES CXX)
+
+include(CTest)
+
+option(TINYDB_ENABLE_SANITIZERS "Enable AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
+
+add_library(tinydb
+    src/version.cpp
+)
+add_library(tinydb::tinydb ALIAS tinydb)
+
+target_compile_features(tinydb PUBLIC cxx_std_20)
+target_include_directories(tinydb
+    PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+        $<INSTALL_INTERFACE:include>
+)
+
+function(tinydb_enable_warnings target)
+    if(MSVC)
+        target_compile_options(${target} PRIVATE /W4 /permissive-)
+    else()
+        target_compile_options(${target} PRIVATE
+            -Wall
+            -Wextra
+            -Wpedantic
+            -Wconversion
+            -Wshadow
+        )
+    endif()
+endfunction()
+
+function(tinydb_enable_sanitizers target)
+    if(NOT TINYDB_ENABLE_SANITIZERS)
+        return()
+    endif()
+
+    if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+        target_compile_options(${target} PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
+        target_link_options(${target} PRIVATE -fsanitize=address,undefined)
+    else()
+        message(WARNING "TINYDB_ENABLE_SANITIZERS is not supported by ${CMAKE_CXX_COMPILER_ID}")
+    endif()
+endfunction()
+
+tinydb_enable_warnings(tinydb)
+tinydb_enable_sanitizers(tinydb)
+
+add_executable(tinydb_cli main.cpp)
+target_link_libraries(tinydb_cli PRIVATE tinydb::tinydb)
+tinydb_enable_warnings(tinydb_cli)
+tinydb_enable_sanitizers(tinydb_cli)
+
+if(BUILD_TESTING)
+    include(FetchContent)
+
+    FetchContent_Declare(
+        googletest
+        GIT_REPOSITORY https://github.com/google/googletest.git
+        GIT_TAG v1.15.2
+        GIT_SHALLOW TRUE
+    )
+    set(gtest_force_shared_crt ON CACHE BOOL "" FORCE)
+    FetchContent_MakeAvailable(googletest)
+
+    add_subdirectory(tests)
+endif()
