@@ -55,6 +55,7 @@ public:
         const std::filesystem::path& db_path, Config cfg = {});
 
     [[nodiscard]] Result<QueryResult> execute(std::string_view sql);
+    [[nodiscard]] Result<std::string> explain(std::string_view sql) const;
     [[nodiscard]] Result<void> checkpoint();
 
     [[nodiscard]] DatabaseStats stats() const;

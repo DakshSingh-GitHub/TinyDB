@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <cctype>
 #include <filesystem>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <optional>
@@ -101,9 +102,131 @@ void print_table(const std::vector<std::string>& headers,
     print_border("└", "┴", "┘");
 }
 
-void print_query_result(const QueryResult& res)
+enum class OutputFormat { Table, Csv, Json };
+
+struct ReplOptions {
+    OutputFormat format{OutputFormat::Table};
+    bool show_timing{true};
+};
+
+std::string csv_escape(std::string_view field)
+{
+    const bool needs_quotes =
+        field.find_first_of(",\"\n\r") != std::string_view::npos;
+    if (!needs_quotes) {
+        return std::string(field);
+    }
+    std::string out = "\"";
+    for (char c : field) {
+        if (c == '"') {
+            out += "\"\"";
+        } else {
+            out.push_back(c);
+        }
+    }
+    out.push_back('"');
+    return out;
+}
+
+std::string json_escape(std::string_view s)
+{
+    std::string out = "\"";
+    for (char raw_c : s) {
+        const auto c = static_cast<unsigned char>(raw_c);
+        switch (c) {
+        case '"': out += "\\\""; break;
+        case '\\': out += "\\\\"; break;
+        case '\b': out += "\\b"; break;
+        case '\f': out += "\\f"; break;
+        case '\n': out += "\\n"; break;
+        case '\r': out += "\\r"; break;
+        case '\t': out += "\\t"; break;
+        default:
+            if (c < 0x20) {
+                std::ostringstream oss;
+                oss << "\\u00" << std::hex << std::setw(2) << std::setfill('0')
+                    << static_cast<int>(c);
+                out += oss.str();
+            } else {
+                out.push_back(static_cast<char>(c));
+            }
+            break;
+        }
+    }
+    out.push_back('"');
+    return out;
+}
+
+std::string sql_literal(const Value& v)
+{
+    if (is_null(v)) {
+        return "NULL";
+    }
+    switch (value_type(v)) {
+    case DataType::INT64:
+    case DataType::DOUBLE:
+    case DataType::BOOL:
+        return value_to_string(v);
+    case DataType::VARCHAR: {
+        const std::string& s = std::get<std::string>(v);
+        std::string out = "'";
+        for (char c : s) {
+            if (c == '\'') {
+                out += "''";
+            } else {
+                out.push_back(c);
+            }
+        }
+        out.push_back('\'');
+        return out;
+    }
+    case DataType::NULL_TYPE:
+        return "NULL";
+    }
+    return "NULL";
+}
+
+void print_query_result(const QueryResult& res, const ReplOptions& opts = {})
 {
     if (!res.columns.empty()) {
+        if (opts.format == OutputFormat::Csv) {
+            for (std::size_t c = 0; c < res.columns.size(); ++c) {
+                if (c > 0) std::cout << ',';
+                std::cout << csv_escape(res.columns[c]);
+            }
+            std::cout << '\n';
+            for (const auto& row : res.rows) {
+                for (std::size_t c = 0; c < row.size(); ++c) {
+                    if (c > 0) std::cout << ',';
+                    std::cout << csv_escape(value_to_string(row[c]));
+                }
+                std::cout << '\n';
+            }
+            return;
+        }
+
+        if (opts.format == OutputFormat::Json) {
+            std::cout << "[\n";
+            for (std::size_t r = 0; r < res.rows.size(); ++r) {
+                std::cout << "  {";
+                for (std::size_t c = 0; c < res.columns.size(); ++c) {
+                    if (c > 0) std::cout << ", ";
+                    std::cout << json_escape(res.columns[c]) << ": ";
+                    const Value& val = res.rows[r][c];
+                    if (is_null(val)) {
+                        std::cout << "null";
+                    } else if (value_type(val) == DataType::VARCHAR) {
+                        std::cout << json_escape(std::get<std::string>(val));
+                    } else {
+                        std::cout << value_to_string(val);
+                    }
+                }
+                std::cout << "}" << (r + 1 < res.rows.size() ? "," : "") << "\n";
+            }
+            std::cout << "]\n";
+            return;
+        }
+
         std::vector<std::vector<std::string>> cells;
         cells.reserve(res.rows.size());
         std::vector<bool> right_align(res.columns.size(), true);
@@ -122,12 +245,17 @@ void print_query_result(const QueryResult& res)
         }
 
         print_table(res.columns, cells, right_align);
-        std::cout << "(" << res.rows.size() << " row" << (res.rows.size() == 1 ? "" : "s")
-                  << (res.used_index ? ", index scan" : "") << ", "
-                  << format_duration(res.elapsed_ms) << ")\n";
+        if (opts.show_timing) {
+            std::cout << "(" << res.rows.size() << " row" << (res.rows.size() == 1 ? "" : "s")
+                      << (res.used_index ? ", index scan" : "") << ", "
+                      << format_duration(res.elapsed_ms) << ")\n";
+        }
     } else {
-        std::cout << (res.message.empty() ? "OK" : res.message) << " ("
-                  << format_duration(res.elapsed_ms) << ")\n";
+        std::cout << (res.message.empty() ? "OK" : res.message);
+        if (opts.show_timing) {
+            std::cout << " (" << format_duration(res.elapsed_ms) << ")";
+        }
+        std::cout << "\n";
     }
 }
 
@@ -305,6 +433,543 @@ bool handle_dot_command(Database& db, std::string_view raw_line)
     return true;
 }
 
+void print_slash_help()
+{
+    std::cout << "Slash-commands:\n"
+              << "  /clear (/cls)              Clear the terminal screen\n"
+              << "  /connect <path>            Connect or switch to another database file\n"
+              << "  /desc <table> (/describe)  Show columns, types, constraints, and indexes\n"
+              << "  /indexes [table] (/idx)    List B+ Tree indexes for one or all tables\n"
+              << "  /count [table]             Show row counts for one or all tables\n"
+              << "  /explain <sql>             Show Volcano execution plan without running SQL\n"
+              << "  /dump [table] [file.sql]   Export DDL + INSERT statements to stdout or file\n"
+              << "  /format <table|csv|json>   Set query result output format\n"
+              << "  /timing [on|off]           Toggle or show execution timing footer\n"
+              << "  /wal                       Show WAL LSNs and startup recovery statistics\n"
+              << "  /history [clear] (/hist)   Show or clear session SQL history\n"
+              << "  /run <file> (/source)      Execute SQL statements/commands from a file\n"
+              << "  /export <file.csv> <sql>   Export SELECT query results to CSV\n"
+              << "  /help (/?)                 Show slash-command help\n"
+              << "  /exit / /quit              Exit TinyDB cleanly\n";
+}
+
+std::string make_repl_prompt(const std::filesystem::path& db_path, bool in_transaction)
+{
+    std::string name = db_path.filename().string();
+    if (name.empty()) {
+        name = db_path.string();
+    }
+    return "tinydb (" + name + (in_transaction ? ")* > " : ") > ");
+}
+
+void remove_db_files(const std::filesystem::path& db_path)
+{
+    std::error_code ec;
+    std::filesystem::remove(db_path, ec);
+    std::filesystem::remove(std::filesystem::path(db_path.string() + ".wal"), ec);
+}
+
+void close_and_cleanup_if_empty(std::unique_ptr<Database>& db_ptr,
+                                const std::filesystem::path& db_path)
+{
+    if (!db_ptr) {
+        return;
+    }
+    const auto s = db_ptr->stats();
+    const bool is_empty = (s.table_count == 0 && s.num_pages <= 1);
+    db_ptr.reset();
+    if (is_empty) {
+        remove_db_files(db_path);
+    }
+}
+
+bool handle_slash_command(std::unique_ptr<Database>& db_ptr, std::filesystem::path& db_path,
+                          std::string_view raw_line, std::vector<std::string>& history,
+                          ReplOptions& opts, int run_depth = 0);
+
+bool run_sql_stream(std::unique_ptr<Database>& db_ptr, std::filesystem::path& db_path,
+                    std::istream& in, bool show_prompts, std::vector<std::string>& history,
+                    ReplOptions& opts, int run_depth)
+{
+    std::string buffer;
+    std::string line;
+    while (true) {
+        if (show_prompts) {
+            std::cout << (buffer.empty() ? make_repl_prompt(db_path, db_ptr->in_transaction())
+                                         : "   ...> ")
+                      << std::flush;
+        }
+        if (!std::getline(in, line)) {
+            if (show_prompts) {
+                std::cout << "\n";
+            }
+            break;
+        }
+
+        const std::string trimmed = trim(line);
+        if (buffer.empty() && trimmed.empty()) {
+            continue;
+        }
+
+        if (buffer.empty() && trimmed[0] == '.') {
+            if (!handle_dot_command(*db_ptr, trimmed)) {
+                return false;
+            }
+            continue;
+        }
+
+        if (buffer.empty() && trimmed[0] == '/') {
+            if (!handle_slash_command(db_ptr, db_path, trimmed, history, opts, run_depth)) {
+                return false;
+            }
+            continue;
+        }
+
+        if (!buffer.empty()) {
+            buffer.push_back('\n');
+        }
+        buffer += line;
+
+        if (!has_statement_terminator(buffer)) {
+            continue;
+        }
+
+        history.push_back(trim(buffer));
+        auto res = db_ptr->execute(buffer);
+        buffer.clear();
+        if (!res) {
+            std::cerr << "Error [" << error_code_to_string(res.error().code)
+                      << "]: " << res.error().message << "\n";
+        } else {
+            print_query_result(*res, opts);
+        }
+    }
+    return true;
+}
+
+bool handle_slash_command(std::unique_ptr<Database>& db_ptr, std::filesystem::path& db_path,
+                          std::string_view raw_line, std::vector<std::string>& history,
+                          ReplOptions& opts, int run_depth)
+{
+    Database& db = *db_ptr;
+    std::istringstream iss{std::string(raw_line)};
+    std::string cmd;
+    iss >> cmd;
+    for (char& c : cmd) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+
+    if (cmd == "/exit" || cmd == "/quit") {
+        return false;
+    }
+    if (cmd == "/help" || cmd == "/?") {
+        print_slash_help();
+        return true;
+    }
+    if (cmd == "/clear" || cmd == "/cls") {
+        std::cout << "\x1b[2J\x1b[H" << std::flush;
+        return true;
+    }
+    if (cmd == "/connect") {
+        std::string target;
+        std::getline(iss, target);
+        target = trim(target);
+        if (target.size() >= 2 &&
+            ((target.front() == '"' && target.back() == '"') ||
+             (target.front() == '\'' && target.back() == '\''))) {
+            target = target.substr(1, target.size() - 2);
+        }
+        if (target.empty()) {
+            std::cerr << "Usage: /connect <path_to_db>\n";
+            return true;
+        }
+        if (db.in_transaction()) {
+            std::cerr << "Error: Active transaction in progress. COMMIT or ROLLBACK before "
+                         "switching databases.\n";
+            return true;
+        }
+
+        const std::filesystem::path next_path(target);
+        std::error_code ec;
+        const auto cur_norm = std::filesystem::weakly_canonical(db_path, ec);
+        const auto next_norm = std::filesystem::weakly_canonical(next_path, ec);
+        if (!ec && cur_norm == next_norm) {
+            std::cout << "Already connected to " << db_path.string() << "\n";
+            return true;
+        }
+
+        const auto cur_stats = db_ptr->stats();
+        const bool cur_was_empty = (cur_stats.table_count == 0 && cur_stats.num_pages <= 1);
+        const std::filesystem::path prev_path = db_path;
+
+        (void)db_ptr->checkpoint();
+        db_ptr.reset();
+        auto next_db = Database::open(next_path);
+        if (!next_db) {
+            std::cerr << "Failed to open '" << next_path.string() << "' ["
+                      << error_code_to_string(next_db.error().code)
+                      << "]: " << next_db.error().message << "\n";
+            auto restore = Database::open(prev_path);
+            if (!restore) {
+                std::cerr << "Fatal: Could not reopen previous database '" << prev_path.string()
+                          << "'\n";
+                return false;
+            }
+            db_ptr = std::move(*restore);
+            return true;
+        }
+        if (cur_was_empty) {
+            remove_db_files(prev_path);
+        }
+        db_ptr = std::move(*next_db);
+        db_path = next_path;
+        std::cout << "Connected to " << db_path.string() << "\n";
+        return true;
+    }
+    if (cmd == "/history" || cmd == "/hist") {
+        std::string sub;
+        iss >> sub;
+        for (char& c : sub) {
+            c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        }
+        if (sub == "clear") {
+            history.clear();
+            std::cout << "Session history cleared.\n";
+            return true;
+        }
+        if (history.empty()) {
+            std::cout << "(no history)\n";
+            return true;
+        }
+        for (std::size_t i = 0; i < history.size(); ++i) {
+            std::cout << std::setw(4) << (i + 1) << "  " << history[i] << "\n";
+        }
+        return true;
+    }
+    if (cmd == "/desc" || cmd == "/describe") {
+        std::string target;
+        iss >> target;
+        if (target.empty()) {
+            std::cerr << "Usage: /desc <table>\n";
+            return true;
+        }
+        auto schema = db.table_schema(target);
+        if (!schema) {
+            std::cerr << "Error: Table '" << target << "' not found\n";
+            return true;
+        }
+        std::vector<std::vector<std::string>> rows;
+        rows.reserve(schema->columns.size());
+        for (const auto& c : schema->columns) {
+            std::string key_info;
+            if (c.primary_key) {
+                key_info = "PRIMARY KEY";
+            } else if (const auto idx_it = std::find_if(
+                           schema->indexes.begin(), schema->indexes.end(),
+                           [&](const IndexInfo& idx) { return idx.column_name == c.name; });
+                       idx_it != schema->indexes.end()) {
+                key_info = idx_it->is_unique ? "UNIQUE INDEX" : "INDEX";
+            }
+            rows.push_back({c.name, std::string(data_type_to_string(c.type)),
+                            c.nullable ? "YES" : "NO", key_info});
+        }
+        print_table({"column", "type", "nullable", "key"}, rows, {false, false, false, false});
+        return true;
+    }
+    if (cmd == "/indexes" || cmd == "/idx") {
+        std::string target;
+        iss >> target;
+        std::vector<std::string> tables;
+        if (!target.empty()) {
+            if (!db.table_schema(target)) {
+                std::cerr << "Error: Table '" << target << "' not found\n";
+                return true;
+            }
+            tables.push_back(target);
+        } else {
+            tables = db.list_tables();
+        }
+        std::vector<std::vector<std::string>> rows;
+        for (const auto& tname : tables) {
+            if (auto schema = db.table_schema(tname)) {
+                for (const auto& idx : schema->indexes) {
+                    rows.push_back({idx.name, idx.table_name, idx.column_name,
+                                    std::string(data_type_to_string(idx.key_type)),
+                                    idx.is_unique ? "yes" : "no",
+                                    std::to_string(idx.root_page_id)});
+                }
+            }
+        }
+        if (rows.empty()) {
+            std::cout << "(no indexes)\n";
+        } else {
+            print_table({"index", "table", "column", "type", "unique", "root_page"}, rows,
+                        {false, false, false, false, false, true});
+        }
+        return true;
+    }
+    if (cmd == "/run" || cmd == "/source") {
+        std::string file_path;
+        iss >> file_path;
+        if (file_path.empty()) {
+            std::cerr << "Usage: /run <path_to_sql_file>\n";
+            return true;
+        }
+        if (run_depth >= 8) {
+            std::cerr << "Error: Maximum /run include depth (8) exceeded\n";
+            return true;
+        }
+        std::ifstream fin(file_path);
+        if (!fin) {
+            std::cerr << "Error: Could not open script file '" << file_path << "'\n";
+            return true;
+        }
+        return run_sql_stream(db_ptr, db_path, fin, false, history, opts, run_depth + 1);
+    }
+    if (cmd == "/explain") {
+        std::string sql;
+        std::getline(iss, sql);
+        sql = trim(sql);
+        if (sql.empty()) {
+            std::cerr << "Usage: /explain <sql>\n";
+            return true;
+        }
+        auto plan = db.explain(sql);
+        if (!plan) {
+            std::cerr << "Error [" << error_code_to_string(plan.error().code)
+                      << "]: " << plan.error().message << "\n";
+            return true;
+        }
+        std::cout << *plan << "\n";
+        return true;
+    }
+    if (cmd == "/count") {
+        std::string target;
+        iss >> target;
+        std::vector<std::string> tables;
+        if (!target.empty()) {
+            if (!db.table_schema(target)) {
+                std::cerr << "Error: Table '" << target << "' not found\n";
+                return true;
+            }
+            tables.push_back(target);
+        } else {
+            tables = db.list_tables();
+        }
+        if (tables.empty()) {
+            std::cout << "(no tables)\n";
+            return true;
+        }
+        std::vector<std::vector<std::string>> rows;
+        rows.reserve(tables.size());
+        for (const auto& tname : tables) {
+            auto res = db.execute("SELECT * FROM " + tname + ";");
+            if (!res) {
+                std::cerr << "Error [" << error_code_to_string(res.error().code)
+                          << "]: " << res.error().message << "\n";
+                return true;
+            }
+            rows.push_back({tname, std::to_string(res->rows.size())});
+        }
+        print_table({"table", "rows"}, rows, {false, true});
+        return true;
+    }
+    if (cmd == "/format") {
+        std::string arg;
+        iss >> arg;
+        for (char& c : arg) {
+            c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        }
+        if (arg.empty()) {
+            const char* cur = opts.format == OutputFormat::Table ? "table"
+                              : opts.format == OutputFormat::Csv ? "csv"
+                                                                 : "json";
+            std::cout << "Current format: " << cur << "\n";
+            return true;
+        }
+        if (arg == "table") {
+            opts.format = OutputFormat::Table;
+        } else if (arg == "csv") {
+            opts.format = OutputFormat::Csv;
+        } else if (arg == "json") {
+            opts.format = OutputFormat::Json;
+        } else {
+            std::cerr << "Usage: /format <table|csv|json>\n";
+            return true;
+        }
+        std::cout << "Output format set to " << arg << ".\n";
+        return true;
+    }
+    if (cmd == "/timing") {
+        std::string arg;
+        iss >> arg;
+        for (char& c : arg) {
+            c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        }
+        if (arg.empty()) {
+            std::cout << "Timing is " << (opts.show_timing ? "on" : "off") << ".\n";
+            return true;
+        }
+        if (arg == "on") {
+            opts.show_timing = true;
+        } else if (arg == "off") {
+            opts.show_timing = false;
+        } else {
+            std::cerr << "Usage: /timing [on|off]\n";
+            return true;
+        }
+        std::cout << "Timing set to " << arg << ".\n";
+        return true;
+    }
+    if (cmd == "/wal") {
+        const auto s = db.stats();
+        const auto* wal = db.wal_manager();
+        const LSN next_lsn = wal != nullptr ? wal->next_lsn() : INVALID_LSN;
+        const LSN flushed_lsn = wal != nullptr ? wal->flushed_lsn() : INVALID_LSN;
+        print_table(
+            {"metric", "value"},
+            {
+                {"wal_bytes", std::to_string(s.wal_bytes)},
+                {"next_lsn", std::to_string(next_lsn)},
+                {"flushed_lsn", std::to_string(flushed_lsn)},
+                {"recovery_records_scanned", std::to_string(s.last_recovery.records_scanned)},
+                {"recovery_redone_ops", std::to_string(s.last_recovery.redone_ops)},
+                {"recovery_undone_ops", std::to_string(s.last_recovery.undone_ops)},
+                {"recovery_committed_txns", std::to_string(s.last_recovery.committed_txns)},
+                {"recovery_aborted_txns", std::to_string(s.last_recovery.aborted_txns)},
+            },
+            {false, true});
+        return true;
+    }
+    if (cmd == "/dump") {
+        std::string arg1;
+        std::string arg2;
+        iss >> arg1 >> arg2;
+
+        std::string target_table;
+        std::string out_path;
+        if (!arg1.empty() && !arg2.empty()) {
+            target_table = arg1;
+            out_path = arg2;
+        } else if (!arg1.empty()) {
+            if (arg1.find('.') != std::string::npos || arg1.find('/') != std::string::npos) {
+                out_path = arg1;
+            } else {
+                target_table = arg1;
+            }
+        }
+
+        std::vector<std::string> tables;
+        if (!target_table.empty()) {
+            if (!db.table_schema(target_table)) {
+                std::cerr << "Error: Table '" << target_table << "' not found\n";
+                return true;
+            }
+            tables.push_back(target_table);
+        } else {
+            tables = db.list_tables();
+        }
+
+        std::ostringstream dump_sql;
+        for (const auto& tname : tables) {
+            auto schema = db.table_schema(tname);
+            if (!schema) {
+                continue;
+            }
+            dump_sql << "CREATE TABLE " << schema->name << " (\n";
+            for (std::size_t i = 0; i < schema->columns.size(); ++i) {
+                const auto& c = schema->columns[i];
+                dump_sql << "  " << c.name << " " << data_type_to_string(c.type);
+                if (c.primary_key) {
+                    dump_sql << " PRIMARY KEY";
+                } else if (!c.nullable) {
+                    dump_sql << " NOT NULL";
+                }
+                dump_sql << (i + 1 < schema->columns.size() ? "," : "") << "\n";
+            }
+            dump_sql << ");\n";
+            for (const auto& idx : schema->indexes) {
+                if (idx.name.rfind("__pk_", 0) == 0) {
+                    continue;
+                }
+                dump_sql << "CREATE " << (idx.is_unique ? "UNIQUE " : "") << "INDEX " << idx.name
+                         << " ON " << idx.table_name << " (" << idx.column_name << ");\n";
+            }
+            auto res = db.execute("SELECT * FROM " + tname + ";");
+            if (!res) {
+                std::cerr << "Error [" << error_code_to_string(res.error().code)
+                          << "]: " << res.error().message << "\n";
+                return true;
+            }
+            for (const auto& row : res->rows) {
+                dump_sql << "INSERT INTO " << tname << " VALUES (";
+                for (std::size_t c = 0; c < row.size(); ++c) {
+                    if (c > 0) dump_sql << ", ";
+                    dump_sql << sql_literal(row[c]);
+                }
+                dump_sql << ");\n";
+            }
+            dump_sql << "\n";
+        }
+
+        if (out_path.empty()) {
+            std::cout << dump_sql.str();
+        } else {
+            std::ofstream fout(out_path);
+            if (!fout) {
+                std::cerr << "Error: Could not open '" << out_path << "' for writing\n";
+                return true;
+            }
+            fout << dump_sql.str();
+            std::cout << "Dumped " << tables.size() << " table(s) to " << out_path << "\n";
+        }
+        return true;
+    }
+    if (cmd == "/export") {
+        std::string out_path;
+        iss >> out_path;
+        std::string sql;
+        std::getline(iss, sql);
+        sql = trim(sql);
+        if (out_path.empty() || sql.empty()) {
+            std::cerr << "Usage: /export <output.csv> <SELECT ...;>\n";
+            return true;
+        }
+        auto res = db.execute(sql);
+        if (!res) {
+            std::cerr << "Error [" << error_code_to_string(res.error().code)
+                      << "]: " << res.error().message << "\n";
+            return true;
+        }
+        if (res->columns.empty()) {
+            std::cerr << "Error: /export requires a query that returns rows (e.g. SELECT)\n";
+            return true;
+        }
+        std::ofstream fout(out_path);
+        if (!fout) {
+            std::cerr << "Error: Could not open '" << out_path << "' for writing\n";
+            return true;
+        }
+        for (std::size_t c = 0; c < res->columns.size(); ++c) {
+            if (c > 0) fout << ',';
+            fout << csv_escape(res->columns[c]);
+        }
+        fout << '\n';
+        for (const auto& row : res->rows) {
+            for (std::size_t c = 0; c < row.size(); ++c) {
+                if (c > 0) fout << ',';
+                fout << csv_escape(value_to_string(row[c]));
+            }
+            fout << '\n';
+        }
+        std::cout << "Exported " << res->rows.size() << " row(s) to " << out_path << "\n";
+        return true;
+    }
+
+    std::cerr << "Unknown slash-command: " << cmd << " (try /help)\n";
+    return true;
+}
+
 bool is_interactive_tty()
 {
 #if !defined(_WIN32)
@@ -466,7 +1131,7 @@ std::optional<std::string> read_interactive_statement(std::string_view first_pro
         if (ch == '\r' || ch == '\n') {
             if (lines.size() == 1) {
                 const std::string t = trim(lines[0]);
-                if (t.empty() || t[0] == '.') {
+                if (t.empty() || t[0] == '.' || t[0] == '/') {
                     move_to_end_and_newline();
                     return lines[0];
                 }
@@ -641,28 +1306,32 @@ int main(int argc, char* argv[])
                   << "]: " << db_res.error().message << "\n";
         return 1;
     }
-    auto& db = **db_res;
+    std::unique_ptr<Database> db_ptr = std::move(*db_res);
 
     // One-shot execution mode
     if (exec_sql.has_value()) {
-        auto res = db.execute(*exec_sql);
+        auto res = db_ptr->execute(*exec_sql);
         if (!res) {
             std::cerr << "Error [" << error_code_to_string(res.error().code)
                       << "]: " << res.error().message << "\n";
             return 1;
         }
         print_query_result(*res);
+        close_and_cleanup_if_empty(db_ptr, db_path);
         return 0;
     }
 
     // Interactive REPL mode
     std::cout << "TinyDB " << tinydb::version() << " (" << db_path.string() << ")\n"
-              << "Enter SQL terminated by ';', or '.help' for commands.\n";
+              << "Enter SQL terminated by ';', '.help' for dot-commands, or '/help' for slash-commands.\n";
+
+    std::vector<std::string> history;
+    ReplOptions opts;
 
     if (is_interactive_tty()) {
 #if !defined(_WIN32)
         while (true) {
-            const std::string_view prompt = db.in_transaction() ? "tinydb*> " : "tinydb> ";
+            const std::string prompt = make_repl_prompt(db_path, db_ptr->in_transaction());
             auto input = read_interactive_statement(prompt);
             if (!input.has_value()) {
                 break;
@@ -672,64 +1341,33 @@ int main(int argc, char* argv[])
                 continue;
             }
             if (trimmed[0] == '.') {
-                if (!handle_dot_command(db, trimmed)) {
+                if (!handle_dot_command(*db_ptr, trimmed)) {
                     break;
                 }
                 continue;
             }
-            auto res = db.execute(*input);
+            if (trimmed[0] == '/') {
+                if (!handle_slash_command(db_ptr, db_path, trimmed, history, opts)) {
+                    break;
+                }
+                continue;
+            }
+            history.push_back(trimmed);
+            auto res = db_ptr->execute(*input);
             if (!res) {
                 std::cerr << "Error [" << error_code_to_string(res.error().code)
                           << "]: " << res.error().message << "\n";
             } else {
-                print_query_result(*res);
+                print_query_result(*res, opts);
             }
         }
+        close_and_cleanup_if_empty(db_ptr, db_path);
         return 0;
 #endif
     }
 
-    std::string buffer;
-    std::string line;
-    while (true) {
-        std::cout << (buffer.empty() ? (db.in_transaction() ? "tinydb*> " : "tinydb> ")
-                                     : "   ...> ")
-                  << std::flush;
-        if (!std::getline(std::cin, line)) {
-            std::cout << "\n";
-            break;
-        }
-
-        const std::string trimmed = trim(line);
-        if (buffer.empty() && trimmed.empty()) {
-            continue;
-        }
-
-        if (buffer.empty() && trimmed[0] == '.') {
-            if (!handle_dot_command(db, trimmed)) {
-                break;
-            }
-            continue;
-        }
-
-        if (!buffer.empty()) {
-            buffer.push_back('\n');
-        }
-        buffer += line;
-
-        if (!has_statement_terminator(buffer)) {
-            continue;
-        }
-
-        auto res = db.execute(buffer);
-        buffer.clear();
-        if (!res) {
-            std::cerr << "Error [" << error_code_to_string(res.error().code)
-                      << "]: " << res.error().message << "\n";
-        } else {
-            print_query_result(*res);
-        }
-    }
+    run_sql_stream(db_ptr, db_path, std::cin, true, history, opts, 0);
+    close_and_cleanup_if_empty(db_ptr, db_path);
 
     return 0;
 }

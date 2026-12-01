@@ -82,8 +82,8 @@ Launch without `--exec` to enter the interactive SQL shell:
 ```
 
 - **Prompts**:
-  - `tinydb> ` — Ready for a new SQL statement or dot-command.
-  - `tinydb*> ` — Inside an active explicit transaction (`BEGIN;`).
+  - `tinydb (<db>) > ` — Ready for a new SQL statement or dot/slash-command (shows the active database filename, e.g. `tinydb (mydata.db) > `).
+  - `tinydb (<db>)* > ` — Inside an active explicit transaction (`BEGIN;`).
   - `   ...> ` — Multi-line SQL continuation (waiting for `;`).
 - Terminate SQL statements with `;`. Multi-line SQL statements are supported.
 - On clean exit (`.exit`, `.quit`, or `EOF` / `Ctrl+D`), TinyDB flushes dirty pages and checkpoints the Write-Ahead Log (WAL).
@@ -108,9 +108,11 @@ Redirect a `.sql` file (which may contain both SQL statements and dot-commands) 
 
 ---
 
-## 3. Interactive REPL Dot-Commands
+## 3. Interactive REPL Dot-Commands & Slash-Commands
 
-Dot-commands must start with `.` at the beginning of a line (outside an unfinished multi-line SQL statement) and do **not** end with `;`.
+Dot-commands (`.`) and slash-commands (`/`) must start at the beginning of a line (outside an unfinished multi-line SQL statement) and do **not** end with `;`.
+
+### Dot-Commands (`.`)
 
 | Command | Arguments | Description |
 | :--- | :--- | :--- |
@@ -121,25 +123,58 @@ Dot-commands must start with `.` at the beginning of a line (outside an unfinish
 | `.help` | None | Display the REPL dot-command summary. |
 | `.exit` / `.quit` | None | Cleanly checkpoint and exit the REPL. |
 
+### Slash-Commands (`/`)
+
+| Command | Aliases | Arguments | Description |
+| :--- | :--- | :--- | :--- |
+| `/clear` | `/cls` | None | Clear the terminal screen. |
+| `/connect` | — | `<path>` | Open or switch to another database file mid-session (checkpoints the current DB first). |
+| `/desc` | `/describe` | `<table>` | Display a formatted table of columns, types, nullability, and keys/indexes. |
+| `/indexes` | `/idx` | `[table]` | List all B+ Tree indexes (index name, table, column, type, uniqueness, root page). |
+| `/count` | — | `[table]` | Show row counts for one table or all tables. |
+| `/explain` | — | `<sql>` | Show the Volcano execution plan (`IndexScan` vs `SeqScan`, `Filter`, `Sort`, `Limit`) without executing the SQL. |
+| `/dump` | — | `[table] [file.sql]` | Export `CREATE TABLE`, `CREATE INDEX`, and `INSERT INTO ...` SQL statements to stdout or a `.sql` file. |
+| `/format` | — | `<table\|csv\|json>` | Switch query result output format between Unicode `table` (default), `csv`, and `json`. |
+| `/timing` | — | `[on\|off]` | Toggle or display per-query execution timing and summary footers. |
+| `/wal` | — | None | Display WAL LSNs (`next_lsn`, `flushed_lsn`, `wal_bytes`) and startup recovery statistics. |
+| `/history` | `/hist` | `[clear]` | Show numbered SQL statements executed in the current session, or clear them with `clear`. |
+| `/run` | `/source` | `<file.sql>` | Execute SQL statements and commands from a `.sql` script file inside the REPL. |
+| `/export` | — | `<file.csv> <sql>` | Execute a `SELECT` query and export the result rows to an RFC-4180 CSV file. |
+| `/help` | `/?` | None | Display the slash-command summary. |
+| `/exit` | `/quit` | None | Cleanly checkpoint and exit the REPL. |
+
 ---
 
 ## 4. Commands & Snippets at the `tinydb>` Prompt
 
 Once you start the executable (`./build/release/tinydb` or `./build/release/tinydb --db mydata.db`) and see the `tinydb> ` prompt, you can enter any of the following dot-commands or SQL snippets directly.
 
-### Session & Inspection Dot-Commands
+### Session & Inspection Commands (`.` and `/`)
 
 ```text
 tinydb> .help
+tinydb> /help
+tinydb> /clear
+tinydb> /connect examples/abc.db
 tinydb> .tables
-tinydb> .schema
+tinydb> /desc users
+tinydb> /indexes
+tinydb> /count
+tinydb> /explain SELECT * FROM users WHERE id = 1;
+tinydb> /format json
+tinydb> /timing off
+tinydb> /wal
+tinydb> /dump users backup_users.sql
 tinydb> .schema users
+tinydb> /history
+tinydb> /run examples/sample.sql
+tinydb> /export users.csv SELECT id, name, score FROM users ORDER BY id ASC;
 tinydb> .stats
 tinydb> .checkpoint
 tinydb> .exit
 ```
 
-*(You can also use `.quit` instead of `.exit`.)*
+*(You can also use `.quit`, `/exit`, or `/quit`.)*
 
 ### Creating Tables & Indexes (DDL)
 

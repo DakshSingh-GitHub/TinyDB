@@ -151,6 +151,29 @@ Result<QueryResult> Database::execute(std::string_view sql)
     return last_result;
 }
 
+Result<std::string> Database::explain(std::string_view sql) const
+{
+    auto stmts = query::Parser::parse_sql(sql);
+    if (!stmts) {
+        return std::unexpected(stmts.error());
+    }
+    if (stmts->empty()) {
+        return make_error(ErrorCode::InvalidArgument, "No SQL statement to explain");
+    }
+    std::string out;
+    for (std::size_t i = 0; i < stmts->size(); ++i) {
+        auto plan = query_engine_->explain_statement((*stmts)[i]);
+        if (!plan) {
+            return std::unexpected(plan.error());
+        }
+        if (i > 0) {
+            out.push_back('\n');
+        }
+        out += *plan;
+    }
+    return out;
+}
+
 Result<void> Database::checkpoint()
 {
     return txn_manager_->checkpoint();

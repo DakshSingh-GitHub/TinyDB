@@ -245,6 +245,7 @@ public:
 
     [[nodiscard]] Result<QueryResult> execute_statement(const Statement& stmt,
                                                         transaction::Transaction* txn);
+    [[nodiscard]] Result<std::string> explain_statement(const Statement& stmt) const;
 
 private:
     [[nodiscard]] Result<QueryResult> exec_create_table(const CreateTableStmt& stmt,

@@ -1273,6 +1273,84 @@ Result<QueryResult> QueryEngine::execute_statement(const Statement& stmt,
                       "Transaction control statements must be handled by Database");
 }
 
+Result<std::string> QueryEngine::explain_statement(const Statement& stmt) const
+{
+    auto format_scan = [&](const TableInfo* table, const Expr* where_clause) -> std::string {
+        std::string out;
+        if (auto plan = extract_index_plan(table, where_clause); plan.has_value()) {
+            out += "IndexScan(" + table->name + " via " + plan->index.name + " on " +
+                   plan->index.column_name;
+            if (plan->low.has_value() || plan->high.has_value()) {
+                out += ", range=";
+                out += plan->low_inclusive ? "[" : "(";
+                out += plan->low.has_value() ? value_to_string(*plan->low) : "-inf";
+                out += ", ";
+                out += plan->high.has_value() ? value_to_string(*plan->high) : "+inf";
+                out += plan->high_inclusive ? "]" : ")";
+            }
+            out += ")";
+        } else {
+            out += "SeqScan(" + table->name + ")";
+        }
+        if (where_clause != nullptr) {
+            out = "Filter -> " + out;
+        }
+        return out;
+    };
+
+    if (const auto* s = std::get_if<SelectStmt>(&stmt)) {
+        const TableInfo* table = catalog_->get_table(s->table_name);
+        if (table == nullptr) {
+            return make_error(ErrorCode::SemanticError, "Table not found: " + s->table_name);
+        }
+        std::string plan = format_scan(table, s->where_clause.get());
+        if (!s->order_by.empty()) {
+            plan = "Sort -> " + plan;
+        }
+        if (s->limit.has_value()) {
+            plan = "Limit(" + std::to_string(*s->limit) + ") -> " + plan;
+        }
+        return "Project -> " + plan;
+    }
+    if (const auto* s = std::get_if<UpdateStmt>(&stmt)) {
+        const TableInfo* table = catalog_->get_table(s->table_name);
+        if (table == nullptr) {
+            return make_error(ErrorCode::SemanticError, "Table not found: " + s->table_name);
+        }
+        return "Update(" + s->table_name + ") -> " + format_scan(table, s->where_clause.get());
+    }
+    if (const auto* s = std::get_if<DeleteStmt>(&stmt)) {
+        const TableInfo* table = catalog_->get_table(s->table_name);
+        if (table == nullptr) {
+            return make_error(ErrorCode::SemanticError, "Table not found: " + s->table_name);
+        }
+        return "Delete(" + s->table_name + ") -> " + format_scan(table, s->where_clause.get());
+    }
+    if (const auto* s = std::get_if<InsertStmt>(&stmt)) {
+        return "Insert(" + s->table_name + ", rows=" + std::to_string(s->rows.size()) + ")";
+    }
+    if (const auto* s = std::get_if<CreateTableStmt>(&stmt)) {
+        return "DDL CreateTable(" + s->table_name + ")";
+    }
+    if (const auto* s = std::get_if<DropTableStmt>(&stmt)) {
+        return "DDL DropTable(" + s->table_name + ")";
+    }
+    if (const auto* s = std::get_if<CreateIndexStmt>(&stmt)) {
+        return "DDL CreateIndex(" + s->index_name + " on " + s->table_name + "." +
+               s->column_name + ")";
+    }
+    if (std::holds_alternative<BeginStmt>(stmt)) {
+        return "TCL BeginTransaction";
+    }
+    if (std::holds_alternative<CommitStmt>(stmt)) {
+        return "TCL CommitTransaction";
+    }
+    if (std::holds_alternative<RollbackStmt>(stmt)) {
+        return "TCL RollbackTransaction";
+    }
+    return make_error(ErrorCode::InvalidArgument, "Unsupported statement in EXPLAIN");
+}
+
 Result<QueryResult> QueryEngine::exec_create_table(const CreateTableStmt& stmt,
                                                    transaction::Transaction* txn)
 {
