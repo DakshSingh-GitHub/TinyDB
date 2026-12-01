@@ -294,12 +294,28 @@ void print_cli_help()
 void print_repl_help()
 {
     std::cout << "Dot-commands:\n"
-              << "  .tables           List all tables in the database\n"
-              << "  .schema [table]   Show DDL schema for one table or all tables\n"
-              << "  .checkpoint       Flush dirty pages and checkpoint WAL\n"
-              << "  .stats            Display storage and buffer pool statistics\n"
-              << "  .help             Show this help message\n"
-              << "  .exit / .quit     Exit TinyDB cleanly\n\n"
+              << "  .tables                    List all tables in the database\n"
+              << "  .schema [table]            Show DDL schema for one table or all tables\n"
+              << "  .checkpoint                Flush dirty pages and checkpoint WAL\n"
+              << "  .stats                     Display storage and buffer pool statistics\n"
+              << "  .help                      Show this help message\n"
+              << "  .exit / .quit              Exit TinyDB cleanly\n\n"
+              << "Slash-commands:\n"
+              << "  /clear (/cls)              Clear the terminal screen\n"
+              << "  /connect <path>            Connect or switch to another database file\n"
+              << "  /desc <table> (/describe)  Show columns, types, constraints, and indexes\n"
+              << "  /indexes [table] (/idx)    List B+ Tree indexes for one or all tables\n"
+              << "  /count [table]             Show row counts for one or all tables\n"
+              << "  /explain <sql>             Show Volcano execution plan without running SQL\n"
+              << "  /dump [table] [file.sql]   Export DDL + INSERT statements to stdout or file\n"
+              << "  /format <table|csv|json>   Set query result output format\n"
+              << "  /timing [on|off]           Toggle or show execution timing footer\n"
+              << "  /wal                       Show WAL LSNs and startup recovery statistics\n"
+              << "  /history [clear] (/hist)   Show or clear session SQL history\n"
+              << "  /run <file> (/source)      Execute SQL statements/commands from a file\n"
+              << "  /export <file.csv> <sql>   Export SELECT query results to CSV\n"
+              << "  /help (/?)                 Show this help message\n"
+              << "  /exit / /quit              Exit TinyDB cleanly\n\n"
               << "Terminate SQL statements with ';'. Multi-line SQL is supported.\n";
 }
 
@@ -433,26 +449,6 @@ bool handle_dot_command(Database& db, std::string_view raw_line)
     return true;
 }
 
-void print_slash_help()
-{
-    std::cout << "Slash-commands:\n"
-              << "  /clear (/cls)              Clear the terminal screen\n"
-              << "  /connect <path>            Connect or switch to another database file\n"
-              << "  /desc <table> (/describe)  Show columns, types, constraints, and indexes\n"
-              << "  /indexes [table] (/idx)    List B+ Tree indexes for one or all tables\n"
-              << "  /count [table]             Show row counts for one or all tables\n"
-              << "  /explain <sql>             Show Volcano execution plan without running SQL\n"
-              << "  /dump [table] [file.sql]   Export DDL + INSERT statements to stdout or file\n"
-              << "  /format <table|csv|json>   Set query result output format\n"
-              << "  /timing [on|off]           Toggle or show execution timing footer\n"
-              << "  /wal                       Show WAL LSNs and startup recovery statistics\n"
-              << "  /history [clear] (/hist)   Show or clear session SQL history\n"
-              << "  /run <file> (/source)      Execute SQL statements/commands from a file\n"
-              << "  /export <file.csv> <sql>   Export SELECT query results to CSV\n"
-              << "  /help (/?)                 Show slash-command help\n"
-              << "  /exit / /quit              Exit TinyDB cleanly\n";
-}
-
 std::string make_repl_prompt(const std::filesystem::path& db_path, bool in_transaction)
 {
     std::string name = db_path.filename().string();
@@ -563,7 +559,7 @@ bool handle_slash_command(std::unique_ptr<Database>& db_ptr, std::filesystem::pa
         return false;
     }
     if (cmd == "/help" || cmd == "/?") {
-        print_slash_help();
+        print_repl_help();
         return true;
     }
     if (cmd == "/clear" || cmd == "/cls") {
