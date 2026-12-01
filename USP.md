@@ -1,6 +1,6 @@
 # TinyDB — Unique Selling Points (USPs)
 
-TinyDB is a standalone, embedded, ACID-compliant relational database engine written completely from scratch in **C++23** with zero external runtime dependencies. Below are the core engineering and product USPs grounded directly in the codebase.
+TinyDB is a standalone, embedded, transactional relational database engine written completely from scratch in **C++23** with zero external runtime dependencies. It provides atomic, consistent, and durable transactions (via WAL and ARIES-style crash recovery) under a single-active-transaction embedded model. Below are the core engineering and product USPs grounded directly in the codebase.
 
 ---
 
@@ -31,9 +31,9 @@ TinyDB is a standalone, embedded, ACID-compliant relational database engine writ
 
 ---
 
-## 5. Disk-Backed B+ Tree Indexes with Composite Keys & Range Scans
-- **Multi-type persistent keys**: Supports `INT64`, `DOUBLE`, and `VARCHAR` keys on disk-backed internal and doubly-linked leaf pages (`include/tinydb/index/bplus_tree.hpp`).
-- **Unique & non-unique indexes**: Enforces `PRIMARY KEY` / `UNIQUE INDEX` uniqueness and handles duplicate keys cleanly using `(key, RID)` `CompositeKey` ordering.
+## 5. Disk-Backed B+ Tree Indexes with Unique/Non-Unique Keys & Range Scans
+- **Multi-type persistent keys**: Supports single-column `INT64`, `DOUBLE`, and `VARCHAR` keys on disk-backed internal and doubly-linked leaf pages (`include/tinydb/index/bplus_tree.hpp`).
+- **Unique & non-unique indexes**: Enforces `PRIMARY KEY` / `UNIQUE INDEX` uniqueness and supports duplicate keys in non-unique indexes via internal `(key, RID)` tie-breaking order.
 - **Full dynamic maintenance & range scans**: Supports recursive splits, underflow borrowing/merges, and inclusive/exclusive `RangeIterator` scans (`=`, `<`, `<=`, `>`, `>=`).
 
 ---
