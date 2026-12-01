@@ -138,6 +138,63 @@ index::BPlusTree open_index_tree(ExecutionContext ctx, TableInfo* table, std::si
                             ctx.txn_manager, std::move(on_root));
 }
 
+Result<std::optional<RID>> resolve_forwarded_rid(ExecutionContext ctx, RID rid)
+{
+    constexpr int kMaxForwardHops = 64;
+    for (int hop = 0; hop < kMaxForwardHops; ++hop) {
+        auto guard = ctx.buffer_pool->fetch_page_read(rid.page_id);
+        if (!guard) {
+            return std::unexpected(guard.error());
+        }
+        storage::ConstSlottedPage sp(guard->data());
+        if (sp.is_slot_deleted(rid.slot_id)) {
+            return std::optional<RID>{std::nullopt};
+        }
+        if (!sp.is_slot_forwarded(rid.slot_id)) {
+            return std::optional<RID>{rid};
+        }
+        auto next_rid = sp.forwarded_rid(rid.slot_id);
+        if (!next_rid) {
+            return make_error(ErrorCode::CorruptPage, "Forwarded slot missing target RID");
+        }
+        rid = *next_rid;
+    }
+    return make_error(ErrorCode::CorruptPage, "Forwarding pointer chain exceeded maximum hops");
+}
+
+Result<void> remove_index_entry(ExecutionContext ctx, index::BPlusTree& tree, const Value& key,
+                                RID target_rid)
+{
+    auto removed = tree.remove(key, target_rid, ctx.txn);
+    if (!removed) {
+        return std::unexpected(removed.error());
+    }
+    if (*removed) {
+        return {};
+    }
+
+    // If target_rid was reached via a forwarding pointer, the B+ Tree may still hold
+    // an earlier RID in the forwarding chain.
+    auto candidates = tree.find_all(key);
+    if (!candidates) {
+        return std::unexpected(candidates.error());
+    }
+    for (const RID cand : *candidates) {
+        auto resolved = resolve_forwarded_rid(ctx, cand);
+        if (!resolved) {
+            return std::unexpected(resolved.error());
+        }
+        if (resolved->has_value() && **resolved == target_rid) {
+            auto r2 = tree.remove(key, cand, ctx.txn);
+            if (!r2) {
+                return std::unexpected(r2.error());
+            }
+            return {};
+        }
+    }
+    return {};
+}
+
 std::string expr_display_name(const Expr& expr)
 {
     if (const auto* col = std::get_if<ColumnRefExpr>(&expr.node)) {
@@ -604,7 +661,14 @@ Result<std::optional<Tuple>> IndexScanExecutor::next()
         if (!entry->has_value()) {
             return std::nullopt;
         }
-        const RID rid = (*entry)->rid;
+        auto resolved = resolve_forwarded_rid(ctx_, (*entry)->rid);
+        if (!resolved) {
+            return std::unexpected(resolved.error());
+        }
+        if (!resolved->has_value()) {
+            continue;
+        }
+        const RID rid = **resolved;
         auto guard = ctx_.buffer_pool->fetch_page_read(rid.page_id);
         if (!guard) {
             return std::unexpected(guard.error());
@@ -987,6 +1051,7 @@ Result<std::optional<Tuple>> UpdateExecutor::next()
 
         RID new_rid = old_rid;
         bool updated_in_place = false;
+        bool forwarded_old_slot = false;
         {
             auto guard = ctx_.buffer_pool->fetch_page_write(old_rid.page_id);
             if (!guard) {
@@ -1007,41 +1072,54 @@ Result<std::optional<Tuple>> UpdateExecutor::next()
                 }
             } else if (upd.error().code != ErrorCode::OutOfMemory) {
                 return std::unexpected(upd.error());
-            } else {
-                // Tuple grew past page capacity: tombstone old slot & relocate to another page.
-                if (auto del = sp.delete_tuple(old_rid.slot_id); !del) {
-                    return std::unexpected(del.error());
-                }
-                if (ctx_.txn != nullptr && ctx_.txn_manager != nullptr) {
-                    auto lsn = ctx_.txn_manager->log_delete(*ctx_.txn, old_rid.page_id,
-                                                            old_rid.slot_id, *old_bytes);
-                    if (!lsn) {
-                        return std::unexpected(lsn.error());
-                    }
-                    sp.set_lsn(*lsn);
-                }
             }
         }
 
         if (!updated_in_place) {
+            // Tuple grew past page capacity: insert on another page and forward the old slot.
             auto relocated = heap_insert_tuple(ctx_, table_, *new_bytes);
             if (!relocated) {
                 return std::unexpected(relocated.error());
             }
             new_rid = *relocated;
+
+            auto guard = ctx_.buffer_pool->fetch_page_write(old_rid.page_id);
+            if (!guard) {
+                return std::unexpected(guard.error());
+            }
+            storage::SlottedPage sp(guard->data());
+            if (auto fwd = sp.mark_forwarded(old_rid.slot_id, new_rid); fwd) {
+                forwarded_old_slot = true;
+            } else if (fwd.error().code == ErrorCode::OutOfMemory) {
+                if (auto del = sp.delete_tuple(old_rid.slot_id); !del) {
+                    return std::unexpected(del.error());
+                }
+            } else {
+                return std::unexpected(fwd.error());
+            }
+
+            if (ctx_.txn != nullptr && ctx_.txn_manager != nullptr) {
+                auto lsn = ctx_.txn_manager->log_delete(*ctx_.txn, old_rid.page_id,
+                                                        old_rid.slot_id, *old_bytes);
+                if (!lsn) {
+                    return std::unexpected(lsn.error());
+                }
+                sp.set_lsn(*lsn);
+            }
         }
 
-        // Update affected B+ Tree indexes.
+        // Update affected B+ Tree indexes. When old_rid is forwarded, unchanged keys
+        // preserve their original RID in the index and IndexScan follows the pointer.
         for (std::size_t idx_pos = 0; idx_pos < table_->indexes.size(); ++idx_pos) {
             const uint32_t col_idx = table_->indexes[idx_pos].column_index;
             const bool key_changed = compare_keys(old_tuple[col_idx], new_tuple[col_idx]) != 0;
-            const bool rid_changed = new_rid != old_rid;
+            const bool rid_changed = new_rid != old_rid && !forwarded_old_slot;
             if (!key_changed && !rid_changed) {
                 continue;
             }
             auto tree = open_index_tree(ctx_, table_, idx_pos);
             if (!is_null(old_tuple[col_idx])) {
-                if (auto r = tree.remove(old_tuple[col_idx], old_rid, ctx_.txn); !r) {
+                if (auto r = remove_index_entry(ctx_, tree, old_tuple[col_idx], old_rid); !r) {
                     return std::unexpected(r.error());
                 }
             }
@@ -1105,7 +1183,7 @@ Result<std::optional<Tuple>> DeleteExecutor::next()
                 continue;
             }
             auto tree = open_index_tree(ctx_, table_, idx_pos);
-            if (auto r = tree.remove(tuple[col_idx], rid, ctx_.txn); !r) {
+            if (auto r = remove_index_entry(ctx_, tree, tuple[col_idx], rid); !r) {
                 return std::unexpected(r.error());
             }
         }

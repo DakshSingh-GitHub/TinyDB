@@ -4,6 +4,8 @@
 #include <gtest/gtest.h>
 
 #include "tinydb/database.hpp"
+#include "tinydb/index/bplus_tree.hpp"
+#include "tinydb/storage/slotted_page.hpp"
 
 using namespace tinydb;
 
@@ -198,6 +200,94 @@ TEST(SqlIntegration, MultiPageTableAndTupleRelocationOnUpdate)
     auto count_res = db.execute("SELECT id FROM notes;");
     ASSERT_TRUE(count_res.has_value());
     EXPECT_EQ(count_res->rows.size(), 120U);
+
+    std::filesystem::remove(path);
+    std::filesystem::remove(std::filesystem::path(path.string() + ".wal"));
+}
+
+TEST(SqlIntegration, ForwardedUpdatePreservesIndexRidAndFollowsMultiHop)
+{
+    const auto path = temp_db_path("forwarded_update");
+    auto db_res = Database::open(path, Config{32, false});
+    ASSERT_TRUE(db_res.has_value());
+    auto& db = **db_res;
+
+    ASSERT_TRUE(
+        db.execute("CREATE TABLE docs (id INT PRIMARY KEY, tag INT, body VARCHAR(4096));")
+            .has_value());
+    ASSERT_TRUE(db.execute("CREATE INDEX idx_docs_tag ON docs (tag);").has_value());
+
+    // Fill page(s) so row id=10 cannot grow in-place when updated.
+    ASSERT_TRUE(db.execute("BEGIN;").has_value());
+    for (int i = 1; i <= 40; ++i) {
+        const std::string sql = "INSERT INTO docs VALUES (" + std::to_string(i) + ", " +
+                                std::to_string(i * 10) + ", '" + std::string(140, 'a') + "');";
+        ASSERT_TRUE(db.execute(sql).has_value());
+    }
+    ASSERT_TRUE(db.execute("COMMIT;").has_value());
+
+    // Record original RID in the primary key B+ Tree before relocation.
+    auto schema = db.table_schema("docs");
+    ASSERT_TRUE(schema.has_value());
+    ASSERT_GE(schema->indexes.size(), 2U);
+    index::BPlusTree pk_tree(db.buffer_pool(), schema->indexes[0].root_page_id,
+                             schema->indexes[0].key_type, schema->indexes[0].is_unique);
+    auto orig_rid = pk_tree.find(Value{int64_t{10}});
+    ASSERT_TRUE(orig_rid.has_value() && orig_rid->has_value());
+
+    // Relocate row id=10 to another page by growing its body.
+    const std::string body_v1(1500, 'M');
+    ASSERT_TRUE(
+        db.execute("UPDATE docs SET body = '" + body_v1 + "' WHERE id = 10;").has_value());
+
+    // Original RID in B+ Tree must be preserved and the old slot must be marked forwarded.
+    auto after_rid = pk_tree.find(Value{int64_t{10}});
+    ASSERT_TRUE(after_rid.has_value() && after_rid->has_value());
+    EXPECT_EQ(**after_rid, **orig_rid);
+
+    {
+        auto guard = db.buffer_pool()->fetch_page_read((*orig_rid)->page_id);
+        ASSERT_TRUE(guard.has_value());
+        storage::ConstSlottedPage sp(guard->data());
+        EXPECT_TRUE(sp.is_slot_forwarded((*orig_rid)->slot_id));
+        auto fwd = sp.forwarded_rid((*orig_rid)->slot_id);
+        ASSERT_TRUE(fwd.has_value());
+        EXPECT_NE(fwd->page_id, (*orig_rid)->page_id);
+    }
+
+    // IndexScan on both PK and secondary index must follow the forwarding pointer.
+    auto pk_res = db.execute("SELECT id, body FROM docs WHERE id = 10;");
+    ASSERT_TRUE(pk_res.has_value());
+    EXPECT_TRUE(pk_res->used_index);
+    ASSERT_EQ(pk_res->rows.size(), 1U);
+    EXPECT_EQ(std::get<std::string>(pk_res->rows[0][1]), body_v1);
+
+    auto sec_res = db.execute("SELECT id, body FROM docs WHERE tag = 100;");
+    ASSERT_TRUE(sec_res.has_value());
+    EXPECT_TRUE(sec_res->used_index);
+    ASSERT_EQ(sec_res->rows.size(), 1U);
+    EXPECT_EQ(std::get<std::string>(sec_res->rows[0][1]), body_v1);
+
+    // Fill the new page and grow row id=10 a second time to create a 2-hop forwarding chain.
+    ASSERT_TRUE(
+        db.execute("INSERT INTO docs VALUES (100, 1000, '" + std::string(2000, 'F') + "');")
+            .has_value());
+    const std::string body_v2(3000, 'N');
+    ASSERT_TRUE(
+        db.execute("UPDATE docs SET body = '" + body_v2 + "' WHERE id = 10;").has_value());
+
+    auto hop2_res = db.execute("SELECT body FROM docs WHERE id = 10;");
+    ASSERT_TRUE(hop2_res.has_value());
+    EXPECT_TRUE(hop2_res->used_index);
+    ASSERT_EQ(hop2_res->rows.size(), 1U);
+    EXPECT_EQ(std::get<std::string>(hop2_res->rows[0][0]), body_v2);
+
+    // Deleting the forwarded row must also clean up its preserved B+ Tree index entries.
+    ASSERT_TRUE(db.execute("DELETE FROM docs WHERE id = 10;").has_value());
+    auto gone_res = db.execute("SELECT id FROM docs WHERE id = 10;");
+    ASSERT_TRUE(gone_res.has_value());
+    EXPECT_TRUE(gone_res->rows.empty());
+    ASSERT_TRUE(db.execute("INSERT INTO docs VALUES (10, 100, 're-inserted');").has_value());
 
     std::filesystem::remove(path);
     std::filesystem::remove(std::filesystem::path(path.string() + ".wal"));

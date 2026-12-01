@@ -108,3 +108,29 @@ TEST(SlottedPage, PageFullAndCompactionRecovery)
     ASSERT_TRUE(big.has_value());
     EXPECT_EQ(from_bytes(*page.get_tuple(*big)), std::string(1000, 'Y'));
 }
+
+TEST(SlottedPage, ForwardingPointerAndCompactionPreservation)
+{
+    std::array<std::byte, PAGE_SIZE> raw{};
+    SlottedPage page(raw);
+    page.init(1);
+
+    auto s0 = page.insert_tuple(to_bytes("first-tuple-payload"));
+    auto s1 = page.insert_tuple(to_bytes("second-tuple-payload"));
+    ASSERT_TRUE(s0.has_value());
+    ASSERT_TRUE(s1.has_value());
+
+    const RID target{PageID{9}, SlotID{3}};
+    ASSERT_TRUE(page.mark_forwarded(*s0, target).has_value());
+    EXPECT_TRUE(page.is_slot_forwarded(*s0));
+    EXPECT_FALSE(page.is_slot_deleted(*s0));
+    EXPECT_EQ(page.forwarded_rid(*s0), target);
+
+    // Compaction must preserve the forwarding pointer and its target RID.
+    page.compact();
+    ConstSlottedPage csp(raw);
+    EXPECT_TRUE(csp.is_slot_forwarded(*s0));
+    EXPECT_EQ(csp.forwarded_rid(*s0), target);
+    EXPECT_FALSE(csp.is_slot_forwarded(*s1));
+    EXPECT_EQ(from_bytes(*csp.get_tuple(*s1)), "second-tuple-payload");
+}
