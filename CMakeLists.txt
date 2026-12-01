@@ -7,6 +7,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 include(CTest)
+include(GNUInstallDirs)
 
 option(TINYDB_ENABLE_SANITIZERS "Enable AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
 option(TINYDB_BUILD_BENCHMARKS "Build TinyDB benchmarks" ON)
@@ -74,6 +75,8 @@ add_executable(tinydb main.cpp)
 target_link_libraries(tinydb PRIVATE tinydb_core)
 tinydb_enable_warnings(tinydb)
 tinydb_enable_sanitizers(tinydb)
+
+install(TARGETS tinydb RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
 if(TINYDB_BUILD_BENCHMARKS)
     add_executable(tinydb_bench benchmarks/bench_main.cpp)
