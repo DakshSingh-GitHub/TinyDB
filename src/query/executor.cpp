@@ -1,0 +1,1484 @@
+#include "tinydb/query/executor.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstring>
+#include <unordered_set>
+
+#include "tinydb/common/serializer.hpp"
+#include "tinydb/storage/slotted_page.hpp"
+
+namespace tinydb::query {
+
+namespace {
+
+// Helper to insert serialized tuple bytes into a table's heap page chain, allocating a new
+// slotted page if necessary and logging all page/tuple mutations to WAL.
+Result<RID> heap_insert_tuple(ExecutionContext ctx, TableInfo* table,
+                              std::span<const std::byte> tuple_bytes)
+{
+    auto allocate_and_link_page = [&]() -> Result<PageID> {
+        PageID new_pid = INVALID_PAGE_ID;
+        {
+            auto ng = ctx.buffer_pool->new_page(new_pid);
+            if (!ng) {
+                return std::unexpected(ng.error());
+            }
+            std::array<std::byte, PAGE_SIZE> before{};
+            storage::SlottedPage sp(ng->data());
+            sp.init(new_pid);
+            sp.set_prev_page_id(table->last_heap_page_id);
+            if (ctx.txn != nullptr && ctx.txn_manager != nullptr) {
+                auto lsn = ctx.txn_manager->log_page_write(*ctx.txn, new_pid, before,
+                                                           ng->const_data());
+                if (!lsn) {
+                    return std::unexpected(lsn.error());
+                }
+                sp.set_lsn(*lsn);
+            }
+        }
+
+        if (table->last_heap_page_id != INVALID_PAGE_ID) {
+            auto prev_g = ctx.buffer_pool->fetch_page_write(table->last_heap_page_id);
+            if (!prev_g) {
+                return std::unexpected(prev_g.error());
+            }
+            std::array<std::byte, PAGE_SIZE> before{};
+            if (ctx.txn != nullptr && ctx.txn_manager != nullptr) {
+                std::memcpy(before.data(), prev_g->const_data().data(), PAGE_SIZE);
+            }
+            storage::SlottedPage prev_sp(prev_g->data());
+            prev_sp.set_next_page_id(new_pid);
+            if (ctx.txn != nullptr && ctx.txn_manager != nullptr) {
+                auto lsn = ctx.txn_manager->log_page_write(*ctx.txn, table->last_heap_page_id,
+                                                           before, prev_g->const_data());
+                if (!lsn) {
+                    return std::unexpected(lsn.error());
+                }
+                prev_sp.set_lsn(*lsn);
+            }
+        } else {
+            table->first_heap_page_id = new_pid;
+        }
+
+        table->last_heap_page_id = new_pid;
+        if (auto res = ctx.catalog->save(ctx.txn); !res) {
+            return std::unexpected(res.error());
+        }
+        return new_pid;
+    };
+
+    PageID target_pid = table->last_heap_page_id;
+    if (target_pid == INVALID_PAGE_ID) {
+        auto pid_res = allocate_and_link_page();
+        if (!pid_res) {
+            return std::unexpected(pid_res.error());
+        }
+        target_pid = *pid_res;
+    }
+
+    // Try inserting into the current tail heap page.
+    {
+        auto guard = ctx.buffer_pool->fetch_page_write(target_pid);
+        if (!guard) {
+            return std::unexpected(guard.error());
+        }
+        storage::SlottedPage sp(guard->data());
+        auto slot = sp.insert_tuple(tuple_bytes);
+        if (slot) {
+            if (ctx.txn != nullptr && ctx.txn_manager != nullptr) {
+                auto lsn = ctx.txn_manager->log_insert(*ctx.txn, target_pid, *slot, tuple_bytes);
+                if (!lsn) {
+                    return std::unexpected(lsn.error());
+                }
+                sp.set_lsn(*lsn);
+            }
+            return RID{target_pid, *slot};
+        }
+        if (slot.error().code != ErrorCode::OutOfMemory) {
+            return std::unexpected(slot.error());
+        }
+    }
+
+    // Tail page full: allocate a fresh heap page and insert there.
+    auto pid_res = allocate_and_link_page();
+    if (!pid_res) {
+        return std::unexpected(pid_res.error());
+    }
+    target_pid = *pid_res;
+
+    auto guard = ctx.buffer_pool->fetch_page_write(target_pid);
+    if (!guard) {
+        return std::unexpected(guard.error());
+    }
+    storage::SlottedPage sp(guard->data());
+    auto slot = sp.insert_tuple(tuple_bytes);
+    if (!slot) {
+        return std::unexpected(slot.error());
+    }
+    if (ctx.txn != nullptr && ctx.txn_manager != nullptr) {
+        auto lsn = ctx.txn_manager->log_insert(*ctx.txn, target_pid, *slot, tuple_bytes);
+        if (!lsn) {
+            return std::unexpected(lsn.error());
+        }
+        sp.set_lsn(*lsn);
+    }
+    return RID{target_pid, *slot};
+}
+
+index::BPlusTree open_index_tree(ExecutionContext ctx, TableInfo* table, std::size_t idx_pos)
+{
+    const IndexInfo& info = table->indexes[idx_pos];
+    auto on_root = [ctx, table, idx_pos](PageID new_root) -> Result<void> {
+        table->indexes[idx_pos].root_page_id = new_root;
+        return ctx.catalog->save(ctx.txn);
+    };
+    return index::BPlusTree(ctx.buffer_pool, info.root_page_id, info.key_type, info.is_unique,
+                            ctx.txn_manager, std::move(on_root));
+}
+
+std::string expr_display_name(const Expr& expr)
+{
+    if (const auto* col = std::get_if<ColumnRefExpr>(&expr.node)) {
+        return col->column_name;
+    }
+    if (const auto* lit = std::get_if<LiteralExpr>(&expr.node)) {
+        return value_to_string(lit->value);
+    }
+    return "expr";
+}
+
+// Flattens top-level AND conjuncts from a WHERE expression.
+void collect_and_conjuncts(const Expr* expr, std::vector<const Expr*>& out)
+{
+    if (expr == nullptr) {
+        return;
+    }
+    if (const auto* bin = std::get_if<BinaryExpr>(&expr->node); bin != nullptr && bin->op == BinaryOp::AND) {
+        collect_and_conjuncts(bin->left.get(), out);
+        collect_and_conjuncts(bin->right.get(), out);
+        return;
+    }
+    out.push_back(expr);
+}
+
+BinaryOp flip_comparison(BinaryOp op) noexcept
+{
+    switch (op) {
+    case BinaryOp::LT:
+        return BinaryOp::GT;
+    case BinaryOp::LTE:
+        return BinaryOp::GTE;
+    case BinaryOp::GT:
+        return BinaryOp::LT;
+    case BinaryOp::GTE:
+        return BinaryOp::LTE;
+    default:
+        return op;
+    }
+}
+
+struct IndexPlan {
+    IndexInfo index;
+    std::optional<Value> low;
+    std::optional<Value> high;
+    bool low_inclusive{true};
+    bool high_inclusive{true};
+};
+
+std::optional<IndexPlan> extract_index_plan(const TableInfo* table, const Expr* where_clause)
+{
+    if (where_clause == nullptr || table->indexes.empty()) {
+        return std::nullopt;
+    }
+    std::vector<const Expr*> conjuncts;
+    collect_and_conjuncts(where_clause, conjuncts);
+
+    // Try each index in the table; prefer equality match over range match.
+    std::optional<IndexPlan> best_range;
+
+    for (const auto& idx : table->indexes) {
+        std::optional<Value> low;
+        std::optional<Value> high;
+        bool low_inc = true;
+        bool high_inc = true;
+        bool matched_eq = false;
+        bool matched_any = false;
+
+        for (const Expr* conj : conjuncts) {
+            const auto* bin = std::get_if<BinaryExpr>(&conj->node);
+            if (bin == nullptr) {
+                continue;
+            }
+            if (bin->op != BinaryOp::EQ && bin->op != BinaryOp::LT && bin->op != BinaryOp::LTE &&
+                bin->op != BinaryOp::GT && bin->op != BinaryOp::GTE) {
+                continue;
+            }
+
+            const ColumnRefExpr* col_ref = nullptr;
+            const Expr* val_expr = nullptr;
+            BinaryOp effective_op = bin->op;
+
+            if (const auto* lc = std::get_if<ColumnRefExpr>(&bin->left->node)) {
+                col_ref = lc;
+                val_expr = bin->right.get();
+            } else if (const auto* rc = std::get_if<ColumnRefExpr>(&bin->right->node)) {
+                col_ref = rc;
+                val_expr = bin->left.get();
+                effective_op = flip_comparison(bin->op);
+            } else {
+                continue;
+            }
+
+            auto col_idx = table->find_column(col_ref->column_name);
+            if (!col_idx || *col_idx != idx.column_index) {
+                continue;
+            }
+
+            // Evaluate constant RHS expression (no tuple needed).
+            auto val_res = evaluate_expr(*val_expr, nullptr, nullptr);
+            if (!val_res || is_null(*val_res)) {
+                continue;
+            }
+            auto coerced = coerce_value(*val_res, idx.key_type);
+            if (!coerced) {
+                continue;
+            }
+
+            matched_any = true;
+            switch (effective_op) {
+            case BinaryOp::EQ:
+                low = *coerced;
+                high = *coerced;
+                low_inc = true;
+                high_inc = true;
+                matched_eq = true;
+                break;
+            case BinaryOp::GT:
+                if (!low || compare_keys(*coerced, *low) > 0 ||
+                    (compare_keys(*coerced, *low) == 0 && low_inc)) {
+                    low = *coerced;
+                    low_inc = false;
+                }
+                break;
+            case BinaryOp::GTE:
+                if (!low || compare_keys(*coerced, *low) > 0) {
+                    low = *coerced;
+                    low_inc = true;
+                }
+                break;
+            case BinaryOp::LT:
+                if (!high || compare_keys(*coerced, *high) < 0 ||
+                    (compare_keys(*coerced, *high) == 0 && high_inc)) {
+                    high = *coerced;
+                    high_inc = false;
+                }
+                break;
+            case BinaryOp::LTE:
+                if (!high || compare_keys(*coerced, *high) < 0) {
+                    high = *coerced;
+                    high_inc = true;
+                }
+                break;
+            default:
+                break;
+            }
+        }
+
+        if (matched_eq) {
+            return IndexPlan{idx, std::move(low), std::move(high), low_inc, high_inc};
+        }
+        if (matched_any && !best_range.has_value()) {
+            best_range = IndexPlan{idx, std::move(low), std::move(high), low_inc, high_inc};
+        }
+    }
+
+    return best_range;
+}
+
+} // namespace
+
+// ---- Expression Evaluator ----
+
+Result<Value> evaluate_expr(const Expr& expr, const TableInfo* schema, const Tuple* tuple)
+{
+    if (const auto* lit = std::get_if<LiteralExpr>(&expr.node)) {
+        return lit->value;
+    }
+
+    if (const auto* col = std::get_if<ColumnRefExpr>(&expr.node)) {
+        if (schema == nullptr || tuple == nullptr) {
+            return make_error(ErrorCode::SemanticError,
+                              "Column reference '" + col->column_name +
+                                  "' is not valid in constant context");
+        }
+        if (!col->table_name.empty() &&
+            to_lower_ascii(col->table_name) != to_lower_ascii(schema->name)) {
+            return make_error(ErrorCode::SemanticError,
+                              "Unknown table qualifier '" + col->table_name + "'");
+        }
+        auto idx = schema->find_column(col->column_name);
+        if (!idx) {
+            return make_error(ErrorCode::SemanticError,
+                              "Unknown column '" + col->column_name + "' in table '" +
+                                  schema->name + "'");
+        }
+        if (*idx >= tuple->size()) {
+            return make_error(ErrorCode::CorruptPage, "Tuple column count shorter than schema");
+        }
+        return (*tuple)[*idx];
+    }
+
+    if (const auto* un = std::get_if<UnaryExpr>(&expr.node)) {
+        auto val = evaluate_expr(*un->operand, schema, tuple);
+        if (!val) {
+            return val;
+        }
+        switch (un->op) {
+        case UnaryOp::IS_NULL:
+            return Value{is_null(*val)};
+        case UnaryOp::IS_NOT_NULL:
+            return Value{!is_null(*val)};
+        case UnaryOp::NOT:
+            if (is_null(*val)) {
+                return Value{std::monostate{}};
+            }
+            if (const auto* b = std::get_if<bool>(&*val)) {
+                return Value{!*b};
+            }
+            return make_error(ErrorCode::SemanticError, "NOT requires boolean operand");
+        case UnaryOp::NEGATE:
+            if (is_null(*val)) {
+                return Value{std::monostate{}};
+            }
+            if (const auto* i = std::get_if<int64_t>(&*val)) {
+                return Value{-*i};
+            }
+            if (const auto* d = std::get_if<double>(&*val)) {
+                return Value{-*d};
+            }
+            return make_error(ErrorCode::SemanticError, "Unary '-' requires numeric operand");
+        case UnaryOp::PLUS:
+            if (is_null(*val) || std::holds_alternative<int64_t>(*val) ||
+                std::holds_alternative<double>(*val)) {
+                return *val;
+            }
+            return make_error(ErrorCode::SemanticError, "Unary '+' requires numeric operand");
+        }
+    }
+
+    if (const auto* bin = std::get_if<BinaryExpr>(&expr.node)) {
+        // Logical AND / OR with 3-valued SQL logic.
+        if (bin->op == BinaryOp::AND || bin->op == BinaryOp::OR) {
+            auto lv = evaluate_expr(*bin->left, schema, tuple);
+            if (!lv) return lv;
+            auto rv = evaluate_expr(*bin->right, schema, tuple);
+            if (!rv) return rv;
+
+            auto to_tribool = [](const Value& v) -> Result<std::optional<bool>> {
+                if (is_null(v)) return std::optional<bool>{std::nullopt};
+                if (const auto* b = std::get_if<bool>(&v)) return std::optional<bool>{*b};
+                return make_error(ErrorCode::SemanticError,
+                                  "Logical operator requires boolean operands");
+            };
+            auto lb = to_tribool(*lv);
+            if (!lb) return std::unexpected(lb.error());
+            auto rb = to_tribool(*rv);
+            if (!rb) return std::unexpected(rb.error());
+
+            if (bin->op == BinaryOp::AND) {
+                if ((lb->has_value() && !**lb) || (rb->has_value() && !**rb)) {
+                    return Value{false};
+                }
+                if (lb->has_value() && rb->has_value()) {
+                    return Value{**lb && **rb};
+                }
+                return Value{std::monostate{}};
+            } else {
+                if ((lb->has_value() && **lb) || (rb->has_value() && **rb)) {
+                    return Value{true};
+                }
+                if (lb->has_value() && rb->has_value()) {
+                    return Value{**lb || **rb};
+                }
+                return Value{std::monostate{}};
+            }
+        }
+
+        auto lv = evaluate_expr(*bin->left, schema, tuple);
+        if (!lv) return lv;
+        auto rv = evaluate_expr(*bin->right, schema, tuple);
+        if (!rv) return rv;
+
+        if (is_null(*lv) || is_null(*rv)) {
+            return Value{std::monostate{}};
+        }
+
+        // Comparison operators
+        if (bin->op == BinaryOp::EQ || bin->op == BinaryOp::NEQ || bin->op == BinaryOp::LT ||
+            bin->op == BinaryOp::LTE || bin->op == BinaryOp::GT || bin->op == BinaryOp::GTE) {
+            auto cmp = compare_values(*lv, *rv);
+            if (!cmp) {
+                return make_error(ErrorCode::SemanticError,
+                                  "Incompatible types in comparison: " +
+                                      std::string(data_type_to_string(value_type(*lv))) + " vs " +
+                                      std::string(data_type_to_string(value_type(*rv))));
+            }
+            switch (bin->op) {
+            case BinaryOp::EQ:
+                return Value{*cmp == 0};
+            case BinaryOp::NEQ:
+                return Value{*cmp != 0};
+            case BinaryOp::LT:
+                return Value{*cmp < 0};
+            case BinaryOp::LTE:
+                return Value{*cmp <= 0};
+            case BinaryOp::GT:
+                return Value{*cmp > 0};
+            case BinaryOp::GTE:
+                return Value{*cmp >= 0};
+            default:
+                break;
+            }
+        }
+
+        // Arithmetic operators (+, -, *, /, %)
+        const bool l_int = std::holds_alternative<int64_t>(*lv);
+        const bool r_int = std::holds_alternative<int64_t>(*rv);
+        const bool l_num = l_int || std::holds_alternative<double>(*lv);
+        const bool r_num = r_int || std::holds_alternative<double>(*rv);
+
+        if (l_int && r_int) {
+            const int64_t a = std::get<int64_t>(*lv);
+            const int64_t b = std::get<int64_t>(*rv);
+            switch (bin->op) {
+            case BinaryOp::ADD:
+                return Value{a + b};
+            case BinaryOp::SUB:
+                return Value{a - b};
+            case BinaryOp::MUL:
+                return Value{a * b};
+            case BinaryOp::DIV:
+                if (b == 0) {
+                    return make_error(ErrorCode::InvalidArgument, "Division by zero");
+                }
+                return Value{a / b};
+            case BinaryOp::MOD:
+                if (b == 0) {
+                    return make_error(ErrorCode::InvalidArgument, "Modulo by zero");
+                }
+                return Value{a % b};
+            default:
+                break;
+            }
+        } else if (l_num && r_num) {
+            const double a =
+                l_int ? static_cast<double>(std::get<int64_t>(*lv)) : std::get<double>(*lv);
+            const double b =
+                r_int ? static_cast<double>(std::get<int64_t>(*rv)) : std::get<double>(*rv);
+            switch (bin->op) {
+            case BinaryOp::ADD:
+                return Value{a + b};
+            case BinaryOp::SUB:
+                return Value{a - b};
+            case BinaryOp::MUL:
+                return Value{a * b};
+            case BinaryOp::DIV:
+                if (b == 0.0) {
+                    return make_error(ErrorCode::InvalidArgument, "Division by zero");
+                }
+                return Value{a / b};
+            case BinaryOp::MOD:
+                if (b == 0.0) {
+                    return make_error(ErrorCode::InvalidArgument, "Modulo by zero");
+                }
+                return Value{std::fmod(a, b)};
+            default:
+                break;
+            }
+        }
+
+        // String concatenation with '+'
+        if (bin->op == BinaryOp::ADD && std::holds_alternative<std::string>(*lv) &&
+            std::holds_alternative<std::string>(*rv)) {
+            return Value{std::get<std::string>(*lv) + std::get<std::string>(*rv)};
+        }
+
+        return make_error(ErrorCode::SemanticError,
+                          "Unsupported operand types for binary operator");
+    }
+
+    return make_error(ErrorCode::InvalidArgument, "Invalid expression node");
+}
+
+// ---- SeqScanExecutor ----
+
+SeqScanExecutor::SeqScanExecutor(ExecutionContext ctx, const TableInfo* table)
+    : ctx_(ctx), table_(table)
+{
+    columns_.reserve(table_->columns.size());
+    for (const auto& c : table_->columns) {
+        columns_.push_back(c.name);
+    }
+}
+
+Result<void> SeqScanExecutor::init()
+{
+    current_page_id_ = table_->first_heap_page_id;
+    current_slot_ = 0;
+    last_rid_ = RID{};
+    return {};
+}
+
+Result<std::optional<Tuple>> SeqScanExecutor::next()
+{
+    while (current_page_id_ != INVALID_PAGE_ID) {
+        auto guard = ctx_.buffer_pool->fetch_page_read(current_page_id_);
+        if (!guard) {
+            return std::unexpected(guard.error());
+        }
+        storage::ConstSlottedPage sp(guard->data());
+        const uint16_t count = sp.slot_count();
+
+        while (current_slot_ < count) {
+            const SlotID sid = current_slot_++;
+            if (sp.is_slot_deleted(sid) || sp.is_slot_forwarded(sid)) {
+                continue;
+            }
+            auto raw = sp.get_tuple(sid);
+            if (!raw) {
+                return std::unexpected(raw.error());
+            }
+            auto tuple = deserialize_tuple(*raw);
+            if (!tuple) {
+                return std::unexpected(tuple.error());
+            }
+            last_rid_ = RID{current_page_id_, sid};
+            return std::move(*tuple);
+        }
+
+        current_page_id_ = sp.next_page_id();
+        current_slot_ = 0;
+    }
+    return std::nullopt;
+}
+
+// ---- IndexScanExecutor ----
+
+IndexScanExecutor::IndexScanExecutor(ExecutionContext ctx, const TableInfo* table,
+                                     IndexInfo index_info, std::optional<Value> low,
+                                     std::optional<Value> high, bool low_inclusive,
+                                     bool high_inclusive)
+    : ctx_(ctx)
+    , table_(table)
+    , index_info_(std::move(index_info))
+    , low_(std::move(low))
+    , high_(std::move(high))
+    , low_inclusive_(low_inclusive)
+    , high_inclusive_(high_inclusive)
+{
+    columns_.reserve(table_->columns.size());
+    for (const auto& c : table_->columns) {
+        columns_.push_back(c.name);
+    }
+}
+
+Result<void> IndexScanExecutor::init()
+{
+    tree_ = std::make_unique<index::BPlusTree>(ctx_.buffer_pool, index_info_.root_page_id,
+                                               index_info_.key_type, index_info_.is_unique,
+                                               ctx_.txn_manager);
+    iter_ = tree_->range_scan(low_, high_, low_inclusive_, high_inclusive_);
+    last_rid_ = RID{};
+    return {};
+}
+
+Result<std::optional<Tuple>> IndexScanExecutor::next()
+{
+    while (true) {
+        auto entry = iter_.next();
+        if (!entry) {
+            return std::unexpected(entry.error());
+        }
+        if (!entry->has_value()) {
+            return std::nullopt;
+        }
+        const RID rid = (*entry)->rid;
+        auto guard = ctx_.buffer_pool->fetch_page_read(rid.page_id);
+        if (!guard) {
+            return std::unexpected(guard.error());
+        }
+        storage::ConstSlottedPage sp(guard->data());
+        if (sp.is_slot_deleted(rid.slot_id) || sp.is_slot_forwarded(rid.slot_id)) {
+            continue;
+        }
+        auto raw = sp.get_tuple(rid.slot_id);
+        if (!raw) {
+            return std::unexpected(raw.error());
+        }
+        auto tuple = deserialize_tuple(*raw);
+        if (!tuple) {
+            return std::unexpected(tuple.error());
+        }
+        last_rid_ = rid;
+        return std::move(*tuple);
+    }
+}
+
+// ---- FilterExecutor ----
+
+FilterExecutor::FilterExecutor(std::unique_ptr<Executor> child, const TableInfo* schema,
+                               const Expr* predicate)
+    : child_(std::move(child)), schema_(schema), predicate_(predicate)
+{}
+
+Result<void> FilterExecutor::init() { return child_->init(); }
+
+Result<std::optional<Tuple>> FilterExecutor::next()
+{
+    while (true) {
+        auto row = child_->next();
+        if (!row || !row->has_value()) {
+            return row;
+        }
+        if (predicate_ == nullptr) {
+            return row;
+        }
+        auto val = evaluate_expr(*predicate_, schema_, &**row);
+        if (!val) {
+            return std::unexpected(val.error());
+        }
+        if (const auto* b = std::get_if<bool>(&*val); b != nullptr && *b) {
+            return row;
+        }
+        if (!is_null(*val) && !std::holds_alternative<bool>(*val)) {
+            return make_error(ErrorCode::SemanticError,
+                              "WHERE predicate must evaluate to a boolean");
+        }
+    }
+}
+
+// ---- ProjectExecutor ----
+
+ProjectExecutor::ProjectExecutor(std::unique_ptr<Executor> child, const TableInfo* schema,
+                                 const std::vector<SelectItem>& select_list)
+    : child_(std::move(child)), schema_(schema), select_list_(select_list)
+{
+    for (const auto& item : select_list_) {
+        if (item.is_star) {
+            for (const auto& col : schema_->columns) {
+                columns_.push_back(col.name);
+            }
+        } else if (item.alias.has_value()) {
+            columns_.push_back(*item.alias);
+        } else {
+            columns_.push_back(expr_display_name(*item.expr));
+        }
+    }
+}
+
+Result<void> ProjectExecutor::init() { return child_->init(); }
+
+Result<std::optional<Tuple>> ProjectExecutor::next()
+{
+    auto row = child_->next();
+    if (!row || !row->has_value()) {
+        return row;
+    }
+
+    Tuple projected;
+    projected.reserve(columns_.size());
+    for (const auto& item : select_list_) {
+        if (item.is_star) {
+            for (const auto& val : **row) {
+                projected.push_back(val);
+            }
+        } else {
+            auto val = evaluate_expr(*item.expr, schema_, &**row);
+            if (!val) {
+                return std::unexpected(val.error());
+            }
+            projected.push_back(std::move(*val));
+        }
+    }
+    return projected;
+}
+
+// ---- SortExecutor ----
+
+SortExecutor::SortExecutor(std::unique_ptr<Executor> child, const TableInfo* schema,
+                           std::vector<OrderByItem> order_by)
+    : child_(std::move(child)), schema_(schema), order_by_(std::move(order_by))
+{}
+
+Result<void> SortExecutor::init()
+{
+    sort_keys_.clear();
+    sorted_rows_.clear();
+    cursor_ = 0;
+
+    for (const auto& item : order_by_) {
+        auto idx = schema_->find_column(item.column_name);
+        if (!idx) {
+            return make_error(ErrorCode::SemanticError,
+                              "Unknown ORDER BY column '" + item.column_name + "'");
+        }
+        sort_keys_.emplace_back(*idx, item.ascending);
+    }
+
+    if (auto res = child_->init(); !res) {
+        return res;
+    }
+    while (true) {
+        auto row = child_->next();
+        if (!row) {
+            return std::unexpected(row.error());
+        }
+        if (!row->has_value()) {
+            break;
+        }
+        sorted_rows_.push_back(std::move(**row));
+    }
+
+    std::stable_sort(sorted_rows_.begin(), sorted_rows_.end(),
+                     [this](const Tuple& a, const Tuple& b) {
+                         for (const auto& [col_idx, asc] : sort_keys_) {
+                             const int cmp = compare_keys(a[col_idx], b[col_idx]);
+                             if (cmp != 0) {
+                                 return asc ? (cmp < 0) : (cmp > 0);
+                             }
+                         }
+                         return false;
+                     });
+    return {};
+}
+
+Result<std::optional<Tuple>> SortExecutor::next()
+{
+    if (cursor_ >= sorted_rows_.size()) {
+        return std::nullopt;
+    }
+    return std::move(sorted_rows_[cursor_++]);
+}
+
+// ---- LimitExecutor ----
+
+LimitExecutor::LimitExecutor(std::unique_ptr<Executor> child, uint64_t limit)
+    : child_(std::move(child)), limit_(limit)
+{}
+
+Result<void> LimitExecutor::init()
+{
+    emitted_ = 0;
+    return child_->init();
+}
+
+Result<std::optional<Tuple>> LimitExecutor::next()
+{
+    if (emitted_ >= limit_) {
+        return std::nullopt;
+    }
+    auto row = child_->next();
+    if (!row || !row->has_value()) {
+        return row;
+    }
+    ++emitted_;
+    return row;
+}
+
+// ---- InsertExecutor ----
+
+InsertExecutor::InsertExecutor(ExecutionContext ctx, TableInfo* table, const InsertStmt& stmt)
+    : ctx_(ctx), table_(table), stmt_(stmt), columns_{"inserted"}
+{}
+
+Result<void> InsertExecutor::init()
+{
+    inserted_count_ = 0;
+    done_ = false;
+    return {};
+}
+
+Result<std::optional<Tuple>> InsertExecutor::next()
+{
+    if (done_) {
+        return std::nullopt;
+    }
+    done_ = true;
+
+    // Resolve target column mapping.
+    std::vector<std::size_t> col_indices;
+    if (stmt_.columns.empty()) {
+        col_indices.resize(table_->columns.size());
+        for (std::size_t i = 0; i < table_->columns.size(); ++i) {
+            col_indices[i] = i;
+        }
+    } else {
+        std::unordered_set<std::size_t> seen;
+        col_indices.reserve(stmt_.columns.size());
+        for (const auto& cname : stmt_.columns) {
+            auto idx = table_->find_column(cname);
+            if (!idx) {
+                return make_error(ErrorCode::SemanticError,
+                                  "Unknown column '" + cname + "' in INSERT");
+            }
+            if (!seen.insert(*idx).second) {
+                return make_error(ErrorCode::SemanticError,
+                                  "Duplicate column '" + cname + "' in INSERT");
+            }
+            col_indices.push_back(*idx);
+        }
+    }
+
+    for (const auto& row_exprs : stmt_.rows) {
+        if (row_exprs.size() != col_indices.size()) {
+            return make_error(ErrorCode::SemanticError,
+                              "INSERT column count (" + std::to_string(col_indices.size()) +
+                                  ") does not match VALUES count (" +
+                                  std::to_string(row_exprs.size()) + ")");
+        }
+
+        Tuple tuple(table_->columns.size(), Value{std::monostate{}});
+        for (std::size_t i = 0; i < row_exprs.size(); ++i) {
+            auto val = evaluate_expr(*row_exprs[i], nullptr, nullptr);
+            if (!val) {
+                return std::unexpected(val.error());
+            }
+            const ColumnDef& col = table_->columns[col_indices[i]];
+            auto coerced = coerce_value(*val, col.type);
+            if (!coerced) {
+                return make_error(ErrorCode::SemanticError,
+                                  "Type mismatch for column '" + col.name + "': expected " +
+                                      std::string(data_type_to_string(col.type)));
+            }
+            tuple[col_indices[i]] = std::move(*coerced);
+        }
+
+        // Enforce NOT NULL / PRIMARY KEY constraints.
+        for (std::size_t c = 0; c < table_->columns.size(); ++c) {
+            const ColumnDef& col = table_->columns[c];
+            if (!col.nullable && is_null(tuple[c])) {
+                return make_error(ErrorCode::ConstraintViolation,
+                                  "NOT NULL constraint violated for column '" + col.name + "'");
+            }
+        }
+
+        // Pre-check unique indexes before modifying heap storage.
+        for (std::size_t idx_pos = 0; idx_pos < table_->indexes.size(); ++idx_pos) {
+            const auto& idx_info = table_->indexes[idx_pos];
+            if (!idx_info.is_unique || is_null(tuple[idx_info.column_index])) {
+                continue;
+            }
+            auto tree = open_index_tree(ctx_, table_, idx_pos);
+            auto found = tree.find(tuple[idx_info.column_index]);
+            if (!found) {
+                return std::unexpected(found.error());
+            }
+            if (found->has_value()) {
+                return make_error(ErrorCode::ConstraintViolation,
+                                  "Duplicate key violation in unique index '" + idx_info.name +
+                                      "': " + value_to_string(tuple[idx_info.column_index]));
+            }
+        }
+
+        auto encoded = serialize_tuple(tuple);
+        if (!encoded) {
+            return std::unexpected(encoded.error());
+        }
+        auto rid = heap_insert_tuple(ctx_, table_, *encoded);
+        if (!rid) {
+            return std::unexpected(rid.error());
+        }
+
+        // Update all indexes on the table.
+        for (std::size_t idx_pos = 0; idx_pos < table_->indexes.size(); ++idx_pos) {
+            const uint32_t col_idx = table_->indexes[idx_pos].column_index;
+            if (is_null(tuple[col_idx])) {
+                continue;
+            }
+            auto tree = open_index_tree(ctx_, table_, idx_pos);
+            if (auto res = tree.insert(tuple[col_idx], *rid, ctx_.txn); !res) {
+                if (res.error().code == ErrorCode::DuplicateKey) {
+                    return make_error(ErrorCode::ConstraintViolation, res.error().message);
+                }
+                return std::unexpected(res.error());
+            }
+        }
+
+        ++inserted_count_;
+    }
+
+    return Tuple{Value{static_cast<int64_t>(inserted_count_)}};
+}
+
+// ---- UpdateExecutor ----
+
+UpdateExecutor::UpdateExecutor(ExecutionContext ctx, TableInfo* table,
+                               std::unique_ptr<Executor> child, const UpdateStmt& stmt)
+    : ctx_(ctx), table_(table), child_(std::move(child)), stmt_(stmt), columns_{"updated"}
+{}
+
+Result<void> UpdateExecutor::init()
+{
+    targets_.clear();
+    updated_count_ = 0;
+    done_ = false;
+
+    if (auto res = child_->init(); !res) {
+        return res;
+    }
+    // Materialize matching (RID, Tuple) pairs upfront to avoid the Halloween problem.
+    while (true) {
+        auto row = child_->next();
+        if (!row) {
+            return std::unexpected(row.error());
+        }
+        if (!row->has_value()) {
+            break;
+        }
+        targets_.emplace_back(child_->last_rid(), std::move(**row));
+    }
+    return {};
+}
+
+Result<std::optional<Tuple>> UpdateExecutor::next()
+{
+    if (done_) {
+        return std::nullopt;
+    }
+    done_ = true;
+
+    std::vector<std::pair<std::size_t, const Expr*>> resolved_assignments;
+    resolved_assignments.reserve(stmt_.assignments.size());
+    for (const auto& a : stmt_.assignments) {
+        auto idx = table_->find_column(a.column_name);
+        if (!idx) {
+            return make_error(ErrorCode::SemanticError,
+                              "Unknown column '" + a.column_name + "' in UPDATE");
+        }
+        resolved_assignments.emplace_back(*idx, a.value.get());
+    }
+
+    for (const auto& [old_rid, old_tuple] : targets_) {
+        Tuple new_tuple = old_tuple;
+        for (const auto& [col_idx, expr] : resolved_assignments) {
+            auto val = evaluate_expr(*expr, table_, &old_tuple);
+            if (!val) {
+                return std::unexpected(val.error());
+            }
+            const ColumnDef& col = table_->columns[col_idx];
+            auto coerced = coerce_value(*val, col.type);
+            if (!coerced) {
+                return make_error(ErrorCode::SemanticError,
+                                  "Type mismatch for column '" + col.name + "' in UPDATE");
+            }
+            if (!col.nullable && is_null(*coerced)) {
+                return make_error(ErrorCode::ConstraintViolation,
+                                  "NOT NULL constraint violated for column '" + col.name + "'");
+            }
+            new_tuple[col_idx] = std::move(*coerced);
+        }
+
+        auto old_bytes = serialize_tuple(old_tuple);
+        auto new_bytes = serialize_tuple(new_tuple);
+        if (!old_bytes) return std::unexpected(old_bytes.error());
+        if (!new_bytes) return std::unexpected(new_bytes.error());
+
+        RID new_rid = old_rid;
+        bool updated_in_place = false;
+        {
+            auto guard = ctx_.buffer_pool->fetch_page_write(old_rid.page_id);
+            if (!guard) {
+                return std::unexpected(guard.error());
+            }
+            storage::SlottedPage sp(guard->data());
+            auto upd = sp.update_tuple(old_rid.slot_id, *new_bytes);
+            if (upd) {
+                updated_in_place = true;
+                if (ctx_.txn != nullptr && ctx_.txn_manager != nullptr) {
+                    auto lsn = ctx_.txn_manager->log_update(*ctx_.txn, old_rid.page_id,
+                                                            old_rid.slot_id, *old_bytes,
+                                                            *new_bytes);
+                    if (!lsn) {
+                        return std::unexpected(lsn.error());
+                    }
+                    sp.set_lsn(*lsn);
+                }
+            } else if (upd.error().code != ErrorCode::OutOfMemory) {
+                return std::unexpected(upd.error());
+            } else {
+                // Tuple grew past page capacity: tombstone old slot & relocate to another page.
+                if (auto del = sp.delete_tuple(old_rid.slot_id); !del) {
+                    return std::unexpected(del.error());
+                }
+                if (ctx_.txn != nullptr && ctx_.txn_manager != nullptr) {
+                    auto lsn = ctx_.txn_manager->log_delete(*ctx_.txn, old_rid.page_id,
+                                                            old_rid.slot_id, *old_bytes);
+                    if (!lsn) {
+                        return std::unexpected(lsn.error());
+                    }
+                    sp.set_lsn(*lsn);
+                }
+            }
+        }
+
+        if (!updated_in_place) {
+            auto relocated = heap_insert_tuple(ctx_, table_, *new_bytes);
+            if (!relocated) {
+                return std::unexpected(relocated.error());
+            }
+            new_rid = *relocated;
+        }
+
+        // Update affected B+ Tree indexes.
+        for (std::size_t idx_pos = 0; idx_pos < table_->indexes.size(); ++idx_pos) {
+            const uint32_t col_idx = table_->indexes[idx_pos].column_index;
+            const bool key_changed = compare_keys(old_tuple[col_idx], new_tuple[col_idx]) != 0;
+            const bool rid_changed = new_rid != old_rid;
+            if (!key_changed && !rid_changed) {
+                continue;
+            }
+            auto tree = open_index_tree(ctx_, table_, idx_pos);
+            if (!is_null(old_tuple[col_idx])) {
+                if (auto r = tree.remove(old_tuple[col_idx], old_rid, ctx_.txn); !r) {
+                    return std::unexpected(r.error());
+                }
+            }
+            if (!is_null(new_tuple[col_idx])) {
+                if (auto r = tree.insert(new_tuple[col_idx], new_rid, ctx_.txn); !r) {
+                    if (r.error().code == ErrorCode::DuplicateKey) {
+                        return make_error(ErrorCode::ConstraintViolation, r.error().message);
+                    }
+                    return std::unexpected(r.error());
+                }
+            }
+        }
+
+        ++updated_count_;
+    }
+
+    return Tuple{Value{static_cast<int64_t>(updated_count_)}};
+}
+
+// ---- DeleteExecutor ----
+
+DeleteExecutor::DeleteExecutor(ExecutionContext ctx, TableInfo* table,
+                               std::unique_ptr<Executor> child)
+    : ctx_(ctx), table_(table), child_(std::move(child)), columns_{"deleted"}
+{}
+
+Result<void> DeleteExecutor::init()
+{
+    targets_.clear();
+    deleted_count_ = 0;
+    done_ = false;
+
+    if (auto res = child_->init(); !res) {
+        return res;
+    }
+    while (true) {
+        auto row = child_->next();
+        if (!row) {
+            return std::unexpected(row.error());
+        }
+        if (!row->has_value()) {
+            break;
+        }
+        targets_.emplace_back(child_->last_rid(), std::move(**row));
+    }
+    return {};
+}
+
+Result<std::optional<Tuple>> DeleteExecutor::next()
+{
+    if (done_) {
+        return std::nullopt;
+    }
+    done_ = true;
+
+    for (const auto& [rid, tuple] : targets_) {
+        // Remove from all indexes first.
+        for (std::size_t idx_pos = 0; idx_pos < table_->indexes.size(); ++idx_pos) {
+            const uint32_t col_idx = table_->indexes[idx_pos].column_index;
+            if (is_null(tuple[col_idx])) {
+                continue;
+            }
+            auto tree = open_index_tree(ctx_, table_, idx_pos);
+            if (auto r = tree.remove(tuple[col_idx], rid, ctx_.txn); !r) {
+                return std::unexpected(r.error());
+            }
+        }
+
+        auto old_bytes = serialize_tuple(tuple);
+        if (!old_bytes) {
+            return std::unexpected(old_bytes.error());
+        }
+
+        auto guard = ctx_.buffer_pool->fetch_page_write(rid.page_id);
+        if (!guard) {
+            return std::unexpected(guard.error());
+        }
+        storage::SlottedPage sp(guard->data());
+        if (auto del = sp.delete_tuple(rid.slot_id); !del) {
+            return std::unexpected(del.error());
+        }
+        if (ctx_.txn != nullptr && ctx_.txn_manager != nullptr) {
+            auto lsn = ctx_.txn_manager->log_delete(*ctx_.txn, rid.page_id, rid.slot_id,
+                                                    *old_bytes);
+            if (!lsn) {
+                return std::unexpected(lsn.error());
+            }
+            sp.set_lsn(*lsn);
+        }
+        ++deleted_count_;
+    }
+
+    return Tuple{Value{static_cast<int64_t>(deleted_count_)}};
+}
+
+// ---- QueryEngine ----
+
+QueryEngine::QueryEngine(storage::BufferPool* buffer_pool, Catalog* catalog,
+                         transaction::TransactionManager* txn_manager)
+    : buffer_pool_(buffer_pool), catalog_(catalog), txn_manager_(txn_manager)
+{}
+
+std::unique_ptr<Executor> QueryEngine::build_scan_executor(ExecutionContext ctx,
+                                                           const TableInfo* table,
+                                                           const Expr* where_clause,
+                                                           bool& used_index)
+{
+    used_index = false;
+    std::unique_ptr<Executor> scan;
+
+    if (auto plan = extract_index_plan(table, where_clause); plan.has_value()) {
+        used_index = true;
+        scan = std::make_unique<IndexScanExecutor>(ctx, table, std::move(plan->index),
+                                                   std::move(plan->low), std::move(plan->high),
+                                                   plan->low_inclusive, plan->high_inclusive);
+    } else {
+        scan = std::make_unique<SeqScanExecutor>(ctx, table);
+    }
+
+    if (where_clause != nullptr) {
+        return std::make_unique<FilterExecutor>(std::move(scan), table, where_clause);
+    }
+    return scan;
+}
+
+Result<QueryResult> QueryEngine::execute_statement(const Statement& stmt,
+                                                   transaction::Transaction* txn)
+{
+    if (const auto* s = std::get_if<CreateTableStmt>(&stmt)) {
+        return exec_create_table(*s, txn);
+    }
+    if (const auto* s = std::get_if<DropTableStmt>(&stmt)) {
+        return exec_drop_table(*s, txn);
+    }
+    if (const auto* s = std::get_if<CreateIndexStmt>(&stmt)) {
+        return exec_create_index(*s, txn);
+    }
+    if (const auto* s = std::get_if<InsertStmt>(&stmt)) {
+        return exec_insert(*s, txn);
+    }
+    if (const auto* s = std::get_if<SelectStmt>(&stmt)) {
+        return exec_select(*s, txn);
+    }
+    if (const auto* s = std::get_if<UpdateStmt>(&stmt)) {
+        return exec_update(*s, txn);
+    }
+    if (const auto* s = std::get_if<DeleteStmt>(&stmt)) {
+        return exec_delete(*s, txn);
+    }
+    return make_error(ErrorCode::InvalidArgument,
+                      "Transaction control statements must be handled by Database");
+}
+
+Result<QueryResult> QueryEngine::exec_create_table(const CreateTableStmt& stmt,
+                                                   transaction::Transaction* txn)
+{
+    if (catalog_->get_table(stmt.table_name) != nullptr) {
+        if (stmt.if_not_exists) {
+            QueryResult res{};
+            res.message = "Table '" + stmt.table_name + "' already exists";
+            return res;
+        }
+        return make_error(ErrorCode::SemanticError,
+                          "Table already exists: " + stmt.table_name);
+    }
+
+    std::unordered_set<std::string> seen_cols;
+    std::optional<std::size_t> pk_col_idx;
+    for (std::size_t i = 0; i < stmt.columns.size(); ++i) {
+        const std::string lower = to_lower_ascii(stmt.columns[i].name);
+        if (!seen_cols.insert(lower).second) {
+            return make_error(ErrorCode::SemanticError,
+                              "Duplicate column name: " + stmt.columns[i].name);
+        }
+        if (stmt.columns[i].primary_key) {
+            if (pk_col_idx.has_value()) {
+                return make_error(ErrorCode::SemanticError,
+                                  "Only a single PRIMARY KEY column is supported");
+            }
+            pk_col_idx = i;
+        }
+    }
+
+    TableInfo info{};
+    info.name = stmt.table_name;
+    info.columns = stmt.columns;
+
+    // Automatically create a unique B+ Tree index for PRIMARY KEY column.
+    if (pk_col_idx.has_value()) {
+        const ColumnDef& pk_col = info.columns[*pk_col_idx];
+        auto tree = index::BPlusTree::create(buffer_pool_, pk_col.type, /*unique=*/true,
+                                             txn_manager_, txn);
+        if (!tree) {
+            return std::unexpected(tree.error());
+        }
+        info.indexes.push_back(IndexInfo{
+            "__pk_" + info.name,
+            info.name,
+            pk_col.name,
+            static_cast<uint32_t>(*pk_col_idx),
+            pk_col.type,
+            tree->root_page_id(),
+            true,
+        });
+    }
+
+    auto created = catalog_->create_table(std::move(info), txn);
+    if (!created) {
+        return std::unexpected(created.error());
+    }
+
+    QueryResult res{};
+    res.message = "Created table '" + stmt.table_name + "'";
+    return res;
+}
+
+Result<QueryResult> QueryEngine::exec_drop_table(const DropTableStmt& stmt,
+                                                 transaction::Transaction* txn)
+{
+    if (catalog_->get_table(stmt.table_name) == nullptr) {
+        if (stmt.if_exists) {
+            QueryResult res{};
+            res.message = "Table '" + stmt.table_name + "' does not exist";
+            return res;
+        }
+        return make_error(ErrorCode::SemanticError,
+                          "Table does not exist: " + stmt.table_name);
+    }
+
+    if (auto res = catalog_->drop_table(stmt.table_name, txn); !res) {
+        return std::unexpected(res.error());
+    }
+
+    QueryResult res{};
+    res.message = "Dropped table '" + stmt.table_name + "'";
+    return res;
+}
+
+Result<QueryResult> QueryEngine::exec_create_index(const CreateIndexStmt& stmt,
+                                                   transaction::Transaction* txn)
+{
+    TableInfo* table = catalog_->get_table(stmt.table_name);
+    if (table == nullptr) {
+        return make_error(ErrorCode::SemanticError,
+                          "Table does not exist: " + stmt.table_name);
+    }
+    if (catalog_->index_exists(stmt.index_name)) {
+        return make_error(ErrorCode::SemanticError,
+                          "Index already exists: " + stmt.index_name);
+    }
+    auto col_idx = table->find_column(stmt.column_name);
+    if (!col_idx) {
+        return make_error(ErrorCode::SemanticError,
+                          "Column '" + stmt.column_name + "' does not exist in table '" +
+                              stmt.table_name + "'");
+    }
+
+    const ColumnDef& col = table->columns[*col_idx];
+    auto tree_res = index::BPlusTree::create(buffer_pool_, col.type, stmt.unique,
+                                             txn_manager_, txn);
+    if (!tree_res) {
+        return std::unexpected(tree_res.error());
+    }
+    index::BPlusTree tree = std::move(*tree_res);
+
+    // Backfill all existing live tuples into the newly created B+ Tree index.
+    ExecutionContext ctx{buffer_pool_, catalog_, txn_manager_, txn};
+    SeqScanExecutor scan(ctx, table);
+    if (auto r = scan.init(); !r) {
+        return std::unexpected(r.error());
+    }
+    while (true) {
+        auto row = scan.next();
+        if (!row) {
+            return std::unexpected(row.error());
+        }
+        if (!row->has_value()) {
+            break;
+        }
+        const Value& key = (**row)[*col_idx];
+        if (is_null(key)) {
+            continue;
+        }
+        if (auto ins = tree.insert(key, scan.last_rid(), txn); !ins) {
+            if (ins.error().code == ErrorCode::DuplicateKey) {
+                return make_error(ErrorCode::ConstraintViolation, ins.error().message);
+            }
+            return std::unexpected(ins.error());
+        }
+    }
+
+    IndexInfo info{
+        stmt.index_name,
+        table->name,
+        col.name,
+        static_cast<uint32_t>(*col_idx),
+        col.type,
+        tree.root_page_id(),
+        stmt.unique,
+    };
+    if (auto added = catalog_->add_index(table->name, std::move(info), txn); !added) {
+        return std::unexpected(added.error());
+    }
+
+    QueryResult res{};
+    res.message = "Created index '" + stmt.index_name + "' on " + table->name + "(" + col.name + ")";
+    return res;
+}
+
+Result<QueryResult> QueryEngine::exec_insert(const InsertStmt& stmt,
+                                             transaction::Transaction* txn)
+{
+    TableInfo* table = catalog_->get_table(stmt.table_name);
+    if (table == nullptr) {
+        return make_error(ErrorCode::SemanticError,
+                          "Table does not exist: " + stmt.table_name);
+    }
+
+    ExecutionContext ctx{buffer_pool_, catalog_, txn_manager_, txn};
+    InsertExecutor exec(ctx, table, stmt);
+    if (auto r = exec.init(); !r) {
+        return std::unexpected(r.error());
+    }
+    auto out = exec.next();
+    if (!out) {
+        return std::unexpected(out.error());
+    }
+
+    QueryResult res{};
+    res.affected_rows = exec.affected_rows();
+    res.message = "Inserted " + std::to_string(res.affected_rows) + " row(s)";
+    return res;
+}
+
+Result<QueryResult> QueryEngine::exec_select(const SelectStmt& stmt,
+                                             transaction::Transaction* txn)
+{
+    const TableInfo* table = catalog_->get_table(stmt.table_name);
+    if (table == nullptr) {
+        return make_error(ErrorCode::SemanticError,
+                          "Table does not exist: " + stmt.table_name);
+    }
+
+    ExecutionContext ctx{buffer_pool_, catalog_, txn_manager_, txn};
+    bool used_index = false;
+    std::unique_ptr<Executor> plan =
+        build_scan_executor(ctx, table, stmt.where_clause.get(), used_index);
+
+    // Apply ORDER BY before projection so ORDER BY can reference any table column.
+    if (!stmt.order_by.empty()) {
+        plan = std::make_unique<SortExecutor>(std::move(plan), table, stmt.order_by);
+    }
+
+    plan = std::make_unique<ProjectExecutor>(std::move(plan), table, stmt.select_list);
+
+    if (stmt.limit.has_value()) {
+        plan = std::make_unique<LimitExecutor>(std::move(plan), *stmt.limit);
+    }
+
+    if (auto r = plan->init(); !r) {
+        return std::unexpected(r.error());
+    }
+
+    QueryResult res{};
+    res.columns = plan->output_columns();
+    res.used_index = used_index;
+
+    while (true) {
+        auto row = plan->next();
+        if (!row) {
+            return std::unexpected(row.error());
+        }
+        if (!row->has_value()) {
+            break;
+        }
+        res.rows.push_back(std::move(**row));
+    }
+    res.affected_rows = res.rows.size();
+    return res;
+}
+
+Result<QueryResult> QueryEngine::exec_update(const UpdateStmt& stmt,
+                                             transaction::Transaction* txn)
+{
+    TableInfo* table = catalog_->get_table(stmt.table_name);
+    if (table == nullptr) {
+        return make_error(ErrorCode::SemanticError,
+                          "Table does not exist: " + stmt.table_name);
+    }
+
+    ExecutionContext ctx{buffer_pool_, catalog_, txn_manager_, txn};
+    bool used_index = false;
+    auto scan = build_scan_executor(ctx, table, stmt.where_clause.get(), used_index);
+    UpdateExecutor exec(ctx, table, std::move(scan), stmt);
+
+    if (auto r = exec.init(); !r) {
+        return std::unexpected(r.error());
+    }
+    auto out = exec.next();
+    if (!out) {
+        return std::unexpected(out.error());
+    }
+
+    QueryResult res{};
+    res.affected_rows = exec.affected_rows();
+    res.used_index = used_index;
+    res.message = "Updated " + std::to_string(res.affected_rows) + " row(s)";
+    return res;
+}
+
+Result<QueryResult> QueryEngine::exec_delete(const DeleteStmt& stmt,
+                                             transaction::Transaction* txn)
+{
+    TableInfo* table = catalog_->get_table(stmt.table_name);
+    if (table == nullptr) {
+        return make_error(ErrorCode::SemanticError,
+                          "Table does not exist: " + stmt.table_name);
+    }
+
+    ExecutionContext ctx{buffer_pool_, catalog_, txn_manager_, txn};
+    bool used_index = false;
+    auto scan = build_scan_executor(ctx, table, stmt.where_clause.get(), used_index);
+    DeleteExecutor exec(ctx, table, std::move(scan));
+
+    if (auto r = exec.init(); !r) {
+        return std::unexpected(r.error());
+    }
+    auto out = exec.next();
+    if (!out) {
+        return std::unexpected(out.error());
+    }
+
+    QueryResult res{};
+    res.affected_rows = exec.affected_rows();
+    res.used_index = used_index;
+    res.message = "Deleted " + std::to_string(res.affected_rows) + " row(s)";
+    return res;
+}
+
+} // namespace tinydb::query

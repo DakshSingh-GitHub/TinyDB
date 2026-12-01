@@ -1,0 +1,149 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <optional>
+#include <utility>
+#include <vector>
+
+#include "tinydb/common/config.hpp"
+#include "tinydb/common/status.hpp"
+#include "tinydb/common/types.hpp"
+#include "tinydb/storage/buffer_pool.hpp"
+#include "tinydb/transaction/transaction_manager.hpp"
+
+namespace tinydb::index {
+
+struct IndexEntry {
+    Value key;
+    RID rid;
+};
+
+class BPlusTree {
+public:
+    using RootChangeCallback = std::function<Result<void>(PageID new_root)>;
+
+    // Range scan iterator over doubly-linked B+ Tree leaf pages.
+    class RangeIterator {
+    public:
+        RangeIterator() = default;
+
+        [[nodiscard]] Result<std::optional<IndexEntry>> next();
+        [[nodiscard]] bool done() const noexcept { return done_; }
+
+    private:
+        friend class BPlusTree;
+
+        RangeIterator(const BPlusTree* tree, PageID start_leaf, std::optional<Value> low,
+                      std::optional<Value> high, bool low_inclusive, bool high_inclusive);
+
+        [[nodiscard]] Result<void> load_leaf(PageID page_id);
+
+        const BPlusTree* tree_{nullptr};
+        PageID current_leaf_{INVALID_PAGE_ID};
+        PageID next_leaf_{INVALID_PAGE_ID};
+        std::vector<IndexEntry> current_entries_;
+        std::size_t current_index_{0};
+        std::optional<Value> low_;
+        std::optional<Value> high_;
+        bool low_inclusive_{true};
+        bool high_inclusive_{true};
+        bool initialized_{false};
+        bool done_{false};
+    };
+
+    BPlusTree(storage::BufferPool* buffer_pool, PageID root_page_id, DataType key_type,
+              bool unique = false, transaction::TransactionManager* txn_manager = nullptr,
+              RootChangeCallback on_root_change = {}, std::size_t max_order = 0);
+
+    // Allocates and initializes an empty root leaf page for a new B+ Tree.
+    [[nodiscard]] static Result<BPlusTree> create(
+        storage::BufferPool* buffer_pool, DataType key_type, bool unique = false,
+        transaction::TransactionManager* txn_manager = nullptr,
+        transaction::Transaction* txn = nullptr, RootChangeCallback on_root_change = {},
+        std::size_t max_order = 0);
+
+    [[nodiscard]] PageID root_page_id() const noexcept { return root_page_id_; }
+    [[nodiscard]] DataType key_type() const noexcept { return key_type_; }
+    [[nodiscard]] bool is_unique() const noexcept { return unique_; }
+
+    [[nodiscard]] Result<void> insert(const Value& key, RID rid,
+                                      transaction::Transaction* txn = nullptr);
+    [[nodiscard]] Result<bool> remove(const Value& key, transaction::Transaction* txn = nullptr);
+    [[nodiscard]] Result<bool> remove(const Value& key, RID rid,
+                                      transaction::Transaction* txn = nullptr);
+
+    [[nodiscard]] Result<std::optional<RID>> find(const Value& key) const;
+    [[nodiscard]] Result<std::vector<RID>> find_all(const Value& key) const;
+
+    [[nodiscard]] RangeIterator range_scan(std::optional<Value> low = std::nullopt,
+                                           std::optional<Value> high = std::nullopt,
+                                           bool low_inclusive = true,
+                                           bool high_inclusive = true) const;
+
+    // Diagnostic/test helper: verifies tree height and returns total entry count.
+    [[nodiscard]] Result<std::size_t> count_entries() const;
+
+private:
+    struct CompositeKey {
+        Value key;
+        RID rid;
+    };
+
+    struct Node {
+        PageID page_id{INVALID_PAGE_ID};
+        PageID parent_page_id{INVALID_PAGE_ID};
+        PageID next_page_id{INVALID_PAGE_ID};
+        PageID prev_page_id{INVALID_PAGE_ID};
+        bool is_leaf{true};
+        DataType key_type{DataType::INT64};
+        bool is_unique{false};
+
+        // Leaf entries (used when is_leaf == true)
+        std::vector<IndexEntry> leaf_entries;
+
+        // Internal node keys & children (used when is_leaf == false; children.size() == keys.size() + 1)
+        std::vector<CompositeKey> internal_keys;
+        std::vector<PageID> children;
+    };
+
+    static constexpr std::size_t HEADER_SIZE = 32;
+    static constexpr std::size_t MAX_PAYLOAD_BYTES = PAGE_SIZE - HEADER_SIZE;
+
+    [[nodiscard]] static int compare_composite(const CompositeKey& a,
+                                               const CompositeKey& b) noexcept;
+    [[nodiscard]] static std::size_t node_payload_size(const Node& node) noexcept;
+
+    [[nodiscard]] bool node_overflows(const Node& node) const noexcept;
+    [[nodiscard]] bool node_underflows(const Node& node) const noexcept;
+    [[nodiscard]] bool can_borrow_from(const Node& sibling) const noexcept;
+    [[nodiscard]] bool can_merge(const Node& left, const Node& right,
+                                 const CompositeKey* pull_down_key) const noexcept;
+
+    [[nodiscard]] Result<Node> read_node(PageID page_id) const;
+    [[nodiscard]] Result<void> write_node(const Node& node, transaction::Transaction* txn);
+    [[nodiscard]] Result<Node> allocate_node(bool is_leaf, transaction::Transaction* txn);
+
+    [[nodiscard]] Result<PageID> find_leaf_page(const CompositeKey& target) const;
+    [[nodiscard]] Result<PageID> find_leftmost_leaf() const;
+
+    [[nodiscard]] Result<void> insert_into_parent(PageID left_id, const CompositeKey& sep_key,
+                                                  PageID right_id,
+                                                  transaction::Transaction* txn);
+    [[nodiscard]] Result<void> split_internal(Node& node, transaction::Transaction* txn);
+    [[nodiscard]] Result<void> handle_underflow(Node& node, transaction::Transaction* txn);
+    [[nodiscard]] Result<void> update_parent_pointer(PageID child_id, PageID new_parent_id,
+                                                     transaction::Transaction* txn);
+    [[nodiscard]] Result<void> set_root(PageID new_root);
+
+    storage::BufferPool* buffer_pool_;
+    PageID root_page_id_{INVALID_PAGE_ID};
+    DataType key_type_{DataType::INT64};
+    bool unique_{false};
+    transaction::TransactionManager* txn_manager_{nullptr};
+    RootChangeCallback on_root_change_;
+    std::size_t max_order_{0};
+};
+
+} // namespace tinydb::index

@@ -1,0 +1,388 @@
+#include "tinydb/common/serializer.hpp"
+
+#include <array>
+#include <bit>
+#include <cstring>
+#include <limits>
+
+namespace tinydb {
+
+namespace {
+
+constexpr std::array<uint32_t, 256> make_crc32_table() noexcept
+{
+    std::array<uint32_t, 256> table{};
+    for (uint32_t i = 0; i < 256; ++i) {
+        uint32_t c = i;
+        for (int k = 0; k < 8; ++k) {
+            if ((c & 1U) != 0U) {
+                c = 0xEDB88320U ^ (c >> 1U);
+            } else {
+                c >>= 1U;
+            }
+        }
+        table[i] = c;
+    }
+    return table;
+}
+
+inline constexpr auto kCrc32Table = make_crc32_table();
+
+} // namespace
+
+uint32_t compute_crc32(std::span<const std::byte> data) noexcept
+{
+    uint32_t crc = 0xFFFFFFFFU;
+    for (std::byte b : data) {
+        const auto byte_val = static_cast<uint8_t>(b);
+        crc = kCrc32Table[(crc ^ byte_val) & 0xFFU] ^ (crc >> 8U);
+    }
+    return crc ^ 0xFFFFFFFFU;
+}
+
+Result<void> BinaryWriter::write_u8(uint8_t value) noexcept
+{
+    if (remaining() < 1) {
+        return make_error(ErrorCode::OutOfMemory, "BinaryWriter buffer overflow writing u8");
+    }
+    buffer_[offset_++] = static_cast<std::byte>(value);
+    return {};
+}
+
+Result<void> BinaryWriter::write_u16(uint16_t value) noexcept
+{
+    if (remaining() < 2) {
+        return make_error(ErrorCode::OutOfMemory, "BinaryWriter buffer overflow writing u16");
+    }
+    buffer_[offset_++] = static_cast<std::byte>(value & 0xFFU);
+    buffer_[offset_++] = static_cast<std::byte>((value >> 8U) & 0xFFU);
+    return {};
+}
+
+Result<void> BinaryWriter::write_u32(uint32_t value) noexcept
+{
+    if (remaining() < 4) {
+        return make_error(ErrorCode::OutOfMemory, "BinaryWriter buffer overflow writing u32");
+    }
+    for (int i = 0; i < 4; ++i) {
+        buffer_[offset_++] = static_cast<std::byte>((value >> (i * 8)) & 0xFFU);
+    }
+    return {};
+}
+
+Result<void> BinaryWriter::write_u64(uint64_t value) noexcept
+{
+    if (remaining() < 8) {
+        return make_error(ErrorCode::OutOfMemory, "BinaryWriter buffer overflow writing u64");
+    }
+    for (int i = 0; i < 8; ++i) {
+        buffer_[offset_++] = static_cast<std::byte>((value >> (i * 8)) & 0xFFU);
+    }
+    return {};
+}
+
+Result<void> BinaryWriter::write_i64(int64_t value) noexcept
+{
+    return write_u64(static_cast<uint64_t>(value));
+}
+
+Result<void> BinaryWriter::write_f64(double value) noexcept
+{
+    return write_u64(std::bit_cast<uint64_t>(value));
+}
+
+Result<void> BinaryWriter::write_bool(bool value) noexcept
+{
+    return write_u8(value ? 1U : 0U);
+}
+
+Result<void> BinaryWriter::write_bytes(std::span<const std::byte> data) noexcept
+{
+    if (remaining() < data.size()) {
+        return make_error(ErrorCode::OutOfMemory, "BinaryWriter buffer overflow writing bytes");
+    }
+    if (!data.empty()) {
+        std::memcpy(buffer_.data() + offset_, data.data(), data.size());
+        offset_ += data.size();
+    }
+    return {};
+}
+
+Result<void> BinaryWriter::write_string(std::string_view value) noexcept
+{
+    if (value.size() > std::numeric_limits<uint32_t>::max()) {
+        return make_error(ErrorCode::InvalidArgument, "String exceeds maximum encodable length");
+    }
+    if (remaining() < 4 + value.size()) {
+        return make_error(ErrorCode::OutOfMemory, "BinaryWriter buffer overflow writing string");
+    }
+    auto res = write_u32(static_cast<uint32_t>(value.size()));
+    if (!res) {
+        return res;
+    }
+    if (!value.empty()) {
+        std::memcpy(buffer_.data() + offset_, value.data(), value.size());
+        offset_ += value.size();
+    }
+    return {};
+}
+
+Result<void> BinaryWriter::write_rid(RID rid) noexcept
+{
+    if (auto res = write_u32(rid.page_id); !res) {
+        return res;
+    }
+    return write_u16(rid.slot_id);
+}
+
+Result<void> BinaryWriter::write_value(const Value& value) noexcept
+{
+    const DataType type = value_type(value);
+    if (auto res = write_u8(static_cast<uint8_t>(type)); !res) {
+        return res;
+    }
+    switch (type) {
+    case DataType::NULL_TYPE:
+        return {};
+    case DataType::INT64:
+        return write_i64(std::get<int64_t>(value));
+    case DataType::DOUBLE:
+        return write_f64(std::get<double>(value));
+    case DataType::VARCHAR:
+        return write_string(std::get<std::string>(value));
+    case DataType::BOOL:
+        return write_bool(std::get<bool>(value));
+    }
+    return make_error(ErrorCode::InvalidArgument, "Unknown Value type");
+}
+
+Result<void> BinaryWriter::write_tuple(const Tuple& tuple) noexcept
+{
+    if (tuple.size() > std::numeric_limits<uint16_t>::max()) {
+        return make_error(ErrorCode::InvalidArgument, "Tuple column count exceeds u16");
+    }
+    if (auto res = write_u16(static_cast<uint16_t>(tuple.size())); !res) {
+        return res;
+    }
+    for (const auto& val : tuple) {
+        if (auto res = write_value(val); !res) {
+            return res;
+        }
+    }
+    return {};
+}
+
+Result<uint8_t> BinaryReader::read_u8() noexcept
+{
+    if (remaining() < 1) {
+        return make_error(ErrorCode::CorruptPage, "BinaryReader unexpected EOF reading u8");
+    }
+    return static_cast<uint8_t>(buffer_[offset_++]);
+}
+
+Result<uint16_t> BinaryReader::read_u16() noexcept
+{
+    if (remaining() < 2) {
+        return make_error(ErrorCode::CorruptPage, "BinaryReader unexpected EOF reading u16");
+    }
+    const auto b0 = static_cast<uint16_t>(static_cast<uint8_t>(buffer_[offset_++]));
+    const auto b1 = static_cast<uint16_t>(static_cast<uint8_t>(buffer_[offset_++]));
+    return static_cast<uint16_t>(b0 | (b1 << 8U));
+}
+
+Result<uint32_t> BinaryReader::read_u32() noexcept
+{
+    if (remaining() < 4) {
+        return make_error(ErrorCode::CorruptPage, "BinaryReader unexpected EOF reading u32");
+    }
+    uint32_t result = 0;
+    for (int i = 0; i < 4; ++i) {
+        result |= static_cast<uint32_t>(static_cast<uint8_t>(buffer_[offset_++])) << (i * 8);
+    }
+    return result;
+}
+
+Result<uint64_t> BinaryReader::read_u64() noexcept
+{
+    if (remaining() < 8) {
+        return make_error(ErrorCode::CorruptPage, "BinaryReader unexpected EOF reading u64");
+    }
+    uint64_t result = 0;
+    for (int i = 0; i < 8; ++i) {
+        result |= static_cast<uint64_t>(static_cast<uint8_t>(buffer_[offset_++])) << (i * 8);
+    }
+    return result;
+}
+
+Result<int64_t> BinaryReader::read_i64() noexcept
+{
+    auto val = read_u64();
+    if (!val) {
+        return std::unexpected(val.error());
+    }
+    return static_cast<int64_t>(*val);
+}
+
+Result<double> BinaryReader::read_f64() noexcept
+{
+    auto val = read_u64();
+    if (!val) {
+        return std::unexpected(val.error());
+    }
+    return std::bit_cast<double>(*val);
+}
+
+Result<bool> BinaryReader::read_bool() noexcept
+{
+    auto val = read_u8();
+    if (!val) {
+        return std::unexpected(val.error());
+    }
+    if (*val > 1U) {
+        return make_error(ErrorCode::CorruptPage, "Invalid boolean byte in stream");
+    }
+    return *val == 1U;
+}
+
+Result<std::span<const std::byte>> BinaryReader::read_bytes(std::size_t count) noexcept
+{
+    if (remaining() < count) {
+        return make_error(ErrorCode::CorruptPage, "BinaryReader unexpected EOF reading bytes");
+    }
+    auto slice = buffer_.subspan(offset_, count);
+    offset_ += count;
+    return slice;
+}
+
+Result<std::string> BinaryReader::read_string()
+{
+    auto len = read_u32();
+    if (!len) {
+        return std::unexpected(len.error());
+    }
+    if (remaining() < *len) {
+        return make_error(ErrorCode::CorruptPage, "BinaryReader unexpected EOF reading string");
+    }
+    std::string out(*len, '\0');
+    if (*len > 0) {
+        std::memcpy(out.data(), buffer_.data() + offset_, *len);
+        offset_ += *len;
+    }
+    return out;
+}
+
+Result<RID> BinaryReader::read_rid() noexcept
+{
+    auto pid = read_u32();
+    if (!pid) {
+        return std::unexpected(pid.error());
+    }
+    auto sid = read_u16();
+    if (!sid) {
+        return std::unexpected(sid.error());
+    }
+    return RID{*pid, *sid};
+}
+
+Result<Value> BinaryReader::read_value()
+{
+    auto tag = read_u8();
+    if (!tag) {
+        return std::unexpected(tag.error());
+    }
+    switch (static_cast<DataType>(*tag)) {
+    case DataType::NULL_TYPE:
+        return Value{std::monostate{}};
+    case DataType::INT64: {
+        auto v = read_i64();
+        if (!v) {
+            return std::unexpected(v.error());
+        }
+        return Value{*v};
+    }
+    case DataType::DOUBLE: {
+        auto v = read_f64();
+        if (!v) {
+            return std::unexpected(v.error());
+        }
+        return Value{*v};
+    }
+    case DataType::VARCHAR: {
+        auto v = read_string();
+        if (!v) {
+            return std::unexpected(v.error());
+        }
+        return Value{std::move(*v)};
+    }
+    case DataType::BOOL: {
+        auto v = read_bool();
+        if (!v) {
+            return std::unexpected(v.error());
+        }
+        return Value{*v};
+    }
+    }
+    return make_error(ErrorCode::CorruptPage, "Unknown Value type tag in stream");
+}
+
+Result<Tuple> BinaryReader::read_tuple()
+{
+    auto count = read_u16();
+    if (!count) {
+        return std::unexpected(count.error());
+    }
+    Tuple tuple;
+    tuple.reserve(*count);
+    for (uint16_t i = 0; i < *count; ++i) {
+        auto val = read_value();
+        if (!val) {
+            return std::unexpected(val.error());
+        }
+        tuple.push_back(std::move(*val));
+    }
+    return tuple;
+}
+
+std::size_t serialized_value_size(const Value& value) noexcept
+{
+    const DataType type = value_type(value);
+    switch (type) {
+    case DataType::NULL_TYPE:
+        return 1;
+    case DataType::INT64:
+    case DataType::DOUBLE:
+        return 1 + 8;
+    case DataType::VARCHAR:
+        return 1 + 4 + std::get<std::string>(value).size();
+    case DataType::BOOL:
+        return 1 + 1;
+    }
+    return 1;
+}
+
+std::size_t serialized_tuple_size(const Tuple& tuple) noexcept
+{
+    std::size_t total = 2; // u16 column count
+    for (const auto& val : tuple) {
+        total += serialized_value_size(val);
+    }
+    return total;
+}
+
+Result<std::vector<std::byte>> serialize_tuple(const Tuple& tuple)
+{
+    std::vector<std::byte> out(serialized_tuple_size(tuple));
+    BinaryWriter writer(out);
+    if (auto res = writer.write_tuple(tuple); !res) {
+        return std::unexpected(res.error());
+    }
+    return out;
+}
+
+Result<Tuple> deserialize_tuple(std::span<const std::byte> data)
+{
+    BinaryReader reader(data);
+    return reader.read_tuple();
+}
+
+} // namespace tinydb

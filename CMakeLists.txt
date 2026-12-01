@@ -2,17 +2,39 @@ cmake_minimum_required(VERSION 3.24)
 
 project(TinyDB VERSION 0.1.0 LANGUAGES CXX)
 
+set(CMAKE_CXX_STANDARD 23)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
 include(CTest)
 
 option(TINYDB_ENABLE_SANITIZERS "Enable AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
+option(TINYDB_BUILD_BENCHMARKS "Build TinyDB benchmarks" ON)
+option(TINYDB_BUILD_EXAMPLES "Build TinyDB examples" ON)
 
-add_library(tinydb
+add_library(tinydb_core STATIC
+    src/common/serializer.cpp
+    src/common/types.cpp
+    src/database.cpp
+    src/index/bplus_tree.cpp
+    src/query/catalog.cpp
+    src/query/executor.cpp
+    src/query/lexer.cpp
+    src/query/parser.cpp
+    src/storage/buffer_pool.cpp
+    src/storage/deserializer.cpp
+    src/storage/disk_manager.cpp
+    src/storage/serializer.cpp
+    src/storage/slotted_page.cpp
+    src/transaction/transaction_manager.cpp
+    src/transaction/wal_manager.cpp
     src/version.cpp
 )
-add_library(tinydb::tinydb ALIAS tinydb)
+add_library(tinydb::core ALIAS tinydb_core)
+add_library(tinydb::tinydb ALIAS tinydb_core)
 
-target_compile_features(tinydb PUBLIC cxx_std_20)
-target_include_directories(tinydb
+target_compile_features(tinydb_core PUBLIC cxx_std_23)
+target_include_directories(tinydb_core
     PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
         $<INSTALL_INTERFACE:include>
@@ -45,13 +67,27 @@ function(tinydb_enable_sanitizers target)
     endif()
 endfunction()
 
+tinydb_enable_warnings(tinydb_core)
+tinydb_enable_sanitizers(tinydb_core)
+
+add_executable(tinydb main.cpp)
+target_link_libraries(tinydb PRIVATE tinydb_core)
 tinydb_enable_warnings(tinydb)
 tinydb_enable_sanitizers(tinydb)
 
-add_executable(tinydb_cli main.cpp)
-target_link_libraries(tinydb_cli PRIVATE tinydb::tinydb)
-tinydb_enable_warnings(tinydb_cli)
-tinydb_enable_sanitizers(tinydb_cli)
+if(TINYDB_BUILD_BENCHMARKS)
+    add_executable(tinydb_bench benchmarks/bench_main.cpp)
+    target_link_libraries(tinydb_bench PRIVATE tinydb_core)
+    tinydb_enable_warnings(tinydb_bench)
+    tinydb_enable_sanitizers(tinydb_bench)
+endif()
+
+if(TINYDB_BUILD_EXAMPLES)
+    add_executable(tinydb_quickstart examples/quickstart.cpp)
+    target_link_libraries(tinydb_quickstart PRIVATE tinydb_core)
+    tinydb_enable_warnings(tinydb_quickstart)
+    tinydb_enable_sanitizers(tinydb_quickstart)
+endif()
 
 if(BUILD_TESTING)
     include(FetchContent)

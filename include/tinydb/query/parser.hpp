@@ -1,0 +1,57 @@
+#pragma once
+
+#include <cstddef>
+#include <string_view>
+#include <vector>
+
+#include "tinydb/common/status.hpp"
+#include "tinydb/query/ast.hpp"
+#include "tinydb/query/lexer.hpp"
+
+namespace tinydb::query {
+
+class Parser {
+public:
+    explicit Parser(std::vector<Token> tokens) noexcept : tokens_(std::move(tokens)) {}
+
+    [[nodiscard]] static Result<std::vector<Statement>> parse_sql(std::string_view sql);
+    [[nodiscard]] static Result<Statement> parse_single(std::string_view sql);
+
+    [[nodiscard]] Result<std::vector<Statement>> parse_all();
+
+private:
+    [[nodiscard]] const Token& peek(std::size_t ahead = 0) const noexcept;
+    const Token& advance() noexcept;
+    [[nodiscard]] bool check(TokenType type) const noexcept;
+    bool match(TokenType type) noexcept;
+    [[nodiscard]] Result<Token> expect(TokenType type, std::string_view expected_desc);
+
+    [[nodiscard]] Result<Statement> parse_statement();
+    [[nodiscard]] Result<Statement> parse_create();
+    [[nodiscard]] Result<Statement> parse_create_table();
+    [[nodiscard]] Result<Statement> parse_create_index(bool unique);
+    [[nodiscard]] Result<Statement> parse_drop_table();
+    [[nodiscard]] Result<Statement> parse_insert();
+    [[nodiscard]] Result<Statement> parse_select();
+    [[nodiscard]] Result<Statement> parse_update();
+    [[nodiscard]] Result<Statement> parse_delete();
+
+    [[nodiscard]] Result<DataType> parse_data_type();
+    [[nodiscard]] Result<std::string> parse_identifier(std::string_view role);
+
+    // Expression parsing (lowest to highest precedence)
+    [[nodiscard]] Result<ExprPtr> parse_expr();
+    [[nodiscard]] Result<ExprPtr> parse_or();
+    [[nodiscard]] Result<ExprPtr> parse_and();
+    [[nodiscard]] Result<ExprPtr> parse_not();
+    [[nodiscard]] Result<ExprPtr> parse_comparison();
+    [[nodiscard]] Result<ExprPtr> parse_additive();
+    [[nodiscard]] Result<ExprPtr> parse_multiplicative();
+    [[nodiscard]] Result<ExprPtr> parse_unary();
+    [[nodiscard]] Result<ExprPtr> parse_primary();
+
+    std::vector<Token> tokens_;
+    std::size_t pos_{0};
+};
+
+} // namespace tinydb::query

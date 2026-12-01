@@ -1,0 +1,305 @@
+#include "tinydb/query/lexer.hpp"
+
+#include <cctype>
+#include <unordered_map>
+
+namespace tinydb::query {
+
+namespace {
+
+TokenType lookup_keyword(const std::string& upper)
+{
+    static const std::unordered_map<std::string, TokenType> kKeywords = {
+        {"SELECT", TokenType::KW_SELECT},
+        {"FROM", TokenType::KW_FROM},
+        {"WHERE", TokenType::KW_WHERE},
+        {"INSERT", TokenType::KW_INSERT},
+        {"INTO", TokenType::KW_INTO},
+        {"VALUES", TokenType::KW_VALUES},
+        {"UPDATE", TokenType::KW_UPDATE},
+        {"SET", TokenType::KW_SET},
+        {"DELETE", TokenType::KW_DELETE},
+        {"CREATE", TokenType::KW_CREATE},
+        {"DROP", TokenType::KW_DROP},
+        {"TABLE", TokenType::KW_TABLE},
+        {"INDEX", TokenType::KW_INDEX},
+        {"UNIQUE", TokenType::KW_UNIQUE},
+        {"ON", TokenType::KW_ON},
+        {"PRIMARY", TokenType::KW_PRIMARY},
+        {"KEY", TokenType::KW_KEY},
+        {"NOT", TokenType::KW_NOT},
+        {"NULL", TokenType::KW_NULL},
+        {"AND", TokenType::KW_AND},
+        {"OR", TokenType::KW_OR},
+        {"IS", TokenType::KW_IS},
+        {"AS", TokenType::KW_AS},
+        {"ORDER", TokenType::KW_ORDER},
+        {"BY", TokenType::KW_BY},
+        {"ASC", TokenType::KW_ASC},
+        {"DESC", TokenType::KW_DESC},
+        {"LIMIT", TokenType::KW_LIMIT},
+        {"BEGIN", TokenType::KW_BEGIN},
+        {"COMMIT", TokenType::KW_COMMIT},
+        {"ROLLBACK", TokenType::KW_ROLLBACK},
+        {"TRANSACTION", TokenType::KW_TRANSACTION},
+        {"IF", TokenType::KW_IF},
+        {"EXISTS", TokenType::KW_EXISTS},
+        {"TRUE", TokenType::KW_TRUE},
+        {"FALSE", TokenType::KW_FALSE},
+        {"INT", TokenType::KW_INT},
+        {"INTEGER", TokenType::KW_INT},
+        {"BIGINT", TokenType::KW_INT},
+        {"INT64", TokenType::KW_INT},
+        {"DOUBLE", TokenType::KW_DOUBLE},
+        {"FLOAT", TokenType::KW_DOUBLE},
+        {"REAL", TokenType::KW_DOUBLE},
+        {"VARCHAR", TokenType::KW_VARCHAR},
+        {"TEXT", TokenType::KW_VARCHAR},
+        {"STRING", TokenType::KW_VARCHAR},
+        {"CHAR", TokenType::KW_VARCHAR},
+        {"BOOL", TokenType::KW_BOOL},
+        {"BOOLEAN", TokenType::KW_BOOL},
+    };
+    auto it = kKeywords.find(upper);
+    return it != kKeywords.end() ? it->second : TokenType::IDENTIFIER;
+}
+
+} // namespace
+
+char Lexer::peek(std::size_t ahead) const noexcept
+{
+    if (pos_ + ahead >= input_.size()) {
+        return '\0';
+    }
+    return input_[pos_ + ahead];
+}
+
+char Lexer::advance() noexcept
+{
+    if (pos_ >= input_.size()) {
+        return '\0';
+    }
+    const char c = input_[pos_++];
+    if (c == '\n') {
+        ++line_;
+        col_ = 1;
+    } else {
+        ++col_;
+    }
+    return c;
+}
+
+void Lexer::skip_whitespace_and_comments()
+{
+    while (pos_ < input_.size()) {
+        const char c = peek();
+        if (std::isspace(static_cast<unsigned char>(c)) != 0) {
+            advance();
+            continue;
+        }
+        // SQL single-line comment: -- ...
+        if (c == '-' && peek(1) == '-') {
+            while (pos_ < input_.size() && peek() != '\n') {
+                advance();
+            }
+            continue;
+        }
+        // C-style block comment: /* ... */
+        if (c == '/' && peek(1) == '*') {
+            advance();
+            advance();
+            while (pos_ < input_.size() && !(peek() == '*' && peek(1) == '/')) {
+                advance();
+            }
+            if (pos_ < input_.size()) {
+                advance();
+                advance();
+            }
+            continue;
+        }
+        break;
+    }
+}
+
+Result<std::vector<Token>> Lexer::tokenize()
+{
+    std::vector<Token> tokens;
+    while (true) {
+        skip_whitespace_and_comments();
+        const std::size_t tok_line = line_;
+        const std::size_t tok_col = col_;
+
+        if (pos_ >= input_.size()) {
+            tokens.push_back(Token{TokenType::END_OF_FILE, "", tok_line, tok_col});
+            break;
+        }
+
+        const char c = peek();
+
+        // String literal: '...' with '' escape
+        if (c == '\'') {
+            advance();
+            std::string literal;
+            bool closed = false;
+            while (pos_ < input_.size()) {
+                const char ch = advance();
+                if (ch == '\'') {
+                    if (peek() == '\'') {
+                        advance();
+                        literal.push_back('\'');
+                    } else {
+                        closed = true;
+                        break;
+                    }
+                } else {
+                    literal.push_back(ch);
+                }
+            }
+            if (!closed) {
+                return make_error(ErrorCode::SyntaxError,
+                                  "Unterminated string literal at line " +
+                                      std::to_string(tok_line) + ", col " +
+                                      std::to_string(tok_col));
+            }
+            tokens.push_back(Token{TokenType::STRING_LITERAL, std::move(literal), tok_line, tok_col});
+            continue;
+        }
+
+        // Quoted identifier: "..."
+        if (c == '"') {
+            advance();
+            std::string ident;
+            bool closed = false;
+            while (pos_ < input_.size()) {
+                const char ch = advance();
+                if (ch == '"') {
+                    closed = true;
+                    break;
+                }
+                ident.push_back(ch);
+            }
+            if (!closed) {
+                return make_error(ErrorCode::SyntaxError,
+                                  "Unterminated quoted identifier at line " +
+                                      std::to_string(tok_line));
+            }
+            tokens.push_back(Token{TokenType::IDENTIFIER, std::move(ident), tok_line, tok_col});
+            continue;
+        }
+
+        // Number literal
+        if (std::isdigit(static_cast<unsigned char>(c)) != 0) {
+            std::string num;
+            bool is_double = false;
+            while (std::isdigit(static_cast<unsigned char>(peek())) != 0) {
+                num.push_back(advance());
+            }
+            if (peek() == '.' && std::isdigit(static_cast<unsigned char>(peek(1))) != 0) {
+                is_double = true;
+                num.push_back(advance());
+                while (std::isdigit(static_cast<unsigned char>(peek())) != 0) {
+                    num.push_back(advance());
+                }
+            }
+            tokens.push_back(Token{
+                is_double ? TokenType::DOUBLE_LITERAL : TokenType::INT_LITERAL,
+                std::move(num),
+                tok_line,
+                tok_col,
+            });
+            continue;
+        }
+
+        // Identifier or keyword
+        if (std::isalpha(static_cast<unsigned char>(c)) != 0 || c == '_') {
+            std::string raw;
+            std::string upper;
+            while (std::isalnum(static_cast<unsigned char>(peek())) != 0 || peek() == '_') {
+                const char ch = advance();
+                raw.push_back(ch);
+                upper.push_back(static_cast<char>(std::toupper(static_cast<unsigned char>(ch))));
+            }
+            const TokenType tt = lookup_keyword(upper);
+            tokens.push_back(Token{tt, std::move(raw), tok_line, tok_col});
+            continue;
+        }
+
+        // Multi-character operators
+        if (c == '!' && peek(1) == '=') {
+            advance();
+            advance();
+            tokens.push_back(Token{TokenType::NEQ, "!=", tok_line, tok_col});
+            continue;
+        }
+        if (c == '<' && peek(1) == '>') {
+            advance();
+            advance();
+            tokens.push_back(Token{TokenType::NEQ, "<>", tok_line, tok_col});
+            continue;
+        }
+        if (c == '<' && peek(1) == '=') {
+            advance();
+            advance();
+            tokens.push_back(Token{TokenType::LTE, "<=", tok_line, tok_col});
+            continue;
+        }
+        if (c == '>' && peek(1) == '=') {
+            advance();
+            advance();
+            tokens.push_back(Token{TokenType::GTE, ">=", tok_line, tok_col});
+            continue;
+        }
+
+        // Single-character operators and punctuation
+        advance();
+        switch (c) {
+        case '=':
+            tokens.push_back(Token{TokenType::EQ, "=", tok_line, tok_col});
+            break;
+        case '<':
+            tokens.push_back(Token{TokenType::LT, "<", tok_line, tok_col});
+            break;
+        case '>':
+            tokens.push_back(Token{TokenType::GT, ">", tok_line, tok_col});
+            break;
+        case '+':
+            tokens.push_back(Token{TokenType::PLUS, "+", tok_line, tok_col});
+            break;
+        case '-':
+            tokens.push_back(Token{TokenType::MINUS, "-", tok_line, tok_col});
+            break;
+        case '*':
+            tokens.push_back(Token{TokenType::STAR, "*", tok_line, tok_col});
+            break;
+        case '/':
+            tokens.push_back(Token{TokenType::SLASH, "/", tok_line, tok_col});
+            break;
+        case '%':
+            tokens.push_back(Token{TokenType::PERCENT, "%", tok_line, tok_col});
+            break;
+        case '(':
+            tokens.push_back(Token{TokenType::LPAREN, "(", tok_line, tok_col});
+            break;
+        case ')':
+            tokens.push_back(Token{TokenType::RPAREN, ")", tok_line, tok_col});
+            break;
+        case ',':
+            tokens.push_back(Token{TokenType::COMMA, ",", tok_line, tok_col});
+            break;
+        case ';':
+            tokens.push_back(Token{TokenType::SEMICOLON, ";", tok_line, tok_col});
+            break;
+        case '.':
+            tokens.push_back(Token{TokenType::DOT, ".", tok_line, tok_col});
+            break;
+        default:
+            return make_error(ErrorCode::SyntaxError,
+                              std::string("Unexpected character '") + c + "' at line " +
+                                  std::to_string(tok_line) + ", col " +
+                                  std::to_string(tok_col));
+        }
+    }
+    return tokens;
+}
+
+} // namespace tinydb::query

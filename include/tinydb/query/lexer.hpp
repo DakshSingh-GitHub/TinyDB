@@ -1,0 +1,109 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "tinydb/common/status.hpp"
+
+namespace tinydb::query {
+
+enum class TokenType : uint8_t {
+    // Keywords
+    KW_SELECT,
+    KW_FROM,
+    KW_WHERE,
+    KW_INSERT,
+    KW_INTO,
+    KW_VALUES,
+    KW_UPDATE,
+    KW_SET,
+    KW_DELETE,
+    KW_CREATE,
+    KW_DROP,
+    KW_TABLE,
+    KW_INDEX,
+    KW_UNIQUE,
+    KW_ON,
+    KW_PRIMARY,
+    KW_KEY,
+    KW_NOT,
+    KW_NULL,
+    KW_AND,
+    KW_OR,
+    KW_IS,
+    KW_AS,
+    KW_ORDER,
+    KW_BY,
+    KW_ASC,
+    KW_DESC,
+    KW_LIMIT,
+    KW_BEGIN,
+    KW_COMMIT,
+    KW_ROLLBACK,
+    KW_TRANSACTION,
+    KW_IF,
+    KW_EXISTS,
+    KW_TRUE,
+    KW_FALSE,
+    KW_INT,
+    KW_DOUBLE,
+    KW_VARCHAR,
+    KW_BOOL,
+
+    // Identifiers & Literals
+    IDENTIFIER,
+    INT_LITERAL,
+    DOUBLE_LITERAL,
+    STRING_LITERAL,
+
+    // Operators
+    EQ,
+    NEQ,
+    LT,
+    LTE,
+    GT,
+    GTE,
+    PLUS,
+    MINUS,
+    STAR,
+    SLASH,
+    PERCENT,
+
+    // Punctuation
+    LPAREN,
+    RPAREN,
+    COMMA,
+    SEMICOLON,
+    DOT,
+
+    END_OF_FILE,
+};
+
+struct Token {
+    TokenType type{TokenType::END_OF_FILE};
+    std::string text;
+    std::size_t line{1};
+    std::size_t column{1};
+};
+
+class Lexer {
+public:
+    explicit Lexer(std::string_view input) noexcept : input_(input) {}
+
+    [[nodiscard]] Result<std::vector<Token>> tokenize();
+
+private:
+    [[nodiscard]] char peek(std::size_t ahead = 0) const noexcept;
+    char advance() noexcept;
+    void skip_whitespace_and_comments();
+
+    std::string_view input_;
+    std::size_t pos_{0};
+    std::size_t line_{1};
+    std::size_t col_{1};
+};
+
+} // namespace tinydb::query

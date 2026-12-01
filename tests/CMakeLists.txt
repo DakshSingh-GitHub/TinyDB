@@ -1,15 +1,46 @@
+include(GoogleTest)
+
 add_executable(tinydb_unit_tests
+    unit/bplus_tree_test.cpp
+    unit/buffer_pool_test.cpp
+    unit/parser_test.cpp
+    unit/serialization_test.cpp
+    unit/slotted_page_test.cpp
     unit/version_test.cpp
+    unit/wal_txn_test.cpp
 )
 
 target_link_libraries(tinydb_unit_tests
     PRIVATE
-        tinydb::tinydb
+        tinydb_core
         GTest::gtest_main
 )
-
 tinydb_enable_warnings(tinydb_unit_tests)
 tinydb_enable_sanitizers(tinydb_unit_tests)
-
-include(GoogleTest)
 gtest_discover_tests(tinydb_unit_tests)
+
+add_executable(tinydb_integration_tests
+    integration/sql_integration_test.cpp
+)
+
+target_link_libraries(tinydb_integration_tests
+    PRIVATE
+        tinydb_core
+        GTest::gtest_main
+)
+tinydb_enable_warnings(tinydb_integration_tests)
+tinydb_enable_sanitizers(tinydb_integration_tests)
+gtest_discover_tests(tinydb_integration_tests)
+
+add_executable(tinydb_recovery_tests
+    recovery/recovery_test.cpp
+)
+
+target_link_libraries(tinydb_recovery_tests
+    PRIVATE
+        tinydb_core
+        GTest::gtest_main
+)
+tinydb_enable_warnings(tinydb_recovery_tests)
+tinydb_enable_sanitizers(tinydb_recovery_tests)
+gtest_discover_tests(tinydb_recovery_tests)
