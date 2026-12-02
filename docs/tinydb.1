@@ -1,0 +1,266 @@
+.\" Manpage for tinydb.
+.\" Contact or report issues at the TinyDB repository.
+.TH TINYDB 1 "2026-12-02" "TinyDB 0.1.0" "User Commands"
+.SH NAME
+tinydb \- embedded ACID relational SQL database CLI and interactive shell
+.SH SYNOPSIS
+.B tinydb
+[\fB\-\-db\fR \fIpath\fR]
+[\fB\-\-exec\fR \fI"sql"\fR]
+[\fB\-\-version\fR]
+[\fB\-\-help\fR]
+.SH DESCRIPTION
+.B tinydb
+is a standalone, embedded, ACID-compliant relational SQL database engine
+and command-line interface written in C++23 with zero external runtime
+dependencies.
+.PP
+It provides a slotted-page disk storage engine, an LRU-K buffer pool,
+B+ Tree primary and secondary indexes, a Volcano-style query planner and
+executor, and ARIES-style Write-Ahead Logging (WAL) with crash recovery.
+.PP
+When invoked without
+.BR \-\-exec ,
+.B tinydb
+starts an interactive Read-Eval-Print Loop (REPL). If stdin is not a
+terminal (for example, when redirecting a SQL script), statements and
+meta-commands are read and executed from standard input until EOF.
+.SH OPTIONS
+.TP
+.BI \-\-db " path"
+Path to the database file to open or create. If the file does not exist,
+a new database is initialized. Defaults to
+.I tinydb.db
+in the current working directory.
+.TP
+.BI \-\-exec " ""sql"""
+Execute one or more semicolon-separated SQL statements non-interactively
+and exit. When multiple statements are provided, they are executed in
+order and the final statement's result is printed.
+.TP
+.BR \-v ", " \-\-version
+Print the TinyDB version string and exit.
+.TP
+.BR \-h ", " \-\-help
+Display CLI usage information and exit.
+.SH INTERACTIVE REPL
+In interactive mode, SQL statements must be terminated with a semicolon
+(\fB;\fR). Multi-line SQL statements are supported; the prompt changes to
+a continuation prompt (\fB...>\fR) until a semicolon is encountered.
+When an explicit transaction is active (\fBBEGIN;\fR), the prompt
+displays an asterisk (\fB*\fR) after the database name.
+.PP
+Meta-commands start with a dot (\fB.\fR) or slash (\fB/\fR) at the
+beginning of a line (outside an unfinished multi-line SQL statement) and
+do
+.B not
+end with a semicolon. On clean exit (\fB.exit\fR, \fB.quit\fR,
+\fB/exit\fR, \fB/quit\fR, or EOF),
+.B tinydb
+flushes dirty buffer pool pages and checkpoints the WAL.
+.SS Dot-Commands
+.TP
+.B .tables
+List all tables currently in the database.
+.TP
+.BR .schema " [\fItable\fR]"
+Print the
+.B CREATE TABLE
+and
+.B CREATE [UNIQUE] INDEX
+DDL statements for
+.IR table ,
+or for all tables if omitted.
+.TP
+.B .checkpoint
+Flush all dirty buffer pool pages to disk and checkpoint/truncate the WAL.
+.TP
+.B .stats
+Display storage and buffer pool statistics (\fBdb_path\fR, \fBpages\fR,
+\fBwal_bytes\fR, \fBtables\fR, \fBbuffer_pool_frames\fR,
+\fBbuffer_hits\fR, \fBbuffer_misses\fR, \fBbuffer_hit_ratio\fR,
+\fBbuffer_evictions\fR, \fBdisk_pages_read\fR, \fBdisk_pages_written\fR,
+and \fBactive_transaction\fR).
+.TP
+.B .help
+Show the REPL dot-command summary.
+.TP
+.BR .exit ", " .quit
+Checkpoint and exit
+.B tinydb
+cleanly.
+.SS Slash-Commands
+.TP
+.BR /clear ", " /cls
+Clear the terminal screen.
+.TP
+.BI /connect " path"
+Open or switch to another database file mid-session (checkpoints the
+current database first).
+.TP
+.BR /desc " \fItable\fR, " /describe " \fItable\fR"
+Display columns, data types, nullability, primary keys, and indexes for
+.IR table .
+.TP
+.BR /indexes " [\fItable\fR], " /idx " [\fItable\fR]"
+List B+ Tree indexes (index name, table, column, type, uniqueness, and
+root page) for one table or all tables.
+.TP
+.BR /count " [\fItable\fR]"
+Show row counts for one table or all tables.
+.TP
+.BI /explain " sql"
+Display the Volcano execution plan (\fBIndexScan\fR vs \fBSeqScan\fR,
+\fBFilter\fR, \fBSort\fR, \fBLimit\fR) without executing the query.
+.TP
+.BR /dump " [\fItable\fR] [\fIfile.sql\fR]"
+Export
+.B CREATE TABLE\fR,
+.B CREATE INDEX\fR,
+and
+.B INSERT INTO
+statements to standard output or to
+.IR file.sql .
+.TP
+.BR /format " <" table | csv | json >
+Set the query result output format to Unicode
+.B table
+(default),
+.BR csv ,
+or
+.BR json .
+.TP
+.BR /timing " [" on | off ]
+Toggle or display per-query execution timing and summary footers.
+.TP
+.B /wal
+Display WAL Log Sequence Numbers (\fBnext_lsn\fR, \fBflushed_lsn\fR,
+\fBwal_bytes\fR) and startup recovery statistics.
+.TP
+.BR /history " [" clear "], " /hist " [" clear ]
+Show numbered SQL statements executed in the current session, or clear
+the session history.
+.TP
+.BR /run " \fIfile\fR, " /source " \fIfile\fR"
+Execute SQL statements and meta-commands from
+.IR file .
+.TP
+.BI /export " file.csv sql"
+Execute a
+.B SELECT
+query and write the results to an RFC-4180 CSV file.
+.TP
+.BR /help ", " /?
+Show the slash-command summary.
+.TP
+.BR /exit ", " /quit
+Checkpoint and exit
+.B tinydb
+cleanly.
+.SH SUPPORTED SQL
+SQL keywords and identifiers are case-insensitive. Single-line comments
+starting with
+.B \-\-
+are supported.
+.SS Data Types
+.TP
+.BR INT " (" INTEGER ", " BIGINT ", " INT64 )
+64-bit signed integer.
+.TP
+.BR DOUBLE " (" FLOAT ", " REAL )
+64-bit IEEE-754 floating-point number.
+.TP
+.BR VARCHAR " / " VARCHAR(N) " (" TEXT ", " STRING ", " CHAR )
+Variable-length UTF-8 string.
+.TP
+.BR BOOL " (" BOOLEAN )
+Boolean value (\fBtrue\fR or \fBfalse\fR).
+.TP
+.B NULL
+SQL null value (with standard 3-valued logic).
+.SS Statements
+.TP
+.B DDL
+.BR "CREATE TABLE [IF NOT EXISTS]" ,
+.BR "DROP TABLE [IF EXISTS]" ,
+and
+.BR "CREATE [UNIQUE] INDEX ... ON ... (...)" .
+Column constraints include
+.B PRIMARY KEY
+and
+.BR "NOT NULL" .
+.TP
+.B DML
+.BR "INSERT INTO ... [VALUES ...]" ,
+.BR "SELECT ... FROM ... [WHERE ...] [ORDER BY ... ASC|DESC] [LIMIT ...]" ,
+.BR "UPDATE ... SET ... [WHERE ...]" ,
+and
+.BR "DELETE FROM ... [WHERE ...]" .
+Equality and range predicates on indexed columns automatically use B+ Tree
+.BR IndexScan .
+.TP
+.B Transactions
+Statements outside an explicit transaction auto-commit. Explicit
+transactions use
+.BR "BEGIN [TRANSACTION]" ,
+.BR "COMMIT [TRANSACTION]" ,
+and
+.BR "ROLLBACK [TRANSACTION]" .
+Nested
+.B BEGIN
+blocks are not supported.
+.SH FILES
+.TP
+.I tinydb.db
+Default database file when
+.B \-\-db
+is omitted.
+.TP
+.I <db_path>.wal
+Write-Ahead Log companion file created alongside the database file for
+durability and crash recovery.
+.SH EXIT STATUS
+.TP
+.B 0
+Successful execution, or
+.B \-\-help
+/
+.B \-\-version
+requested.
+.TP
+.B 1
+Invalid CLI arguments, failure to open the database, or SQL execution
+error in
+.B \-\-exec
+mode.
+.SH EXAMPLES
+Start an interactive session with a database file:
+.PP
+.RS
+.nf
+tinydb \-\-db store.db
+.fi
+.RE
+.PP
+Run one-shot SQL statements from the command line:
+.PP
+.RS
+.nf
+tinydb \-\-db store.db \-\-exec "CREATE TABLE users (id INT PRIMARY KEY, name VARCHAR(64) NOT NULL);"
+tinydb \-\-db store.db \-\-exec "INSERT INTO users VALUES (1, 'Alice'), (2, 'Bob');"
+tinydb \-\-db store.db \-\-exec "SELECT * FROM users ORDER BY id ASC;"
+.fi
+.RE
+.PP
+Execute a SQL script via standard input:
+.PP
+.RS
+.nf
+tinydb \-\-db store.db < schema.sql
+.fi
+.RE
+.SH SEE ALSO
+.I USAGE.md
+and
+.I docs/architecture.md
+in the TinyDB source repository.

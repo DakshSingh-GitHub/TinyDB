@@ -77,6 +77,7 @@ tinydb_enable_warnings(tinydb)
 tinydb_enable_sanitizers(tinydb)
 
 install(TARGETS tinydb RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+install(FILES docs/tinydb.1 DESTINATION ${CMAKE_INSTALL_MANDIR}/man1)
 
 if(TINYDB_BUILD_BENCHMARKS)
     add_executable(tinydb_bench benchmarks/bench_main.cpp)
