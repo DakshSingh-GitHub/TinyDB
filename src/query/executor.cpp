@@ -1099,8 +1099,12 @@ Result<std::optional<Tuple>> UpdateExecutor::next()
             }
 
             if (ctx_.txn != nullptr && ctx_.txn_manager != nullptr) {
-                auto lsn = ctx_.txn_manager->log_delete(*ctx_.txn, old_rid.page_id,
-                                                        old_rid.slot_id, *old_bytes);
+                Result<LSN> lsn =
+                    forwarded_old_slot
+                        ? ctx_.txn_manager->log_forward(*ctx_.txn, old_rid.page_id,
+                                                        old_rid.slot_id, *old_bytes, new_rid)
+                        : ctx_.txn_manager->log_delete(*ctx_.txn, old_rid.page_id,
+                                                       old_rid.slot_id, *old_bytes);
                 if (!lsn) {
                     return std::unexpected(lsn.error());
                 }

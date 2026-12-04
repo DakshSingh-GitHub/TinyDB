@@ -66,6 +66,9 @@ public:
                                          std::span<const std::byte> after_image);
     [[nodiscard]] Result<LSN> log_delete(Transaction& txn, PageID page_id, SlotID slot_id,
                                          std::span<const std::byte> before_image);
+    [[nodiscard]] Result<LSN> log_forward(Transaction& txn, PageID page_id, SlotID slot_id,
+                                          std::span<const std::byte> before_image,
+                                          RID target_rid);
     [[nodiscard]] Result<LSN> log_page_write(Transaction& txn, PageID page_id,
                                              std::span<const std::byte, PAGE_SIZE> before_image,
                                              std::span<const std::byte, PAGE_SIZE> after_image);

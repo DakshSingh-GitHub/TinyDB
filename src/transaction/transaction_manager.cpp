@@ -1,6 +1,7 @@
 #include "tinydb/transaction/transaction_manager.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <queue>
 #include <utility>
@@ -8,6 +9,36 @@
 #include "tinydb/storage/slotted_page.hpp"
 
 namespace tinydb::transaction {
+
+namespace {
+
+std::array<std::byte, 6> encode_rid(RID rid)
+{
+    std::array<std::byte, 6> bytes{};
+    for (std::size_t i = 0; i < 4; ++i) {
+        bytes[i] = static_cast<std::byte>((rid.page_id >> (i * 8U)) & 0xFFU);
+    }
+    bytes[4] = static_cast<std::byte>(rid.slot_id & 0xFFU);
+    bytes[5] = static_cast<std::byte>((rid.slot_id >> 8U) & 0xFFU);
+    return bytes;
+}
+
+Result<RID> decode_rid(std::span<const std::byte> bytes)
+{
+    if (bytes.size() != 6) {
+        return make_error(ErrorCode::CorruptPage, "Invalid forwarded RID image size");
+    }
+    PageID pid = 0;
+    for (std::size_t i = 0; i < 4; ++i) {
+        pid |= static_cast<PageID>(std::to_integer<uint8_t>(bytes[i])) << (i * 8U);
+    }
+    const auto sid = static_cast<SlotID>(
+        static_cast<uint16_t>(std::to_integer<uint8_t>(bytes[4])) |
+        (static_cast<uint16_t>(std::to_integer<uint8_t>(bytes[5])) << 8U));
+    return RID{pid, sid};
+}
+
+} // namespace
 
 TransactionManager::TransactionManager(storage::BufferPool* buffer_pool, WALManager* wal_manager)
     : buffer_pool_(buffer_pool), wal_manager_(wal_manager)
@@ -137,6 +168,41 @@ Result<LSN> TransactionManager::log_delete(Transaction& txn, PageID page_id, Slo
     return *lsn;
 }
 
+Result<LSN> TransactionManager::log_forward(Transaction& txn, PageID page_id, SlotID slot_id,
+                                            std::span<const std::byte> before_image,
+                                            RID target_rid)
+{
+    if (txn.state != TxnState::ACTIVE) {
+        return make_error(ErrorCode::TxAborted, "Transaction is not active");
+    }
+
+    const auto encoded_rid = encode_rid(target_rid);
+    LogRecord rec{};
+    rec.txn_id = txn.txn_id;
+    rec.prev_lsn = txn.last_lsn;
+    rec.type = LogRecordType::FORWARD;
+    rec.page_id = page_id;
+    rec.slot_id = slot_id;
+    rec.before_image.assign(before_image.begin(), before_image.end());
+    rec.after_image.assign(encoded_rid.begin(), encoded_rid.end());
+
+    auto lsn = wal_manager_->append_record(rec);
+    if (!lsn) {
+        return std::unexpected(lsn.error());
+    }
+
+    txn.write_set.push_back(UndoEntry{
+        LogRecordType::FORWARD,
+        *lsn,
+        txn.last_lsn,
+        page_id,
+        slot_id,
+        rec.before_image,
+    });
+    txn.last_lsn = *lsn;
+    return *lsn;
+}
+
 Result<LSN> TransactionManager::log_page_write(Transaction& txn, PageID page_id,
                                                std::span<const std::byte, PAGE_SIZE> before_image,
                                                std::span<const std::byte, PAGE_SIZE> after_image)
@@ -208,7 +274,8 @@ Result<void> TransactionManager::apply_undo_mutation(LogRecordType original_type
         break;
     }
     case LogRecordType::UPDATE:
-    case LogRecordType::DELETE: {
+    case LogRecordType::DELETE:
+    case LogRecordType::FORWARD: {
         if (auto res = page.insert_tuple_at(slot_id, before_image); !res) {
             return res;
         }
@@ -250,6 +317,9 @@ Result<void> TransactionManager::abort(Transaction& txn)
             clr.after_image = entry.before_image;
         } else if (entry.original_type == LogRecordType::DELETE) {
             clr.clr_action = ClrAction::UNDO_DELETE;
+            clr.after_image = entry.before_image;
+        } else if (entry.original_type == LogRecordType::FORWARD) {
+            clr.clr_action = ClrAction::UNDO_FORWARD;
             clr.after_image = entry.before_image;
         }
 
@@ -362,6 +432,16 @@ Result<void> TransactionManager::apply_redo_record(const LogRecord& rec)
             }
         }
         break;
+    case LogRecordType::FORWARD: {
+        auto target = decode_rid(rec.after_image);
+        if (!target) {
+            return std::unexpected(target.error());
+        }
+        if (auto res = page.mark_forwarded(rec.slot_id, *target); !res) {
+            return res;
+        }
+        break;
+    }
     case LogRecordType::CLR:
         switch (rec.clr_action) {
         case ClrAction::UNDO_INSERT:
@@ -373,6 +453,7 @@ Result<void> TransactionManager::apply_redo_record(const LogRecord& rec)
             break;
         case ClrAction::UNDO_UPDATE:
         case ClrAction::UNDO_DELETE:
+        case ClrAction::UNDO_FORWARD:
             if (auto res = page.insert_tuple_at(rec.slot_id, rec.after_image); !res) {
                 return res;
             }
@@ -430,6 +511,7 @@ Result<RecoveryStats> TransactionManager::recover()
         case LogRecordType::INSERT:
         case LogRecordType::UPDATE:
         case LogRecordType::DELETE:
+        case LogRecordType::FORWARD:
         case LogRecordType::CLR:
             loser_txns[rec.txn_id] = rec.lsn;
             if (rec.page_id != INVALID_PAGE_ID &&
@@ -468,7 +550,8 @@ Result<RecoveryStats> TransactionManager::recover()
                 continue;
             }
             if (rec.type != LogRecordType::INSERT && rec.type != LogRecordType::UPDATE &&
-                rec.type != LogRecordType::DELETE && rec.type != LogRecordType::CLR) {
+                rec.type != LogRecordType::DELETE && rec.type != LogRecordType::FORWARD &&
+                rec.type != LogRecordType::CLR) {
                 continue;
             }
             auto dpt_it = dirty_page_table.find(rec.page_id);
@@ -551,7 +634,7 @@ Result<RecoveryStats> TransactionManager::recover()
             }
 
             if (rec.type == LogRecordType::INSERT || rec.type == LogRecordType::UPDATE ||
-                rec.type == LogRecordType::DELETE) {
+                rec.type == LogRecordType::DELETE || rec.type == LogRecordType::FORWARD) {
                 LogRecord clr{};
                 clr.txn_id = tid;
                 clr.prev_lsn = txn_last_lsn[tid];
@@ -570,6 +653,9 @@ Result<RecoveryStats> TransactionManager::recover()
                     clr.after_image = rec.before_image;
                 } else if (rec.type == LogRecordType::DELETE) {
                     clr.clr_action = ClrAction::UNDO_DELETE;
+                    clr.after_image = rec.before_image;
+                } else if (rec.type == LogRecordType::FORWARD) {
+                    clr.clr_action = ClrAction::UNDO_FORWARD;
                     clr.after_image = rec.before_image;
                 }
 

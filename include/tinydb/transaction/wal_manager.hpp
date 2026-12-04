@@ -25,6 +25,7 @@ enum class LogRecordType : uint8_t {
     ABORT = 6,
     CLR = 7,
     CHECKPOINT = 8,
+    FORWARD = 9,
 };
 
 enum class ClrAction : uint8_t {
@@ -33,6 +34,7 @@ enum class ClrAction : uint8_t {
     UNDO_UPDATE = 2,
     UNDO_DELETE = 3,
     UNDO_PAGE_WRITE = 4,
+    UNDO_FORWARD = 5,
 };
 
 struct LogRecord {

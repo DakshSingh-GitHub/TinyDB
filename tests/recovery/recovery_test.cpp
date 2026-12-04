@@ -5,6 +5,8 @@
 #include <gtest/gtest.h>
 
 #include "tinydb/database.hpp"
+#include "tinydb/index/bplus_tree.hpp"
+#include "tinydb/storage/slotted_page.hpp"
 
 using namespace tinydb;
 
@@ -185,6 +187,155 @@ TEST(CrashRecovery, ToleratesTornWalTailWrite)
         ASSERT_TRUE(res.has_value());
         ASSERT_EQ(res->rows.size(), 1U);
         EXPECT_EQ(res->rows[0][1], Value{std::string{"safe"}});
+    }
+
+    std::filesystem::remove(path);
+    std::filesystem::remove(std::filesystem::path(path.string() + ".wal"));
+}
+
+TEST(CrashRecovery, ForwardedUpdateSurvivesCrashAndPreservesIndex)
+{
+    const auto path = temp_db_path("forwarded_update");
+    const std::string body_v1(1500, 'M');
+    const std::string body_uncommitted(1500, 'U');
+    RID orig_rid_10{};
+    RID orig_rid_20{};
+
+    // Step 1: Create table with PK + secondary index, fill pages, and checkpoint.
+    {
+        auto db_res = Database::open(path);
+        ASSERT_TRUE(db_res.has_value());
+        auto& db = **db_res;
+
+        ASSERT_TRUE(
+            db.execute("CREATE TABLE docs (id INT PRIMARY KEY, tag INT, body VARCHAR(4096));")
+                .has_value());
+        ASSERT_TRUE(db.execute("CREATE INDEX idx_docs_tag ON docs (tag);").has_value());
+
+        ASSERT_TRUE(db.execute("BEGIN;").has_value());
+        for (int i = 1; i <= 40; ++i) {
+            const std::string sql = "INSERT INTO docs VALUES (" + std::to_string(i) + ", " +
+                                    std::to_string(i * 10) + ", '" + std::string(140, 'a') + "');";
+            ASSERT_TRUE(db.execute(sql).has_value());
+        }
+        ASSERT_TRUE(db.execute("COMMIT;").has_value());
+        ASSERT_TRUE(db.checkpoint().has_value());
+    }
+
+    // Step 2: Reopen, perform a committed forwarded update on id=10 (NO-FORCE: dirty pages
+    // NOT flushed to disk), then simulate crash!
+    {
+        auto db_res = Database::open(path);
+        ASSERT_TRUE(db_res.has_value());
+        auto& db = **db_res;
+
+        auto schema = db.table_schema("docs");
+        ASSERT_TRUE(schema.has_value());
+        ASSERT_GE(schema->indexes.size(), 2U);
+        index::BPlusTree pk_tree(db.buffer_pool(), schema->indexes[0].root_page_id,
+                                 schema->indexes[0].key_type, schema->indexes[0].is_unique);
+
+        auto r10 = pk_tree.find(Value{int64_t{10}});
+        ASSERT_TRUE(r10.has_value() && r10->has_value());
+        orig_rid_10 = **r10;
+
+        auto r20 = pk_tree.find(Value{int64_t{20}});
+        ASSERT_TRUE(r20.has_value() && r20->has_value());
+        orig_rid_20 = **r20;
+
+        // Committed forwarded update (NO-FORCE: WAL flushed on COMMIT, data pages stay in pool).
+        ASSERT_TRUE(db.execute("BEGIN;").has_value());
+        ASSERT_TRUE(
+            db.execute("UPDATE docs SET body = '" + body_v1 + "' WHERE id = 10;").has_value());
+        ASSERT_TRUE(db.execute("COMMIT;").has_value());
+
+        db.simulate_crash();
+    }
+
+    // Step 3: Reopen and verify ARIES Redo reconstructed the forwarding pointer & indexes.
+    // Then perform an uncommitted forwarded update on id=20 (STEAL: flush dirty pages) and crash.
+    {
+        auto db_res = Database::open(path);
+        ASSERT_TRUE(db_res.has_value()) << db_res.error().message;
+        auto& db = **db_res;
+
+        const auto st = db.stats();
+        EXPECT_GT(st.last_recovery.redone_ops, 0U);
+
+        // Verify original slot for id=10 is forwarded (not tombstoned) and PK index still holds it.
+        auto schema = db.table_schema("docs");
+        ASSERT_TRUE(schema.has_value());
+        index::BPlusTree pk_tree(db.buffer_pool(), schema->indexes[0].root_page_id,
+                                 schema->indexes[0].key_type, schema->indexes[0].is_unique);
+        auto after_rid_10 = pk_tree.find(Value{int64_t{10}});
+        ASSERT_TRUE(after_rid_10.has_value() && after_rid_10->has_value());
+        EXPECT_EQ(**after_rid_10, orig_rid_10);
+
+        {
+            auto guard = db.buffer_pool()->fetch_page_read(orig_rid_10.page_id);
+            ASSERT_TRUE(guard.has_value());
+            storage::ConstSlottedPage sp(guard->data());
+            EXPECT_TRUE(sp.is_slot_forwarded(orig_rid_10.slot_id));
+            auto fwd = sp.forwarded_rid(orig_rid_10.slot_id);
+            ASSERT_TRUE(fwd.has_value());
+            EXPECT_NE(fwd->page_id, orig_rid_10.page_id);
+        }
+
+        // IndexScan on PK and secondary index must find the committed forwarded update for id=10.
+        auto pk_res = db.execute("SELECT id, body FROM docs WHERE id = 10;");
+        ASSERT_TRUE(pk_res.has_value()) << pk_res.error().message;
+        EXPECT_TRUE(pk_res->used_index);
+        ASSERT_EQ(pk_res->rows.size(), 1U);
+        EXPECT_EQ(std::get<std::string>(pk_res->rows[0][1]), body_v1);
+
+        auto sec_res = db.execute("SELECT id, body FROM docs WHERE tag = 100;");
+        ASSERT_TRUE(sec_res.has_value()) << sec_res.error().message;
+        EXPECT_TRUE(sec_res->used_index);
+        ASSERT_EQ(sec_res->rows.size(), 1U);
+        EXPECT_EQ(std::get<std::string>(sec_res->rows[0][1]), body_v1);
+
+        // Uncommitted forwarded update (STEAL: flush dirty pages to disk before crashing).
+        ASSERT_TRUE(db.execute("BEGIN;").has_value());
+        ASSERT_TRUE(
+            db.execute("UPDATE docs SET body = '" + body_uncommitted + "' WHERE id = 20;")
+                .has_value());
+        ASSERT_TRUE(db.buffer_pool()->flush_all().has_value());
+
+        db.simulate_crash();
+    }
+
+    // Step 4: Reopen and verify ARIES Undo rolled back the uncommitted forwarded update on id=20
+    // while keeping id=10 intact.
+    {
+        auto db_res = Database::open(path);
+        ASSERT_TRUE(db_res.has_value()) << db_res.error().message;
+        auto& db = **db_res;
+
+        EXPECT_GT(db.stats().last_recovery.undone_ops, 0U);
+
+        {
+            auto guard = db.buffer_pool()->fetch_page_read(orig_rid_20.page_id);
+            ASSERT_TRUE(guard.has_value());
+            storage::ConstSlottedPage sp(guard->data());
+            EXPECT_FALSE(sp.is_slot_forwarded(orig_rid_20.slot_id));
+            EXPECT_FALSE(sp.is_slot_deleted(orig_rid_20.slot_id));
+        }
+        auto undo_res = db.execute("SELECT id, body FROM docs WHERE id = 20;");
+        ASSERT_TRUE(undo_res.has_value()) << undo_res.error().message;
+        EXPECT_TRUE(undo_res->used_index);
+        ASSERT_EQ(undo_res->rows.size(), 1U);
+        EXPECT_EQ(std::get<std::string>(undo_res->rows[0][1]), std::string(140, 'a'));
+
+        auto pk_res = db.execute("SELECT id, body FROM docs WHERE id = 10;");
+        ASSERT_TRUE(pk_res.has_value()) << pk_res.error().message;
+        EXPECT_TRUE(pk_res->used_index);
+        ASSERT_EQ(pk_res->rows.size(), 1U);
+        EXPECT_EQ(std::get<std::string>(pk_res->rows[0][1]), body_v1);
+
+        // All 40 rows must be intact.
+        auto all_res = db.execute("SELECT id FROM docs ORDER BY id ASC;");
+        ASSERT_TRUE(all_res.has_value());
+        EXPECT_EQ(all_res->rows.size(), 40U);
     }
 
     std::filesystem::remove(path);
