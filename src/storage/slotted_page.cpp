@@ -182,11 +182,37 @@ std::optional<RID> SlottedPage::forwarded_rid(SlotID slot_id) const noexcept
     return RID{load_u32(data_, s.offset), load_u16(data_, s.offset + 4)};
 }
 
-void SlottedPage::compact() noexcept
+Result<void> SlottedPage::compact()
 {
     const uint16_t count = slot_count();
+    const std::size_t dir_size = static_cast<std::size_t>(count) * SLOT_SIZE;
+    if (dir_size > PAGE_SIZE - HEADER_SIZE) {
+        return make_error(ErrorCode::CorruptPage, "Slot directory exceeds page size");
+    }
+
+    const std::size_t dir_end = HEADER_SIZE + dir_size;
+    const std::size_t available_space = PAGE_SIZE - dir_end;
+    std::size_t total_live_bytes = 0;
+
+    for (uint16_t i = 0; i < count; ++i) {
+        const auto s = read_slot(i);
+        if (s.is_tombstone()) {
+            continue;
+        }
+        const std::size_t len = s.length();
+        const std::size_t end = static_cast<std::size_t>(s.offset) + len;
+        if (end > PAGE_SIZE) {
+            return make_error(ErrorCode::CorruptPage, "Slot offset/length exceeds page boundary");
+        }
+        total_live_bytes += len;
+        if (total_live_bytes > available_space) {
+            return make_error(ErrorCode::CorruptPage,
+                              "Total live payload bytes exceed available page space");
+        }
+    }
+
     std::array<std::byte, PAGE_SIZE> temp{};
-    std::memcpy(temp.data(), data_.data(), HEADER_SIZE + static_cast<std::size_t>(count) * SLOT_SIZE);
+    std::memcpy(temp.data(), data_.data(), dir_end);
 
     uint16_t write_pos = static_cast<uint16_t>(PAGE_SIZE);
     for (uint16_t i = 0; i < count; ++i) {
@@ -212,6 +238,7 @@ void SlottedPage::compact() noexcept
 
     store_u16(temp, OFF_FREE_SPACE_OFF, write_pos);
     std::memcpy(data_.data(), temp.data(), PAGE_SIZE);
+    return {};
 }
 
 Result<SlotID> SlottedPage::insert_tuple(std::span<const std::byte> tuple_bytes)
@@ -223,7 +250,9 @@ Result<SlotID> SlottedPage::insert_tuple(std::span<const std::byte> tuple_bytes)
     const std::size_t needed = tuple_bytes.size() + SLOT_SIZE;
     if (free_space() < needed) {
         if (reclaimable_free_space() >= needed) {
-            compact();
+            if (auto res = compact(); !res) {
+                return std::unexpected(res.error());
+            }
         } else {
             return make_error(ErrorCode::OutOfMemory, "Not enough free space in SlottedPage");
         }
@@ -251,7 +280,9 @@ Result<void> SlottedPage::insert_tuple_at(SlotID slot_id, std::span<const std::b
         // Extend slot directory with tombstones up to slot_id if replaying sparse slots.
         const std::size_t extra_slots = static_cast<std::size_t>(slot_id - count + 1) * SLOT_SIZE;
         if (free_space() < tuple_bytes.size() + extra_slots) {
-            compact();
+            if (auto res = compact(); !res) {
+                return res;
+            }
             if (free_space() < tuple_bytes.size() + extra_slots) {
                 return make_error(ErrorCode::OutOfMemory, "Not enough space for insert_tuple_at");
             }
@@ -272,7 +303,9 @@ Result<void> SlottedPage::insert_tuple_at(SlotID slot_id, std::span<const std::b
     if (slot_id == count) {
         const std::size_t needed = tuple_bytes.size() + SLOT_SIZE;
         if (free_space() < needed) {
-            compact();
+            if (auto res = compact(); !res) {
+                return res;
+            }
             if (free_space() < needed) {
                 return make_error(ErrorCode::OutOfMemory, "Not enough space for insert_tuple_at");
             }
@@ -300,7 +333,10 @@ Result<void> SlottedPage::insert_tuple_at(SlotID slot_id, std::span<const std::b
     // Mark tombstone first so compaction excludes the old payload if we need to compact.
     write_slot(slot_id, SlotEntry{0, SLOT_FLAG_TOMBSTONE});
     if (free_space() < tuple_bytes.size()) {
-        compact();
+        if (auto res = compact(); !res) {
+            write_slot(slot_id, existing);
+            return res;
+        }
         if (free_space() < tuple_bytes.size()) {
             write_slot(slot_id, existing);
             return make_error(ErrorCode::OutOfMemory, "Not enough space to restore slot");
@@ -371,7 +407,10 @@ Result<void> SlottedPage::update_tuple(SlotID slot_id, std::span<const std::byte
     }
 
     write_slot(slot_id, SlotEntry{0, SLOT_FLAG_TOMBSTONE});
-    compact();
+    if (auto res = compact(); !res) {
+        write_slot(slot_id, existing);
+        return res;
+    }
     const auto new_offset = static_cast<uint16_t>(free_space_offset() - tuple_bytes.size());
     if (!tuple_bytes.empty()) {
         std::memcpy(data_.data() + new_offset, tuple_bytes.data(), tuple_bytes.size());

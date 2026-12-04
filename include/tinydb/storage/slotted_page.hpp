@@ -71,7 +71,7 @@ public:
     [[nodiscard]] Result<void> delete_tuple(SlotID slot_id);
 
     // Compacts live payloads toward the end of the page, preserving all SlotIDs.
-    void compact() noexcept;
+    [[nodiscard]] Result<void> compact();
 
 private:
     struct SlotEntry {

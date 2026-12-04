@@ -28,6 +28,12 @@ std::string from_bytes(std::span<const std::byte> s)
     return out;
 }
 
+void write_u16_le(std::span<std::byte, PAGE_SIZE> buf, std::size_t off, uint16_t v)
+{
+    buf[off] = static_cast<std::byte>(v & 0xFFU);
+    buf[off + 1] = static_cast<std::byte>((v >> 8U) & 0xFFU);
+}
+
 } // namespace
 
 TEST(SlottedPage, InsertReadUpdateDeleteAndCompaction)
@@ -69,7 +75,7 @@ TEST(SlottedPage, InsertReadUpdateDeleteAndCompaction)
 
     // Compact preserves live slots and reclaims dead space
     const std::size_t before_compact = page.free_space();
-    page.compact();
+    ASSERT_TRUE(page.compact().has_value());
     EXPECT_GT(page.free_space(), before_compact);
     EXPECT_EQ(from_bytes(*page.get_tuple(*s0)), "alpha-much-longer-value-here");
     EXPECT_TRUE(page.is_slot_deleted(*s1));
@@ -127,10 +133,95 @@ TEST(SlottedPage, ForwardingPointerAndCompactionPreservation)
     EXPECT_EQ(page.forwarded_rid(*s0), target);
 
     // Compaction must preserve the forwarding pointer and its target RID.
-    page.compact();
+    ASSERT_TRUE(page.compact().has_value());
     ConstSlottedPage csp(raw);
     EXPECT_TRUE(csp.is_slot_forwarded(*s0));
     EXPECT_EQ(csp.forwarded_rid(*s0), target);
     EXPECT_FALSE(csp.is_slot_forwarded(*s1));
     EXPECT_EQ(from_bytes(*csp.get_tuple(*s1)), "second-tuple-payload");
+}
+
+TEST(SlottedPage, CompactRejectsCorruptSlotCount)
+{
+    std::array<std::byte, PAGE_SIZE> raw{};
+    SlottedPage page(raw);
+    page.init(1);
+
+    // Max slots that fit in PAGE_SIZE - HEADER_SIZE is (4096 - 28) / 4 = 1017.
+    constexpr uint16_t kTooManySlots =
+        static_cast<uint16_t>((PAGE_SIZE - SlottedPage::HEADER_SIZE) / SlottedPage::SLOT_SIZE + 1);
+    write_u16_le(raw, 20, kTooManySlots); // OFF_SLOT_COUNT = 20
+
+    const auto snapshot = raw;
+    auto res = page.compact();
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().code, ErrorCode::CorruptPage);
+    EXPECT_EQ(raw, snapshot);
+}
+
+TEST(SlottedPage, CompactRejectsSlotExceedingPageBoundary)
+{
+    std::array<std::byte, PAGE_SIZE> raw{};
+    SlottedPage page(raw);
+    page.init(1);
+
+    auto s0 = page.insert_tuple(to_bytes("hello"));
+    ASSERT_TRUE(s0.has_value());
+
+    // Corrupt slot 0 so offset + length > PAGE_SIZE.
+    write_u16_le(raw, SlottedPage::HEADER_SIZE, static_cast<uint16_t>(PAGE_SIZE - 2));
+    write_u16_le(raw, SlottedPage::HEADER_SIZE + 2, 10);
+
+    const auto snapshot = raw;
+    auto res = page.compact();
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().code, ErrorCode::CorruptPage);
+    EXPECT_EQ(raw, snapshot);
+}
+
+TEST(SlottedPage, CompactRejectsTotalLiveBytesExceedingAvailableSpace)
+{
+    std::array<std::byte, PAGE_SIZE> raw{};
+    SlottedPage page(raw);
+    page.init(1);
+
+    auto s0 = page.insert_tuple(to_bytes("first"));
+    auto s1 = page.insert_tuple(to_bytes("second"));
+    ASSERT_TRUE(s0.has_value());
+    ASSERT_TRUE(s1.has_value());
+
+    // Each slot individually satisfies offset + length <= PAGE_SIZE,
+    // but combined live payload (3000 + 3000 = 6000) exceeds PAGE_SIZE - HEADER_SIZE - 2 * SLOT_SIZE.
+    write_u16_le(raw, SlottedPage::HEADER_SIZE, 100);
+    write_u16_le(raw, SlottedPage::HEADER_SIZE + 2, 3000);
+    write_u16_le(raw, SlottedPage::HEADER_SIZE + SlottedPage::SLOT_SIZE, 100);
+    write_u16_le(raw, SlottedPage::HEADER_SIZE + SlottedPage::SLOT_SIZE + 2, 3000);
+
+    const auto snapshot = raw;
+    auto res = page.compact();
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().code, ErrorCode::CorruptPage);
+    EXPECT_EQ(raw, snapshot);
+}
+
+TEST(SlottedPage, CompactIgnoresCorruptFieldsOnTombstoneSlot)
+{
+    std::array<std::byte, PAGE_SIZE> raw{};
+    SlottedPage page(raw);
+    page.init(1);
+
+    auto s0 = page.insert_tuple(to_bytes("deleted-slot"));
+    auto s1 = page.insert_tuple(to_bytes("live-slot"));
+    ASSERT_TRUE(s0.has_value());
+    ASSERT_TRUE(s1.has_value());
+    ASSERT_TRUE(page.delete_tuple(*s0).has_value());
+
+    // Tombstone with out-of-bounds offset/length should be ignored and normalized.
+    write_u16_le(raw, SlottedPage::HEADER_SIZE, static_cast<uint16_t>(PAGE_SIZE));
+    write_u16_le(raw, SlottedPage::HEADER_SIZE + 2,
+                 static_cast<uint16_t>(SlottedPage::SLOT_FLAG_TOMBSTONE | 5000U));
+
+    ASSERT_TRUE(page.compact().has_value());
+    EXPECT_TRUE(page.is_slot_deleted(*s0));
+    EXPECT_EQ(from_bytes(*page.get_tuple(*s1)), "live-slot");
 }
