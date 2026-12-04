@@ -12,6 +12,8 @@ namespace tinydb::query {
 
 class Parser {
 public:
+    static constexpr std::size_t MAX_EXPR_DEPTH = 256;
+
     explicit Parser(std::vector<Token> tokens) noexcept : tokens_(std::move(tokens)) {}
 
     [[nodiscard]] static Result<std::vector<Statement>> parse_sql(std::string_view sql);
@@ -52,6 +54,7 @@ private:
 
     std::vector<Token> tokens_;
     std::size_t pos_{0};
+    std::size_t expr_depth_{0};
 };
 
 } // namespace tinydb::query

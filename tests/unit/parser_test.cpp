@@ -96,3 +96,46 @@ TEST(Parser, RejectsSyntaxErrors)
     ASSERT_FALSE(bad2.has_value());
     EXPECT_EQ(bad2.error().code, ErrorCode::SyntaxError);
 }
+
+TEST(Parser, RejectsExcessiveExpressionNestingDepth)
+{
+    const std::size_t over_limit = Parser::MAX_EXPR_DEPTH + 10;
+
+    // Deeply nested parentheses
+    std::string nested_parens = "SELECT ";
+    nested_parens.append(over_limit, '(');
+    nested_parens += "1";
+    nested_parens.append(over_limit, ')');
+    nested_parens += " FROM users;";
+    auto res_parens = Parser::parse_single(nested_parens);
+    ASSERT_FALSE(res_parens.has_value());
+    EXPECT_EQ(res_parens.error().code, ErrorCode::SyntaxError);
+
+    // Deeply nested NOT operators
+    std::string nested_not = "SELECT * FROM users WHERE ";
+    for (std::size_t i = 0; i < over_limit; ++i) {
+        nested_not += "NOT ";
+    }
+    nested_not += "true;";
+    auto res_not = Parser::parse_single(nested_not);
+    ASSERT_FALSE(res_not.has_value());
+    EXPECT_EQ(res_not.error().code, ErrorCode::SyntaxError);
+
+    // Deeply nested unary operators
+    std::string nested_unary = "SELECT ";
+    nested_unary.append(over_limit, '-');
+    nested_unary += "1 FROM users;";
+    auto res_unary = Parser::parse_single(nested_unary);
+    ASSERT_FALSE(res_unary.has_value());
+    EXPECT_EQ(res_unary.error().code, ErrorCode::SyntaxError);
+
+    // Moderate nesting within limit still succeeds
+    constexpr std::size_t kSafeDepth = 50;
+    std::string safe_parens = "SELECT ";
+    safe_parens.append(kSafeDepth, '(');
+    safe_parens += "1";
+    safe_parens.append(kSafeDepth, ')');
+    safe_parens += " FROM users;";
+    auto res_safe = Parser::parse_single(safe_parens);
+    ASSERT_TRUE(res_safe.has_value()) << res_safe.error().message;
+}

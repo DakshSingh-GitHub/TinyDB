@@ -457,7 +457,27 @@ Result<Statement> Parser::parse_delete()
 
 // ---- Expression Parsing ----
 
-Result<ExprPtr> Parser::parse_expr() { return parse_or(); }
+namespace {
+
+struct ExprDepthGuard {
+    std::size_t& depth;
+    explicit ExprDepthGuard(std::size_t& d) noexcept : depth(d) { ++depth; }
+    ~ExprDepthGuard() { --depth; }
+    ExprDepthGuard(const ExprDepthGuard&) = delete;
+    ExprDepthGuard& operator=(const ExprDepthGuard&) = delete;
+};
+
+} // namespace
+
+Result<ExprPtr> Parser::parse_expr()
+{
+    ExprDepthGuard guard(expr_depth_);
+    if (expr_depth_ > MAX_EXPR_DEPTH) {
+        return make_error(ErrorCode::SyntaxError,
+                          "Expression nesting exceeds maximum recursion depth");
+    }
+    return parse_or();
+}
 
 Result<ExprPtr> Parser::parse_or()
 {
@@ -488,6 +508,11 @@ Result<ExprPtr> Parser::parse_and()
 Result<ExprPtr> Parser::parse_not()
 {
     if (match(TokenType::KW_NOT)) {
+        ExprDepthGuard guard(expr_depth_);
+        if (expr_depth_ > MAX_EXPR_DEPTH) {
+            return make_error(ErrorCode::SyntaxError,
+                              "Expression nesting exceeds maximum recursion depth");
+        }
         auto operand = parse_not();
         if (!operand) return operand;
         return std::make_unique<Expr>(Expr{UnaryExpr{UnaryOp::NOT, std::move(*operand)}});
@@ -582,11 +607,21 @@ Result<ExprPtr> Parser::parse_multiplicative()
 Result<ExprPtr> Parser::parse_unary()
 {
     if (match(TokenType::MINUS)) {
+        ExprDepthGuard guard(expr_depth_);
+        if (expr_depth_ > MAX_EXPR_DEPTH) {
+            return make_error(ErrorCode::SyntaxError,
+                              "Expression nesting exceeds maximum recursion depth");
+        }
         auto operand = parse_unary();
         if (!operand) return operand;
         return std::make_unique<Expr>(Expr{UnaryExpr{UnaryOp::NEGATE, std::move(*operand)}});
     }
     if (match(TokenType::PLUS)) {
+        ExprDepthGuard guard(expr_depth_);
+        if (expr_depth_ > MAX_EXPR_DEPTH) {
+            return make_error(ErrorCode::SyntaxError,
+                              "Expression nesting exceeds maximum recursion depth");
+        }
         auto operand = parse_unary();
         if (!operand) return operand;
         return std::make_unique<Expr>(Expr{UnaryExpr{UnaryOp::PLUS, std::move(*operand)}});
