@@ -292,3 +292,45 @@ TEST(SqlIntegration, ForwardedUpdatePreservesIndexRidAndFollowsMultiHop)
     std::filesystem::remove(path);
     std::filesystem::remove(std::filesystem::path(path.string() + ".wal"));
 }
+
+TEST(SqlIntegration, IntegerOverflowReturnsInvalidArgument)
+{
+    const auto path = temp_db_path("int_overflow");
+    auto db_res = Database::open(path);
+    ASSERT_TRUE(db_res.has_value()) << db_res.error().message;
+    auto& db = **db_res;
+
+    ASSERT_TRUE(db.execute("CREATE TABLE nums (id INT PRIMARY KEY, val INT NOT NULL);").has_value());
+    ASSERT_TRUE(db.execute("INSERT INTO nums VALUES "
+                           "  (1, 9223372036854775807),"
+                           "  (2, -9223372036854775807 - 1);")
+                    .has_value());
+
+    // Overflowing expressions via SQL must fail with InvalidArgument instead of UB.
+    for (const auto* sql : {
+             "SELECT val + 1 FROM nums WHERE id = 1;",
+             "SELECT val - 1 FROM nums WHERE id = 2;",
+             "SELECT val * 2 FROM nums WHERE id = 1;",
+             "SELECT -val FROM nums WHERE id = 2;",
+             "SELECT val / -1 FROM nums WHERE id = 2;",
+             "SELECT val % -1 FROM nums WHERE id = 2;",
+         }) {
+        auto res = db.execute(sql);
+        ASSERT_FALSE(res.has_value()) << "Expected overflow for: " << sql;
+        EXPECT_EQ(res.error().code, ErrorCode::InvalidArgument) << "Query: " << sql;
+    }
+
+    // Valid boundary expressions succeed.
+    auto ok_add = db.execute("SELECT val + 0 FROM nums WHERE id = 1;");
+    ASSERT_TRUE(ok_add.has_value()) << ok_add.error().message;
+    ASSERT_EQ(ok_add->rows.size(), 1U);
+    EXPECT_EQ(std::get<int64_t>(ok_add->rows[0][0]), 9223372036854775807LL);
+
+    auto ok_neg = db.execute("SELECT -val FROM nums WHERE id = 1;");
+    ASSERT_TRUE(ok_neg.has_value()) << ok_neg.error().message;
+    ASSERT_EQ(ok_neg->rows.size(), 1U);
+    EXPECT_EQ(std::get<int64_t>(ok_neg->rows[0][0]), -9223372036854775807LL);
+
+    std::filesystem::remove(path);
+    std::filesystem::remove(std::filesystem::path(path.string() + ".wal"));
+}

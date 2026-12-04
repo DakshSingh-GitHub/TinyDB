@@ -4,6 +4,7 @@
 #include <array>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <unordered_set>
 
 #include "tinydb/common/serializer.hpp"
@@ -354,6 +355,65 @@ std::optional<IndexPlan> extract_index_plan(const TableInfo* table, const Expr* 
     return best_range;
 }
 
+bool checked_add(int64_t a, int64_t b, int64_t& out) noexcept
+{
+#if defined(__GNUC__) || defined(__clang__)
+    return __builtin_add_overflow(a, b, &out);
+#else
+    if ((b > 0 && a > std::numeric_limits<int64_t>::max() - b) ||
+        (b < 0 && a < std::numeric_limits<int64_t>::min() - b)) {
+        return true;
+    }
+    out = a + b;
+    return false;
+#endif
+}
+
+bool checked_sub(int64_t a, int64_t b, int64_t& out) noexcept
+{
+#if defined(__GNUC__) || defined(__clang__)
+    return __builtin_sub_overflow(a, b, &out);
+#else
+    if ((b < 0 && a > std::numeric_limits<int64_t>::max() + b) ||
+        (b > 0 && a < std::numeric_limits<int64_t>::min() + b)) {
+        return true;
+    }
+    out = a - b;
+    return false;
+#endif
+}
+
+bool checked_mul(int64_t a, int64_t b, int64_t& out) noexcept
+{
+#if defined(__GNUC__) || defined(__clang__)
+    return __builtin_mul_overflow(a, b, &out);
+#else
+    if (a > 0) {
+        if (b > 0) {
+            if (a > std::numeric_limits<int64_t>::max() / b) {
+                return true;
+            }
+        } else {
+            if (b < std::numeric_limits<int64_t>::min() / a) {
+                return true;
+            }
+        }
+    } else {
+        if (b > 0) {
+            if (a < std::numeric_limits<int64_t>::min() / b) {
+                return true;
+            }
+        } else if (a != 0) {
+            if (b < std::numeric_limits<int64_t>::max() / a) {
+                return true;
+            }
+        }
+    }
+    out = a * b;
+    return false;
+#endif
+}
+
 } // namespace
 
 // ---- Expression Evaluator ----
@@ -410,6 +470,10 @@ Result<Value> evaluate_expr(const Expr& expr, const TableInfo* schema, const Tup
                 return Value{std::monostate{}};
             }
             if (const auto* i = std::get_if<int64_t>(&*val)) {
+                if (*i == std::numeric_limits<int64_t>::min()) {
+                    return make_error(ErrorCode::InvalidArgument,
+                                      "Integer overflow in unary '-'");
+                }
                 return Value{-*i};
             }
             if (const auto* d = std::get_if<double>(&*val)) {
@@ -509,21 +573,37 @@ Result<Value> evaluate_expr(const Expr& expr, const TableInfo* schema, const Tup
         if (l_int && r_int) {
             const int64_t a = std::get<int64_t>(*lv);
             const int64_t b = std::get<int64_t>(*rv);
+            int64_t out = 0;
             switch (bin->op) {
             case BinaryOp::ADD:
-                return Value{a + b};
+                if (checked_add(a, b, out)) {
+                    return make_error(ErrorCode::InvalidArgument, "Integer overflow in '+'");
+                }
+                return Value{out};
             case BinaryOp::SUB:
-                return Value{a - b};
+                if (checked_sub(a, b, out)) {
+                    return make_error(ErrorCode::InvalidArgument, "Integer overflow in '-'");
+                }
+                return Value{out};
             case BinaryOp::MUL:
-                return Value{a * b};
+                if (checked_mul(a, b, out)) {
+                    return make_error(ErrorCode::InvalidArgument, "Integer overflow in '*'");
+                }
+                return Value{out};
             case BinaryOp::DIV:
                 if (b == 0) {
                     return make_error(ErrorCode::InvalidArgument, "Division by zero");
+                }
+                if (a == std::numeric_limits<int64_t>::min() && b == -1) {
+                    return make_error(ErrorCode::InvalidArgument, "Integer overflow in '/'");
                 }
                 return Value{a / b};
             case BinaryOp::MOD:
                 if (b == 0) {
                     return make_error(ErrorCode::InvalidArgument, "Modulo by zero");
+                }
+                if (a == std::numeric_limits<int64_t>::min() && b == -1) {
+                    return make_error(ErrorCode::InvalidArgument, "Integer overflow in '%'");
                 }
                 return Value{a % b};
             default:
@@ -1639,6 +1719,65 @@ Result<QueryResult> QueryEngine::exec_delete(const DeleteStmt& stmt,
     res.used_index = used_index;
     res.message = "Deleted " + std::to_string(res.affected_rows) + " row(s)";
     return res;
+}
+
+bool checked_add(int64_t a, int64_t b, int64_t& out) noexcept
+{
+#if defined(__GNUC__) || defined(__clang__)
+    return __builtin_add_overflow(a, b, &out);
+#else
+    if ((b > 0 && a > std::numeric_limits<int64_t>::max() - b) ||
+        (b < 0 && a < std::numeric_limits<int64_t>::min() - b)) {
+        return true;
+    }
+    out = a + b;
+    return false;
+#endif
+}
+
+bool checked_sub(int64_t a, int64_t b, int64_t& out) noexcept
+{
+#if defined(__GNUC__) || defined(__clang__)
+    return __builtin_sub_overflow(a, b, &out);
+#else
+    if ((b < 0 && a > std::numeric_limits<int64_t>::max() + b) ||
+        (b > 0 && a < std::numeric_limits<int64_t>::min() + b)) {
+        return true;
+    }
+    out = a - b;
+    return false;
+#endif
+}
+
+bool checked_mul(int64_t a, int64_t b, int64_t& out) noexcept
+{
+#if defined(__GNUC__) || defined(__clang__)
+    return __builtin_mul_overflow(a, b, &out);
+#else
+    if (a > 0) {
+        if (b > 0) {
+            if (a > std::numeric_limits<int64_t>::max() / b) {
+                return true;
+            }
+        } else {
+            if (b < std::numeric_limits<int64_t>::min() / a) {
+                return true;
+            }
+        }
+    } else {
+        if (b > 0) {
+            if (a < std::numeric_limits<int64_t>::min() / b) {
+                return true;
+            }
+        } else if (a != 0) {
+            if (b < std::numeric_limits<int64_t>::max() / a) {
+                return true;
+            }
+        }
+    }
+    out = a * b;
+    return false;
+#endif
 }
 
 } // namespace tinydb::query
