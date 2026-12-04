@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <unordered_set>
 
 #include "tinydb/common/serializer.hpp"
 #include "tinydb/storage/slotted_page.hpp"
@@ -158,6 +159,26 @@ Result<BPlusTree::Node> BPlusTree::read_node(PageID page_id) const
         return make_error(ErrorCode::CorruptPage, "Failed to read B+ Tree node header");
     }
 
+    if (*stored_pid != page_id) {
+        return make_error(ErrorCode::CorruptPage, "B+ Tree node page ID mismatch");
+    }
+    if (*is_leaf > 1U) {
+        return make_error(ErrorCode::CorruptPage, "Invalid B+ Tree node is_leaf flag");
+    }
+
+    // Minimum serialized entry is 1-byte Value tag + 6-byte RID.
+    constexpr std::size_t kMinEntryBytes = 7;
+    const std::size_t max_entries =
+        (*is_leaf != 0U) ? (MAX_PAYLOAD_BYTES / kMinEntryBytes)
+                         : ((MAX_PAYLOAD_BYTES >= sizeof(PageID))
+                                ? ((MAX_PAYLOAD_BYTES - sizeof(PageID)) /
+                                   (kMinEntryBytes + sizeof(PageID)))
+                                : 0);
+    if (static_cast<std::size_t>(*key_count) > max_entries) {
+        return make_error(ErrorCode::CorruptPage,
+                          "B+ Tree node key_count exceeds PAGE_SIZE bounds");
+    }
+
     Node node{};
     node.page_id = page_id;
     node.parent_page_id = *parent_pid;
@@ -305,8 +326,14 @@ Result<void> BPlusTree::update_parent_pointer(PageID child_id, PageID new_parent
 
 Result<PageID> BPlusTree::find_leaf_page(const CompositeKey& target) const
 {
+    constexpr std::size_t kMaxTreeDepth = 64;
+    std::unordered_set<PageID> visited;
     PageID cur_id = root_page_id_;
     while (cur_id != INVALID_PAGE_ID) {
+        if (!visited.insert(cur_id).second || visited.size() > kMaxTreeDepth) {
+            return make_error(ErrorCode::CorruptPage,
+                              "Cycle or excessive depth in B+ Tree traversal");
+        }
         auto node = read_node(cur_id);
         if (!node) {
             return std::unexpected(node.error());
@@ -322,6 +349,10 @@ Result<PageID> BPlusTree::find_leaf_page(const CompositeKey& target) const
             });
         const std::size_t child_idx =
             static_cast<std::size_t>(std::distance(node->internal_keys.begin(), it));
+        if (child_idx >= node->children.size()) {
+            return make_error(ErrorCode::CorruptPage,
+                              "Internal B+ Tree node child index out of bounds");
+        }
         cur_id = node->children[child_idx];
     }
     return make_error(ErrorCode::CorruptPage, "B+ Tree has INVALID_PAGE_ID root");
@@ -329,8 +360,14 @@ Result<PageID> BPlusTree::find_leaf_page(const CompositeKey& target) const
 
 Result<PageID> BPlusTree::find_leftmost_leaf() const
 {
+    constexpr std::size_t kMaxTreeDepth = 64;
+    std::unordered_set<PageID> visited;
     PageID cur_id = root_page_id_;
     while (cur_id != INVALID_PAGE_ID) {
+        if (!visited.insert(cur_id).second || visited.size() > kMaxTreeDepth) {
+            return make_error(ErrorCode::CorruptPage,
+                              "Cycle or excessive depth in B+ Tree traversal");
+        }
         auto node = read_node(cur_id);
         if (!node) {
             return std::unexpected(node.error());
@@ -356,11 +393,19 @@ Result<std::optional<RID>> BPlusTree::find(const Value& key) const
         return std::unexpected(leaf_id.error());
     }
 
+    std::unordered_set<PageID> visited_leaves;
     PageID cur = *leaf_id;
     while (cur != INVALID_PAGE_ID) {
+        if (!visited_leaves.insert(cur).second) {
+            return make_error(ErrorCode::CorruptPage, "Cycle detected in B+ Tree leaf chain");
+        }
         auto leaf = read_node(cur);
         if (!leaf) {
             return std::unexpected(leaf.error());
+        }
+        if (!leaf->is_leaf) {
+            return make_error(ErrorCode::CorruptPage,
+                              "Non-leaf page encountered in B+ Tree leaf chain");
         }
         auto it = std::lower_bound(
             leaf->leaf_entries.begin(), leaf->leaf_entries.end(), key,
@@ -842,14 +887,16 @@ Result<void> BPlusTree::handle_underflow(Node& node, transaction::Transaction* t
 
 BPlusTree::RangeIterator::RangeIterator(const BPlusTree* tree, PageID start_leaf,
                                         std::optional<Value> low, std::optional<Value> high,
-                                        bool low_inclusive, bool high_inclusive)
+                                        bool low_inclusive, bool high_inclusive,
+                                        std::optional<Error> init_error)
     : tree_(tree)
     , current_leaf_(start_leaf)
     , low_(std::move(low))
     , high_(std::move(high))
     , low_inclusive_(low_inclusive)
     , high_inclusive_(high_inclusive)
-    , done_(start_leaf == INVALID_PAGE_ID)
+    , done_(start_leaf == INVALID_PAGE_ID && !init_error.has_value())
+    , init_error_(std::move(init_error))
 {}
 
 Result<void> BPlusTree::RangeIterator::load_leaf(PageID page_id)
@@ -860,9 +907,19 @@ Result<void> BPlusTree::RangeIterator::load_leaf(PageID page_id)
         current_index_ = 0;
         return {};
     }
+    if (!visited_leaves_.insert(page_id).second) {
+        done_ = true;
+        return make_error(ErrorCode::CorruptPage, "Cycle detected in B+ Tree leaf chain");
+    }
     auto leaf = tree_->read_node(page_id);
     if (!leaf) {
+        done_ = true;
         return std::unexpected(leaf.error());
+    }
+    if (!leaf->is_leaf) {
+        done_ = true;
+        return make_error(ErrorCode::CorruptPage,
+                          "Non-leaf page encountered in B+ Tree leaf chain");
     }
     current_leaf_ = page_id;
     next_leaf_ = leaf->next_page_id;
@@ -873,6 +930,12 @@ Result<void> BPlusTree::RangeIterator::load_leaf(PageID page_id)
 
 Result<std::optional<IndexEntry>> BPlusTree::RangeIterator::next()
 {
+    if (init_error_.has_value()) {
+        Error err = std::move(*init_error_);
+        init_error_.reset();
+        done_ = true;
+        return std::unexpected(std::move(err));
+    }
     if (done_ || tree_ == nullptr) {
         return std::nullopt;
     }
@@ -927,19 +990,24 @@ BPlusTree::RangeIterator BPlusTree::range_scan(std::optional<Value> low, std::op
                                                bool low_inclusive, bool high_inclusive) const
 {
     PageID start_leaf = INVALID_PAGE_ID;
+    std::optional<Error> init_error;
     if (low.has_value()) {
         auto res = find_leaf_page(CompositeKey{*low, RID{0, 0}});
         if (res) {
             start_leaf = *res;
+        } else {
+            init_error = res.error();
         }
     } else {
         auto res = find_leftmost_leaf();
         if (res) {
             start_leaf = *res;
+        } else {
+            init_error = res.error();
         }
     }
     return RangeIterator(this, start_leaf, std::move(low), std::move(high), low_inclusive,
-                         high_inclusive);
+                         high_inclusive, std::move(init_error));
 }
 
 Result<std::size_t> BPlusTree::count_entries() const

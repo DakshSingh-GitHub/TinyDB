@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <cstring>
 #include <filesystem>
 #include <numeric>
 #include <random>
@@ -162,6 +163,130 @@ TEST(BPlusTree, StringAndDuplicateKeysPersistAcrossReopen)
         ASSERT_TRUE(rm.has_value());
         EXPECT_TRUE(*rm);
         EXPECT_EQ(tree.find_all(Value{std::string{"dup_key"}})->size(), 19U);
+    }
+
+    std::filesystem::remove(path);
+    std::filesystem::remove(std::filesystem::path(path.string() + ".wal"));
+}
+
+TEST(BPlusTree, RejectsCorruptNodeHeaders)
+{
+    const auto path = temp_db_path("corrupt_headers");
+    auto dm = DiskManager::open(path);
+    ASSERT_TRUE(dm.has_value());
+    BufferPool pool(dm->get(), 16);
+
+    auto tree_res = BPlusTree::create(&pool, DataType::INT64, /*unique=*/true);
+    ASSERT_TRUE(tree_res.has_value());
+    BPlusTree& tree = *tree_res;
+    ASSERT_TRUE(tree.insert(Value{int64_t{10}}, RID{1, 0}).has_value());
+
+    const PageID root_pid = tree.root_page_id();
+
+    // 1. Corrupt stored_pid != page_id
+    {
+        auto g = pool.fetch_page_write(root_pid);
+        ASSERT_TRUE(g.has_value());
+        uint32_t bad_pid = root_pid + 99;
+        std::memcpy(g->data().data() + 8, &bad_pid, sizeof(bad_pid));
+    }
+    auto res_pid = tree.find(Value{int64_t{10}});
+    ASSERT_FALSE(res_pid.has_value());
+    EXPECT_EQ(res_pid.error().code, ErrorCode::CorruptPage);
+
+    // Restore stored_pid, corrupt is_leaf > 1
+    {
+        auto g = pool.fetch_page_write(root_pid);
+        ASSERT_TRUE(g.has_value());
+        std::memcpy(g->data().data() + 8, &root_pid, sizeof(root_pid));
+        uint16_t bad_leaf = 2;
+        std::memcpy(g->data().data() + 24, &bad_leaf, sizeof(bad_leaf));
+    }
+    auto res_leaf = tree.find(Value{int64_t{10}});
+    ASSERT_FALSE(res_leaf.has_value());
+    EXPECT_EQ(res_leaf.error().code, ErrorCode::CorruptPage);
+
+    // Restore is_leaf = 1, corrupt key_count > PAGE_SIZE bounds
+    {
+        auto g = pool.fetch_page_write(root_pid);
+        ASSERT_TRUE(g.has_value());
+        uint16_t valid_leaf = 1;
+        std::memcpy(g->data().data() + 24, &valid_leaf, sizeof(valid_leaf));
+        uint16_t bad_count = 60000;
+        std::memcpy(g->data().data() + 26, &bad_count, sizeof(bad_count));
+    }
+    auto res_count = tree.find(Value{int64_t{10}});
+    ASSERT_FALSE(res_count.has_value());
+    EXPECT_EQ(res_count.error().code, ErrorCode::CorruptPage);
+
+    std::filesystem::remove(path);
+    std::filesystem::remove(std::filesystem::path(path.string() + ".wal"));
+}
+
+TEST(BPlusTree, DetectsCyclicLeafAndChildLinks)
+{
+    const auto path = temp_db_path("cyclic_links");
+    auto dm = DiskManager::open(path);
+    ASSERT_TRUE(dm.has_value());
+    BufferPool pool(dm->get(), 16);
+
+    // 1. Leaf cycle: single leaf whose next_page_id points to itself.
+    {
+        auto tree_res = BPlusTree::create(&pool, DataType::INT64, /*unique=*/true);
+        ASSERT_TRUE(tree_res.has_value());
+        BPlusTree& tree = *tree_res;
+        ASSERT_TRUE(tree.insert(Value{int64_t{10}}, RID{1, 0}).has_value());
+
+        const PageID root_pid = tree.root_page_id();
+        {
+            auto g = pool.fetch_page_write(root_pid);
+            ASSERT_TRUE(g.has_value());
+            std::memcpy(g->data().data() + 16, &root_pid, sizeof(root_pid));
+        }
+
+        // find() for a key > all entries in the leaf must detect the leaf cycle.
+        auto find_res = tree.find(Value{int64_t{99}});
+        ASSERT_FALSE(find_res.has_value());
+        EXPECT_EQ(find_res.error().code, ErrorCode::CorruptPage);
+
+        // RangeIterator::next() must detect the leaf cycle when advancing.
+        auto it = tree.range_scan();
+        auto first = it.next();
+        ASSERT_TRUE(first.has_value());
+        ASSERT_TRUE(first->has_value());
+        auto second = it.next();
+        ASSERT_FALSE(second.has_value());
+        EXPECT_EQ(second.error().code, ErrorCode::CorruptPage);
+    }
+
+    // 2. Internal child cycle: root internal node's first child points back to root.
+    {
+        auto tree_res = BPlusTree::create(&pool, DataType::INT64, /*unique=*/true, nullptr,
+                                          nullptr, {}, /*max_order=*/4);
+        ASSERT_TRUE(tree_res.has_value());
+        BPlusTree& tree = *tree_res;
+        for (int64_t k = 1; k <= 5; ++k) {
+            ASSERT_TRUE(tree.insert(Value{k}, RID{1, static_cast<SlotID>(k)}).has_value());
+        }
+
+        const PageID root_pid = tree.root_page_id();
+        {
+            auto g = pool.fetch_page_write(root_pid);
+            ASSERT_TRUE(g.has_value());
+            // Header (32) + 1 INT64 key (1+8) + RID (6) = offset 47 for children[0].
+            std::memcpy(g->data().data() + 47, &root_pid, sizeof(root_pid));
+        }
+
+        // find() -> find_leaf_page() must detect the child cycle.
+        auto find_res = tree.find(Value{int64_t{1}});
+        ASSERT_FALSE(find_res.has_value());
+        EXPECT_EQ(find_res.error().code, ErrorCode::CorruptPage);
+
+        // range_scan() with no low bound -> find_leftmost_leaf() must detect the child cycle.
+        auto it = tree.range_scan();
+        auto next_res = it.next();
+        ASSERT_FALSE(next_res.has_value());
+        EXPECT_EQ(next_res.error().code, ErrorCode::CorruptPage);
     }
 
     std::filesystem::remove(path);

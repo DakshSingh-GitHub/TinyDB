@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <functional>
 #include <optional>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -36,7 +37,8 @@ public:
         friend class BPlusTree;
 
         RangeIterator(const BPlusTree* tree, PageID start_leaf, std::optional<Value> low,
-                      std::optional<Value> high, bool low_inclusive, bool high_inclusive);
+                      std::optional<Value> high, bool low_inclusive, bool high_inclusive,
+                      std::optional<Error> init_error = std::nullopt);
 
         [[nodiscard]] Result<void> load_leaf(PageID page_id);
 
@@ -45,12 +47,14 @@ public:
         PageID next_leaf_{INVALID_PAGE_ID};
         std::vector<IndexEntry> current_entries_;
         std::size_t current_index_{0};
+        std::unordered_set<PageID> visited_leaves_;
         std::optional<Value> low_;
         std::optional<Value> high_;
         bool low_inclusive_{true};
         bool high_inclusive_{true};
         bool initialized_{false};
         bool done_{false};
+        std::optional<Error> init_error_;
     };
 
     BPlusTree(storage::BufferPool* buffer_pool, PageID root_page_id, DataType key_type,
