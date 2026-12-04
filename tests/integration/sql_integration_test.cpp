@@ -1,5 +1,8 @@
+#include <atomic>
 #include <filesystem>
 #include <string>
+#include <thread>
+#include <vector>
 
 #include <gtest/gtest.h>
 
@@ -331,6 +334,94 @@ TEST(SqlIntegration, IntegerOverflowReturnsInvalidArgument)
     ASSERT_EQ(ok_neg->rows.size(), 1U);
     EXPECT_EQ(std::get<int64_t>(ok_neg->rows[0][0]), -9223372036854775807LL);
 
+    std::filesystem::remove(path);
+    std::filesystem::remove(std::filesystem::path(path.string() + ".wal"));
+}
+
+TEST(SqlIntegration, SecondOpenReturnsIOErrorWhileLocked)
+{
+    const auto path = temp_db_path("db_flock");
+    auto db1 = Database::open(path);
+    ASSERT_TRUE(db1.has_value()) << db1.error().message;
+
+    auto db2 = Database::open(path);
+    ASSERT_FALSE(db2.has_value());
+    EXPECT_EQ(db2.error().code, ErrorCode::IOError);
+
+    db1->reset();
+    auto db3 = Database::open(path);
+    ASSERT_TRUE(db3.has_value()) << db3.error().message;
+    db3->reset();
+
+    std::filesystem::remove(path);
+    std::filesystem::remove(std::filesystem::path(path.string() + ".wal"));
+}
+
+TEST(SqlIntegration, ConcurrentDatabaseCallsAreSerialized)
+{
+    const auto path = temp_db_path("concurrent_db");
+    auto db_res = Database::open(path, Config{64, false});
+    ASSERT_TRUE(db_res.has_value()) << db_res.error().message;
+    auto& db = **db_res;
+
+    ASSERT_TRUE(db.execute("CREATE TABLE items (id INT PRIMARY KEY, val INT NOT NULL);").has_value());
+
+    std::atomic<bool> failed{false};
+    std::vector<std::thread> threads;
+
+    // Two writer threads inserting disjoint ID ranges.
+    for (int t = 0; t < 2; ++t) {
+        threads.emplace_back([&, t]() {
+            const int base = t * 25 + 1;
+            for (int i = 0; i < 25; ++i) {
+                const int id = base + i;
+                auto res = db.execute("INSERT INTO items VALUES (" + std::to_string(id) + ", " +
+                                      std::to_string(id * 10) + ");");
+                if (!res) {
+                    failed.store(true);
+                    return;
+                }
+            }
+        });
+    }
+
+    // Metadata/stats reader thread.
+    threads.emplace_back([&]() {
+        for (int i = 0; i < 30; ++i) {
+            auto s = db.stats();
+            auto tables = db.list_tables();
+            auto schema = db.table_schema("items");
+            if (s.table_count < 1 || tables.empty() || !schema.has_value()) {
+                failed.store(true);
+                return;
+            }
+        }
+    });
+
+    // Checkpoint and query reader thread.
+    threads.emplace_back([&]() {
+        for (int i = 0; i < 15; ++i) {
+            if (!db.checkpoint()) {
+                failed.store(true);
+                return;
+            }
+            if (!db.execute("SELECT id, val FROM items WHERE id > 0;")) {
+                failed.store(true);
+                return;
+            }
+        }
+    });
+
+    for (auto& th : threads) {
+        th.join();
+    }
+    ASSERT_FALSE(failed.load());
+
+    auto final_res = db.execute("SELECT id FROM items;");
+    ASSERT_TRUE(final_res.has_value()) << final_res.error().message;
+    EXPECT_EQ(final_res->rows.size(), 50U);
+
+    db_res->reset();
     std::filesystem::remove(path);
     std::filesystem::remove(std::filesystem::path(path.string() + ".wal"));
 }

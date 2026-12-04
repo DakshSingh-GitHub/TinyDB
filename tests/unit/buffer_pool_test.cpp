@@ -1,5 +1,8 @@
+#include <fcntl.h>
 #include <filesystem>
 #include <string>
+#include <sys/file.h>
+#include <unistd.h>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -102,4 +105,44 @@ TEST(BufferPool, PinningEvictionAndWalRule)
 
     std::filesystem::remove(path);
     std::filesystem::remove(std::filesystem::path(path.string() + ".wal"));
+}
+
+TEST(DiskManager, ExclusiveFlockPreventsConcurrentOpenAndReleasesOnClose)
+{
+    const auto path = temp_db_path("flock_test");
+    const auto wal_path = std::filesystem::path(path.string() + ".wal");
+
+    auto dm1 = DiskManager::open(path);
+    ASSERT_TRUE(dm1.has_value()) << dm1.error().message;
+
+    // Second open while dm1 is active must fail with IOError.
+    auto dm2 = DiskManager::open(path);
+    ASSERT_FALSE(dm2.has_value());
+    EXPECT_EQ(dm2.error().code, ErrorCode::IOError);
+
+    // Closing dm1 releases the lock so reopening succeeds.
+    (*dm1)->close();
+    auto dm3 = DiskManager::open(path);
+    ASSERT_TRUE(dm3.has_value()) << dm3.error().message;
+    dm3->reset();
+
+    // Locking the .wal file externally must also cause DiskManager::open() to fail with IOError
+    // and not leak the .db lock.
+    const int ext_wal_fd = ::open(wal_path.c_str(), O_RDWR | O_CREAT, 0644);
+    ASSERT_GE(ext_wal_fd, 0);
+    ASSERT_EQ(::flock(ext_wal_fd, LOCK_EX | LOCK_NB), 0);
+
+    auto dm4 = DiskManager::open(path);
+    ASSERT_FALSE(dm4.has_value());
+    EXPECT_EQ(dm4.error().code, ErrorCode::IOError);
+
+    ::flock(ext_wal_fd, LOCK_UN);
+    ::close(ext_wal_fd);
+
+    auto dm5 = DiskManager::open(path);
+    ASSERT_TRUE(dm5.has_value()) << dm5.error().message;
+    dm5->reset();
+
+    std::filesystem::remove(path);
+    std::filesystem::remove(wal_path);
 }

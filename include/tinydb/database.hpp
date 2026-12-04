@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -88,6 +89,7 @@ private:
     transaction::Transaction* active_txn_{nullptr};
     RecoveryStats last_recovery_{};
     bool crashed_{false};
+    mutable std::mutex mutex_;
 };
 
 } // namespace tinydb

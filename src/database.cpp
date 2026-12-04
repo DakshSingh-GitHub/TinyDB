@@ -57,6 +57,7 @@ Result<std::unique_ptr<Database>> Database::open(const std::filesystem::path& db
 
 Result<QueryResult> Database::execute(std::string_view sql)
 {
+    std::lock_guard<std::mutex> lock(mutex_);
     const auto start = std::chrono::steady_clock::now();
 
     auto stmts = query::Parser::parse_sql(sql);
@@ -153,6 +154,7 @@ Result<QueryResult> Database::execute(std::string_view sql)
 
 Result<std::string> Database::explain(std::string_view sql) const
 {
+    std::lock_guard<std::mutex> lock(mutex_);
     auto stmts = query::Parser::parse_sql(sql);
     if (!stmts) {
         return std::unexpected(stmts.error());
@@ -176,11 +178,13 @@ Result<std::string> Database::explain(std::string_view sql) const
 
 Result<void> Database::checkpoint()
 {
+    std::lock_guard<std::mutex> lock(mutex_);
     return txn_manager_->checkpoint();
 }
 
 DatabaseStats Database::stats() const
 {
+    std::lock_guard<std::mutex> lock(mutex_);
     DatabaseStats s{};
     s.db_path = disk_manager_->db_path();
     s.num_pages = disk_manager_->num_pages();
@@ -199,11 +203,13 @@ DatabaseStats Database::stats() const
 
 std::vector<std::string> Database::list_tables() const
 {
+    std::lock_guard<std::mutex> lock(mutex_);
     return catalog_->list_tables();
 }
 
 std::optional<TableInfo> Database::table_schema(std::string_view table_name) const
 {
+    std::lock_guard<std::mutex> lock(mutex_);
     const auto* t = catalog_->get_table(table_name);
     if (t == nullptr) {
         return std::nullopt;

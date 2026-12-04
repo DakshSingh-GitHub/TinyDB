@@ -4,6 +4,7 @@
 #include <cerrno>
 #include <cstring>
 #include <fcntl.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -14,6 +15,31 @@ namespace {
 std::string errno_message(const std::string& prefix)
 {
     return prefix + ": " + std::strerror(errno);
+}
+
+void close_locked_fd(int fd) noexcept
+{
+    if (fd >= 0) {
+        ::flock(fd, LOCK_UN);
+        ::close(fd);
+    }
+}
+
+Result<void> lock_file_exclusive(int fd, const std::filesystem::path& path, const char* label)
+{
+    while (::flock(fd, LOCK_EX | LOCK_NB) < 0) {
+        if (errno == EINTR) {
+            continue;
+        }
+        if (errno == EWOULDBLOCK) {
+            return make_error(ErrorCode::IOError,
+                              std::string(label) + " is already locked: " + path.string());
+        }
+        return make_error(ErrorCode::IOError,
+                          errno_message("Failed to lock " + std::string(label) + " " +
+                                        path.string()));
+    }
+    return {};
 }
 
 Result<void> pwrite_all(int fd, const std::byte* data, std::size_t size, off_t offset)
@@ -72,14 +98,11 @@ DiskManager::~DiskManager()
 
 void DiskManager::close() noexcept
 {
-    if (db_fd_ >= 0) {
-        ::close(db_fd_);
-        db_fd_ = -1;
-    }
-    if (wal_fd_ >= 0) {
-        ::close(wal_fd_);
-        wal_fd_ = -1;
-    }
+    std::scoped_lock lock(db_mutex_, wal_mutex_);
+    close_locked_fd(db_fd_);
+    db_fd_ = -1;
+    close_locked_fd(wal_fd_);
+    wal_fd_ = -1;
 }
 
 Result<std::unique_ptr<DiskManager>> DiskManager::open(const std::filesystem::path& db_path)
@@ -101,32 +124,47 @@ Result<std::unique_ptr<DiskManager>> DiskManager::open(const std::filesystem::pa
         return make_error(ErrorCode::IOError,
                           errno_message("Failed to open database file " + db_path.string()));
     }
+    if (auto lock_res = lock_file_exclusive(db_fd, db_path, "Database file"); !lock_res) {
+        ::close(db_fd);
+        return std::unexpected(lock_res.error());
+    }
 
     const int wal_fd = ::open(wal_path.c_str(), O_RDWR | O_CREAT, 0644);
     if (wal_fd < 0) {
-        ::close(db_fd);
+        const int err = errno;
+        close_locked_fd(db_fd);
         return make_error(ErrorCode::IOError,
-                          errno_message("Failed to open WAL file " + wal_path.string()));
+                          "Failed to open WAL file " + wal_path.string() + ": " +
+                              std::strerror(err));
+    }
+    if (auto lock_res = lock_file_exclusive(wal_fd, wal_path, "WAL file"); !lock_res) {
+        close_locked_fd(db_fd);
+        ::close(wal_fd);
+        return std::unexpected(lock_res.error());
     }
 
     struct stat db_st{};
     if (::fstat(db_fd, &db_st) < 0) {
-        ::close(db_fd);
-        ::close(wal_fd);
-        return make_error(ErrorCode::IOError, errno_message("fstat failed on db file"));
+        const int err = errno;
+        close_locked_fd(db_fd);
+        close_locked_fd(wal_fd);
+        return make_error(ErrorCode::IOError,
+                          std::string("fstat failed on db file: ") + std::strerror(err));
     }
 
     struct stat wal_st{};
     if (::fstat(wal_fd, &wal_st) < 0) {
-        ::close(db_fd);
-        ::close(wal_fd);
-        return make_error(ErrorCode::IOError, errno_message("fstat failed on wal file"));
+        const int err = errno;
+        close_locked_fd(db_fd);
+        close_locked_fd(wal_fd);
+        return make_error(ErrorCode::IOError,
+                          std::string("fstat failed on wal file: ") + std::strerror(err));
     }
 
     const auto db_bytes = static_cast<uint64_t>(db_st.st_size);
     if (db_bytes % PAGE_SIZE != 0) {
-        ::close(db_fd);
-        ::close(wal_fd);
+        close_locked_fd(db_fd);
+        close_locked_fd(wal_fd);
         return make_error(ErrorCode::CorruptPage,
                           "Database file size is not a multiple of PAGE_SIZE");
     }
