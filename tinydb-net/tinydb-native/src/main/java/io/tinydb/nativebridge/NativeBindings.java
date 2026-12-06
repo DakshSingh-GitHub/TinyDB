@@ -1,0 +1,286 @@
+package io.tinydb.nativebridge;
+
+import java.lang.foreign.Arena;
+import java.lang.foreign.FunctionDescriptor;
+import java.lang.foreign.Linker;
+import java.lang.foreign.MemoryLayout;
+import java.lang.foreign.MemoryLayout.PathElement;
+import java.lang.foreign.MemorySegment;
+import java.lang.foreign.StructLayout;
+import java.lang.foreign.SymbolLookup;
+import java.lang.foreign.ValueLayout;
+import java.lang.invoke.MethodHandle;
+import java.lang.invoke.VarHandle;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Objects;
+import java.util.concurrent.ConcurrentHashMap;
+
+/**
+ * Foreign Function and Memory (FFM) bindings for libtinydb.
+ */
+final class NativeBindings {
+
+    static final int EXPECTED_ABI_VERSION = 1;
+
+    static final StructLayout CELL_LAYOUT = MemoryLayout.structLayout(
+            ValueLayout.JAVA_LONG.withName("int_val"),
+            ValueLayout.JAVA_DOUBLE.withName("double_val"),
+            ValueLayout.ADDRESS.withName("str_val"),
+            ValueLayout.JAVA_LONG.withName("str_len"),
+            ValueLayout.JAVA_BYTE.withName("type"),
+            ValueLayout.JAVA_BYTE.withName("bool_val"),
+            MemoryLayout.paddingLayout(6)
+    );
+
+    static final StructLayout RESULT_LAYOUT = MemoryLayout.structLayout(
+            ValueLayout.ADDRESS.withName("message"),
+            ValueLayout.ADDRESS.withName("columns"),
+            ValueLayout.ADDRESS.withName("cells"),
+            ValueLayout.JAVA_LONG.withName("affected_rows"),
+            ValueLayout.JAVA_DOUBLE.withName("elapsed_ms"),
+            ValueLayout.JAVA_LONG.withName("num_cols"),
+            ValueLayout.JAVA_LONG.withName("num_rows"),
+            ValueLayout.JAVA_INT.withName("ok"),
+            ValueLayout.JAVA_INT.withName("error_code"),
+            ValueLayout.JAVA_BYTE.withName("used_index"),
+            MemoryLayout.paddingLayout(7)
+    );
+
+    static final VarHandle CELL_INT_VAL = CELL_LAYOUT.varHandle(PathElement.groupElement("int_val"));
+    static final VarHandle CELL_DOUBLE_VAL = CELL_LAYOUT.varHandle(PathElement.groupElement("double_val"));
+    static final VarHandle CELL_STR_VAL = CELL_LAYOUT.varHandle(PathElement.groupElement("str_val"));
+    static final VarHandle CELL_STR_LEN = CELL_LAYOUT.varHandle(PathElement.groupElement("str_len"));
+    static final VarHandle CELL_TYPE = CELL_LAYOUT.varHandle(PathElement.groupElement("type"));
+    static final VarHandle CELL_BOOL_VAL = CELL_LAYOUT.varHandle(PathElement.groupElement("bool_val"));
+
+    static final VarHandle RESULT_MESSAGE = RESULT_LAYOUT.varHandle(PathElement.groupElement("message"));
+    static final VarHandle RESULT_COLUMNS = RESULT_LAYOUT.varHandle(PathElement.groupElement("columns"));
+    static final VarHandle RESULT_CELLS = RESULT_LAYOUT.varHandle(PathElement.groupElement("cells"));
+    static final VarHandle RESULT_AFFECTED_ROWS = RESULT_LAYOUT.varHandle(PathElement.groupElement("affected_rows"));
+    static final VarHandle RESULT_ELAPSED_MS = RESULT_LAYOUT.varHandle(PathElement.groupElement("elapsed_ms"));
+    static final VarHandle RESULT_NUM_COLS = RESULT_LAYOUT.varHandle(PathElement.groupElement("num_cols"));
+    static final VarHandle RESULT_NUM_ROWS = RESULT_LAYOUT.varHandle(PathElement.groupElement("num_rows"));
+    static final VarHandle RESULT_OK = RESULT_LAYOUT.varHandle(PathElement.groupElement("ok"));
+    static final VarHandle RESULT_ERROR_CODE = RESULT_LAYOUT.varHandle(PathElement.groupElement("error_code"));
+    static final VarHandle RESULT_USED_INDEX = RESULT_LAYOUT.varHandle(PathElement.groupElement("used_index"));
+
+    static {
+        if (CELL_LAYOUT.byteSize() != 40L) {
+            throw new ExceptionInInitializerError("Unexpected CELL_LAYOUT size: " + CELL_LAYOUT.byteSize());
+        }
+        if (RESULT_LAYOUT.byteSize() != 72L) {
+            throw new ExceptionInInitializerError("Unexpected RESULT_LAYOUT size: " + RESULT_LAYOUT.byteSize());
+        }
+    }
+
+    private static final Map<Path, NativeBindings> CACHE = new ConcurrentHashMap<>();
+
+    private final MethodHandle abiVersionHandle;
+    private final MethodHandle openHandle;
+    private final MethodHandle execHandle;
+    private final MethodHandle checkpointHandle;
+    private final MethodHandle inTransactionHandle;
+    private final MethodHandle freeResultHandle;
+    private final MethodHandle freeStringHandle;
+    private final MethodHandle closeHandle;
+
+    @SuppressWarnings("restricted")
+    private NativeBindings(Path libraryPath) {
+        Linker linker = Linker.nativeLinker();
+        SymbolLookup lookup = SymbolLookup.libraryLookup(libraryPath, Arena.global());
+
+        this.abiVersionHandle = downcall(linker, lookup, "tinydb_abi_version",
+                FunctionDescriptor.of(ValueLayout.JAVA_INT));
+        this.openHandle = downcall(linker, lookup, "tinydb_open",
+                FunctionDescriptor.of(ValueLayout.JAVA_INT,
+                        ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS));
+        this.execHandle = downcall(linker, lookup, "tinydb_exec",
+                FunctionDescriptor.of(ValueLayout.ADDRESS,
+                        ValueLayout.ADDRESS, ValueLayout.ADDRESS));
+        this.checkpointHandle = downcall(linker, lookup, "tinydb_checkpoint",
+                FunctionDescriptor.of(ValueLayout.JAVA_INT,
+                        ValueLayout.ADDRESS, ValueLayout.ADDRESS));
+        this.inTransactionHandle = downcall(linker, lookup, "tinydb_in_transaction",
+                FunctionDescriptor.of(ValueLayout.JAVA_BYTE, ValueLayout.ADDRESS));
+        this.freeResultHandle = downcall(linker, lookup, "tinydb_free_result",
+                FunctionDescriptor.ofVoid(ValueLayout.ADDRESS));
+        this.freeStringHandle = downcall(linker, lookup, "tinydb_free_string",
+                FunctionDescriptor.ofVoid(ValueLayout.ADDRESS));
+        this.closeHandle = downcall(linker, lookup, "tinydb_close",
+                FunctionDescriptor.ofVoid(ValueLayout.ADDRESS));
+
+        int abiVersion = abiVersion();
+        if (abiVersion != EXPECTED_ABI_VERSION) {
+            throw new IllegalStateException(
+                    "TinyDB ABI version mismatch: expected " + EXPECTED_ABI_VERSION + ", got " + abiVersion);
+        }
+    }
+
+    @SuppressWarnings("restricted")
+    private static MethodHandle downcall(Linker linker, SymbolLookup lookup, String name,
+                                         FunctionDescriptor descriptor) {
+        MemorySegment symbol = lookup.find(name)
+                .orElseThrow(() -> new UnsatisfiedLinkError("Missing TinyDB C ABI symbol: " + name));
+        return linker.downcallHandle(symbol, descriptor);
+    }
+
+    static NativeBindings load(Path libraryPath) {
+        Objects.requireNonNull(libraryPath, "libraryPath must not be null");
+        Path normalized = libraryPath.toAbsolutePath().normalize();
+        if (!Files.isRegularFile(normalized)) {
+            throw new IllegalArgumentException("TinyDB shared library not found: " + normalized);
+        }
+        return CACHE.computeIfAbsent(normalized, NativeBindings::new);
+    }
+
+    static Path resolveDefaultLibraryPath() {
+        String prop = System.getProperty("tinydb.lib.path");
+        if (prop != null && !prop.isBlank()) {
+            return Path.of(prop).toAbsolutePath().normalize();
+        }
+        String env = System.getenv("TINYDB_LIB_PATH");
+        if (env != null && !env.isBlank()) {
+            return Path.of(env).toAbsolutePath().normalize();
+        }
+
+        String libName = sharedLibraryFileName();
+        List<String> candidateRelPaths = List.of(
+                "build/release/" + libName,
+                "build/dev/" + libName,
+                "cmake-build-debug/" + libName,
+                "build/" + libName
+        );
+
+        Path dir = Path.of("").toAbsolutePath().normalize();
+        for (int depth = 0; depth < 5 && dir != null; depth++) {
+            for (String rel : candidateRelPaths) {
+                Path candidate = dir.resolve(rel);
+                if (Files.isRegularFile(candidate)) {
+                    return candidate;
+                }
+            }
+            dir = dir.getParent();
+        }
+
+        throw new IllegalStateException(
+                "Could not locate " + libName + ". Set -Dtinydb.lib.path or TINYDB_LIB_PATH.");
+    }
+
+    private static String sharedLibraryFileName() {
+        String os = System.getProperty("os.name", "").toLowerCase(Locale.ROOT);
+        if (os.contains("mac")) {
+            return "libtinydb.dylib";
+        }
+        if (os.contains("win")) {
+            return "tinydb.dll";
+        }
+        return "libtinydb.so";
+    }
+
+    int abiVersion() {
+        try {
+            return (int) abiVersionHandle.invokeExact();
+        } catch (Throwable t) {
+            throw new TinyDBNativeException("Failed to invoke tinydb_abi_version", t);
+        }
+    }
+
+    int open(MemorySegment dbPath, MemorySegment outHandle, MemorySegment outErr) {
+        try {
+            return (int) openHandle.invokeExact(dbPath, outHandle, outErr);
+        } catch (Throwable t) {
+            throw new TinyDBNativeException("Failed to invoke tinydb_open", t);
+        }
+    }
+
+    MemorySegment exec(MemorySegment handle, MemorySegment sql) {
+        try {
+            return (MemorySegment) execHandle.invokeExact(handle, sql);
+        } catch (Throwable t) {
+            throw new TinyDBNativeException("Failed to invoke tinydb_exec", t);
+        }
+    }
+
+    int checkpoint(MemorySegment handle, MemorySegment outErr) {
+        try {
+            return (int) checkpointHandle.invokeExact(handle, outErr);
+        } catch (Throwable t) {
+            throw new TinyDBNativeException("Failed to invoke tinydb_checkpoint", t);
+        }
+    }
+
+    boolean inTransaction(MemorySegment handle) {
+        try {
+            byte b = (byte) inTransactionHandle.invokeExact(handle);
+            return b != 0;
+        } catch (Throwable t) {
+            throw new TinyDBNativeException("Failed to invoke tinydb_in_transaction", t);
+        }
+    }
+
+    void freeResult(MemorySegment resultPtr) {
+        if (resultPtr == null || resultPtr.equals(MemorySegment.NULL)) {
+            return;
+        }
+        try {
+            freeResultHandle.invokeExact(resultPtr);
+        } catch (Throwable t) {
+            throw new TinyDBNativeException("Failed to invoke tinydb_free_result", t);
+        }
+    }
+
+    void freeString(MemorySegment strPtr) {
+        if (strPtr == null || strPtr.equals(MemorySegment.NULL)) {
+            return;
+        }
+        try {
+            freeStringHandle.invokeExact(strPtr);
+        } catch (Throwable t) {
+            throw new TinyDBNativeException("Failed to invoke tinydb_free_string", t);
+        }
+    }
+
+    void close(MemorySegment handle) {
+        if (handle == null || handle.equals(MemorySegment.NULL)) {
+            return;
+        }
+        try {
+            closeHandle.invokeExact(handle);
+        } catch (Throwable t) {
+            throw new TinyDBNativeException("Failed to invoke tinydb_close", t);
+        }
+    }
+
+    @SuppressWarnings("restricted")
+    static MemorySegment reinterpret(MemorySegment address, long byteSize) {
+        return address.reinterpret(byteSize);
+    }
+
+    @SuppressWarnings("restricted")
+    static String readCString(MemorySegment address) {
+        if (address == null || address.equals(MemorySegment.NULL)) {
+            return "";
+        }
+        return address.reinterpret(Long.MAX_VALUE).getString(0, StandardCharsets.UTF_8);
+    }
+
+    @SuppressWarnings("restricted")
+    static String readSizedUtf8String(MemorySegment address, long byteLen) {
+        if (byteLen == 0L) {
+            return "";
+        }
+        if (address == null || address.equals(MemorySegment.NULL)) {
+            return "";
+        }
+        if (byteLen < 0L || byteLen > Integer.MAX_VALUE) {
+            throw new IllegalStateException("Invalid native string length: " + byteLen);
+        }
+        byte[] bytes = address.reinterpret(byteLen).toArray(ValueLayout.JAVA_BYTE);
+        return new String(bytes, StandardCharsets.UTF_8);
+    }
+}

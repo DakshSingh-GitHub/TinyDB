@@ -1,5 +1,7 @@
+#include <atomic>
 #include <filesystem>
 #include <string>
+#include <thread>
 
 #include <gtest/gtest.h>
 
@@ -251,6 +253,120 @@ TEST(MvccIntegration, VacuumReclaimsDeadTuples)
     ASSERT_EQ(res->rows.size(), 2U);
     EXPECT_EQ(std::get<int64_t>(res->rows[0][1]), 100);
     EXPECT_EQ(std::get<int64_t>(res->rows[1][1]), 30);
+
+    std::filesystem::remove(path);
+    std::filesystem::remove(std::filesystem::path(path.string() + ".wal"));
+}
+
+TEST(MvccIntegration, ConcurrentSelectAndInsertAlongsideCatalogReload)
+{
+    const auto path = temp_db_path("concurrent_reload");
+    auto db_res = Database::open(path, Config{64, false});
+    ASSERT_TRUE(db_res.has_value());
+    auto& db = **db_res;
+
+    ASSERT_TRUE(db.execute("CREATE TABLE items (id INT PRIMARY KEY, val INT);").has_value());
+    ASSERT_TRUE(db.execute("INSERT INTO items VALUES (1, 10), (2, 20);").has_value());
+
+    std::atomic<bool> stop{false};
+    std::atomic<int> worker_errors{0};
+
+    std::thread reader_writer([&]() {
+        auto s = db.create_session();
+        for (int i = 0; i < 60 && !stop.load(); ++i) {
+            auto r = s->execute("SELECT id, val FROM items;");
+            if (!r.has_value()) {
+                ++worker_errors;
+            }
+            auto ins = s->execute("INSERT INTO items VALUES (" + std::to_string(100 + i) + ", " +
+                                  std::to_string(i) + ");");
+            if (!ins.has_value()) {
+                ++worker_errors;
+            }
+        }
+    });
+
+    // Concurrently create a table and roll back repeatedly to trigger catalog_->reload().
+    auto s_ddl = db.create_session();
+    for (int i = 0; i < 20; ++i) {
+        ASSERT_TRUE(s_ddl->execute("BEGIN;").has_value());
+        ASSERT_TRUE(s_ddl->execute("CREATE TABLE tmp_t (id INT PRIMARY KEY);").has_value());
+        ASSERT_TRUE(s_ddl->execute("ROLLBACK;").has_value());
+    }
+    stop.store(true);
+    reader_writer.join();
+
+    EXPECT_EQ(worker_errors.load(), 0);
+
+    std::filesystem::remove(path);
+    std::filesystem::remove(std::filesystem::path(path.string() + ".wal"));
+}
+
+TEST(MvccIntegration, PreparedTxnSurvivesCheckpointAndRollbackUndoesWrites)
+{
+    const auto path = temp_db_path("2pc_checkpoint_rb");
+    {
+        auto db_res = Database::open(path, Config{32, false});
+        ASSERT_TRUE(db_res.has_value());
+        auto& db = **db_res;
+
+        ASSERT_TRUE(db.execute("CREATE TABLE kv (k INT PRIMARY KEY, v INT);").has_value());
+        ASSERT_TRUE(db.execute("BEGIN;").has_value());
+        ASSERT_TRUE(db.execute("INSERT INTO kv VALUES (1, 100);").has_value());
+        ASSERT_TRUE(db.execute("PREPARE TRANSACTION 'tx1';").has_value());
+
+        // Checkpoint must NOT truncate the WAL while 'tx1' is prepared.
+        ASSERT_TRUE(db.checkpoint().has_value());
+
+        // Simulate crash before resolving 'tx1'.
+        db.simulate_crash();
+    }
+
+    {
+        auto db_res = Database::open(path, Config{32, false});
+        ASSERT_TRUE(db_res.has_value());
+        auto& db = **db_res;
+
+        // Rollback prepared must undo the recovered write_set and remove (1, 100).
+        ASSERT_TRUE(db.execute("ROLLBACK PREPARED 'tx1';").has_value());
+
+        auto res = db.execute("SELECT k, v FROM kv;");
+        ASSERT_TRUE(res.has_value());
+        EXPECT_TRUE(res->rows.empty());
+    }
+
+    std::filesystem::remove(path);
+    std::filesystem::remove(std::filesystem::path(path.string() + ".wal"));
+}
+
+TEST(MvccIntegration, BeginExplicitReadCommittedOverridesSerializableSession)
+{
+    const auto path = temp_db_path("begin_rc_override");
+    auto db_res = Database::open(path, Config{32, false});
+    ASSERT_TRUE(db_res.has_value());
+    auto& db = **db_res;
+
+    ASSERT_TRUE(db.execute("CREATE TABLE items (id INT PRIMARY KEY, qty INT);").has_value());
+    ASSERT_TRUE(db.execute("INSERT INTO items VALUES (1, 10);").has_value());
+
+    auto s1 = db.create_session();
+    auto s2 = db.create_session();
+
+    ASSERT_TRUE(s1->execute("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE;").has_value());
+    ASSERT_TRUE(s1->execute("BEGIN ISOLATION LEVEL READ COMMITTED;").has_value());
+
+    auto r1 = s1->execute("SELECT qty FROM items WHERE id = 1;");
+    ASSERT_TRUE(r1.has_value());
+    EXPECT_EQ(std::get<int64_t>(r1->rows[0][0]), 10);
+
+    // S2 updates and commits while S1 is open.
+    ASSERT_TRUE(s2->execute("UPDATE items SET qty = 42 WHERE id = 1;").has_value());
+
+    // Under READ COMMITTED, S1's next SELECT must see 42 (not stale 10 from SERIALIZABLE).
+    auto r2 = s1->execute("SELECT qty FROM items WHERE id = 1;");
+    ASSERT_TRUE(r2.has_value());
+    EXPECT_EQ(std::get<int64_t>(r2->rows[0][0]), 42);
+    ASSERT_TRUE(s1->execute("COMMIT;").has_value());
 
     std::filesystem::remove(path);
     std::filesystem::remove(std::filesystem::path(path.string() + ".wal"));

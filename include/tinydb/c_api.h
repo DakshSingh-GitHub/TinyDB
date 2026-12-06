@@ -1,0 +1,121 @@
+#ifndef TINYDB_C_API_H
+#define TINYDB_C_API_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#if defined(_WIN32)
+#if defined(TINYDB_SHARED_EXPORTS)
+#define TINYDB_API __declspec(dllexport)
+#else
+#define TINYDB_API __declspec(dllimport)
+#endif
+#elif defined(__GNUC__) || defined(__clang__)
+#define TINYDB_API __attribute__((visibility("default")))
+#else
+#define TINYDB_API
+#endif
+
+#define TINYDB_ABI_VERSION 1u
+
+enum tinydb_data_type {
+    TINYDB_TYPE_NULL = 0,
+    TINYDB_TYPE_INT64 = 1,
+    TINYDB_TYPE_DOUBLE = 2,
+    TINYDB_TYPE_VARCHAR = 3,
+    TINYDB_TYPE_BOOL = 4
+};
+
+enum tinydb_error_code {
+    TINYDB_ERR_IO = 0,
+    TINYDB_ERR_CORRUPT_PAGE = 1,
+    TINYDB_ERR_OUT_OF_MEMORY = 2,
+    TINYDB_ERR_KEY_NOT_FOUND = 3,
+    TINYDB_ERR_DUPLICATE_KEY = 4,
+    TINYDB_ERR_SYNTAX = 5,
+    TINYDB_ERR_SEMANTIC = 6,
+    TINYDB_ERR_CONSTRAINT_VIOLATION = 7,
+    TINYDB_ERR_TX_ABORTED = 8,
+    TINYDB_ERR_DEADLOCK = 9,
+    TINYDB_ERR_SERIALIZATION_FAILURE = 10,
+    TINYDB_ERR_INVALID_ARGUMENT = 11
+};
+
+typedef struct tinydb_handle tinydb_handle_t;
+
+typedef struct tinydb_cell {
+    int64_t int_val;
+    double double_val;
+    const char* str_val;
+    size_t str_len;
+    uint8_t type;
+    uint8_t bool_val;
+    uint8_t _pad[6];
+} tinydb_cell_t;
+
+typedef struct tinydb_result {
+    const char* message;
+    const char** columns;
+    tinydb_cell_t* cells;
+    uint64_t affected_rows;
+    double elapsed_ms;
+    size_t num_cols;
+    size_t num_rows;
+    int32_t ok;
+    int32_t error_code;
+    uint8_t used_index;
+    uint8_t _pad[7];
+} tinydb_result_t;
+
+TINYDB_API uint32_t tinydb_abi_version(void);
+
+/*
+ * Opens or creates a TinyDB database at db_path.
+ * Returns 0 on success and populates *out_handle.
+ * Returns a non-zero status on failure and optionally allocates an error
+ * string in *out_err (caller frees with tinydb_free_string).
+ */
+TINYDB_API int32_t tinydb_open(const char* db_path, tinydb_handle_t** out_handle, char** out_err);
+
+/*
+ * Executes one or more SQL statements against handle.
+ * Returns a heap-allocated tinydb_result_t (caller frees with tinydb_free_result),
+ * or NULL only on catastrophic out-of-memory.
+ */
+TINYDB_API tinydb_result_t* tinydb_exec(tinydb_handle_t* handle, const char* sql);
+
+/*
+ * Triggers a database checkpoint.
+ * Returns 0 on success, non-zero on failure (with optional *out_err).
+ */
+TINYDB_API int32_t tinydb_checkpoint(tinydb_handle_t* handle, char** out_err);
+
+/*
+ * Returns 1 if handle currently has an active explicit transaction, 0 otherwise.
+ */
+TINYDB_API uint8_t tinydb_in_transaction(tinydb_handle_t* handle);
+
+/*
+ * Frees a tinydb_result_t returned by tinydb_exec. Safe to call with NULL.
+ */
+TINYDB_API void tinydb_free_result(tinydb_result_t* result);
+
+/*
+ * Frees a C string allocated by tinydb_open or tinydb_checkpoint. Safe to call with NULL.
+ */
+TINYDB_API void tinydb_free_string(char* str);
+
+/*
+ * Closes and frees a tinydb_handle_t returned by tinydb_open. Safe to call with NULL.
+ */
+TINYDB_API void tinydb_close(tinydb_handle_t* handle);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* TINYDB_C_API_H */

@@ -10,3 +10,12 @@
 
 # Upcoming features / work in progress
 /upcoming/
+
+# Shared libraries & Java build outputs
+*.dylib
+*.so
+*.dll
+tinydb-net/**/target/
+tinydb-net/target/
+tinydb-net/.gradle/
+tinydb-net/**/build/

@@ -38,6 +38,7 @@ add_library(tinydb::core ALIAS tinydb_core)
 add_library(tinydb::tinydb ALIAS tinydb_core)
 
 target_compile_features(tinydb_core PUBLIC cxx_std_23)
+set_target_properties(tinydb_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(tinydb_core
     PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
@@ -73,6 +74,13 @@ endfunction()
 
 tinydb_enable_warnings(tinydb_core)
 tinydb_enable_sanitizers(tinydb_core)
+
+add_library(tinydb_shared SHARED src/c_api.cpp)
+target_link_libraries(tinydb_shared PRIVATE tinydb_core)
+target_compile_definitions(tinydb_shared PRIVATE TINYDB_SHARED_EXPORTS)
+set_target_properties(tinydb_shared PROPERTIES OUTPUT_NAME "tinydb")
+tinydb_enable_warnings(tinydb_shared)
+tinydb_enable_sanitizers(tinydb_shared)
 
 add_executable(tinydb main.cpp)
 target_link_libraries(tinydb PRIVATE tinydb_core)
