@@ -26,6 +26,7 @@ enum class LogRecordType : uint8_t {
     CLR = 7,
     CHECKPOINT = 8,
     FORWARD = 9,
+    PREPARE = 10,
 };
 
 enum class ClrAction : uint8_t {

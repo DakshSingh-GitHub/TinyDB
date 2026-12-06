@@ -2,9 +2,11 @@
 
 #include <array>
 #include <atomic>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
+#include <optional>
 #include <shared_mutex>
 #include <span>
 #include <unordered_map>
@@ -13,6 +15,7 @@
 #include "tinydb/common/config.hpp"
 #include "tinydb/common/status.hpp"
 #include "tinydb/common/types.hpp"
+#include "tinydb/storage/arc_replacer.hpp"
 #include "tinydb/storage/disk_manager.hpp"
 
 namespace tinydb::storage {
@@ -23,6 +26,11 @@ class LogFlusher {
 public:
     virtual ~LogFlusher() = default;
     [[nodiscard]] virtual Result<void> flush_to(LSN target_lsn) = 0;
+};
+
+enum class ReplacementPolicy : uint8_t {
+    ARC = 0,
+    CLOCK = 1,
 };
 
 class BufferPool;
@@ -85,7 +93,8 @@ private:
 class BufferPool {
 public:
     BufferPool(DiskManager* disk_manager, std::size_t pool_size = DEFAULT_BUFFER_POOL_SIZE,
-               LogFlusher* log_flusher = nullptr);
+               LogFlusher* log_flusher = nullptr,
+               ReplacementPolicy policy = ReplacementPolicy::ARC);
     ~BufferPool() = default;
 
     BufferPool(const BufferPool&) = delete;
@@ -95,6 +104,8 @@ public:
 
     [[nodiscard]] Result<ReadPageGuard> fetch_page_read(PageID page_id);
     [[nodiscard]] Result<WritePageGuard> fetch_page_write(PageID page_id);
+    [[nodiscard]] Result<std::optional<ReadPageGuard>> try_fetch_page_read(PageID page_id);
+    [[nodiscard]] Result<std::optional<WritePageGuard>> try_fetch_page_write(PageID page_id);
     [[nodiscard]] Result<WritePageGuard> new_page(PageID& out_page_id);
 
     [[nodiscard]] Result<void> flush_page(PageID page_id);
@@ -102,6 +113,8 @@ public:
 
     [[nodiscard]] std::size_t pool_size() const noexcept { return frames_.size(); }
     [[nodiscard]] std::size_t pinned_count() const noexcept;
+    [[nodiscard]] uint32_t pin_count(PageID page_id) const noexcept;
+    [[nodiscard]] ReplacementPolicy replacement_policy() const noexcept { return policy_; }
     [[nodiscard]] uint64_t hit_count() const noexcept { return hit_count_.load(); }
     [[nodiscard]] uint64_t miss_count() const noexcept { return miss_count_.load(); }
     [[nodiscard]] uint64_t eviction_count() const noexcept { return eviction_count_.load(); }
@@ -111,31 +124,45 @@ private:
     friend class ReadPageGuard;
     friend class WritePageGuard;
 
+    enum class FrameState : uint8_t {
+        FREE = 0,
+        LOADING = 1,
+        READY = 2,
+        EVICTING = 3,
+    };
+
     struct Frame {
         alignas(64) std::array<std::byte, PAGE_SIZE> data{};
         PageID page_id{INVALID_PAGE_ID};
-        uint32_t pin_count{0};
+        std::atomic<uint32_t> pin_count{0};
         std::atomic<bool> is_dirty{false};
         bool ref_bit{false};
+        FrameState state{FrameState::FREE};
+        bool io_failed{false};
         std::shared_mutex latch;
     };
 
     [[nodiscard]] Result<FrameID> fetch_frame(PageID page_id);
-    [[nodiscard]] Result<FrameID> acquire_free_or_victim_locked();
-    [[nodiscard]] Result<void> flush_frame_locked(Frame& frame);
+    [[nodiscard]] Result<FrameID> acquire_free_or_evict(std::unique_lock<std::mutex>& lock);
+    [[nodiscard]] std::optional<FrameID> select_clock_victim_locked();
+    [[nodiscard]] Result<void> flush_frame_unlocked(Frame& frame);
+    void unpin_frame_locked(FrameID frame_id) noexcept;
 
     void release_read(FrameID frame_id) noexcept;
     void release_write(FrameID frame_id, bool mark_dirty) noexcept;
 
     DiskManager* disk_manager_;
     LogFlusher* log_flusher_{nullptr};
+    ReplacementPolicy policy_{ReplacementPolicy::ARC};
 
     std::vector<Frame> frames_;
     std::unordered_map<PageID, FrameID> page_table_;
     std::vector<FrameID> free_list_;
     std::size_t clock_hand_{0};
+    ARCReplacer arc_replacer_;
 
     mutable std::mutex mutex_;
+    std::condition_variable io_cv_;
     std::atomic<uint64_t> hit_count_{0};
     std::atomic<uint64_t> miss_count_{0};
     std::atomic<uint64_t> eviction_count_{0};

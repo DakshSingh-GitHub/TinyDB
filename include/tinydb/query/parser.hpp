@@ -39,6 +39,7 @@ private:
     [[nodiscard]] Result<Statement> parse_delete();
 
     [[nodiscard]] Result<DataType> parse_data_type();
+    [[nodiscard]] Result<transaction::IsolationLevel> parse_isolation_level();
     [[nodiscard]] Result<std::string> parse_identifier(std::string_view role);
 
     // Expression parsing (lowest to highest precedence)

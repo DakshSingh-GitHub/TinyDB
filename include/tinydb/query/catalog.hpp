@@ -2,6 +2,8 @@
 
 #include <cstdint>
 #include <map>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -55,17 +57,22 @@ public:
     [[nodiscard]] Result<void> reload();
     [[nodiscard]] Result<void> save(transaction::Transaction* txn = nullptr);
 
-    [[nodiscard]] Result<TableInfo*> create_table(TableInfo info,
-                                                  transaction::Transaction* txn = nullptr);
+    [[nodiscard]] Result<std::shared_ptr<TableInfo>> create_table(
+        TableInfo info, transaction::Transaction* txn = nullptr);
     [[nodiscard]] Result<void> drop_table(std::string_view table_name,
                                           transaction::Transaction* txn = nullptr);
     [[nodiscard]] Result<IndexInfo*> add_index(std::string_view table_name, IndexInfo idx,
                                                transaction::Transaction* txn = nullptr);
 
-    [[nodiscard]] TableInfo* get_table(std::string_view table_name) noexcept;
-    [[nodiscard]] const TableInfo* get_table(std::string_view table_name) const noexcept;
+    [[nodiscard]] std::shared_ptr<TableInfo> get_table(std::string_view table_name) noexcept;
+    [[nodiscard]] std::shared_ptr<const TableInfo> get_table(
+        std::string_view table_name) const noexcept;
     [[nodiscard]] std::vector<std::string> list_tables() const;
-    [[nodiscard]] std::size_t table_count() const noexcept { return tables_.size(); }
+    [[nodiscard]] std::size_t table_count() const noexcept
+    {
+        std::lock_guard lock(mutex_);
+        return tables_.size();
+    }
 
     [[nodiscard]] bool index_exists(std::string_view index_name) const noexcept;
 
@@ -78,7 +85,8 @@ private:
 
     storage::BufferPool* buffer_pool_;
     transaction::TransactionManager* txn_manager_{nullptr};
-    std::map<std::string, TableInfo> tables_;
+    std::map<std::string, std::shared_ptr<TableInfo>> tables_;
+    mutable std::recursive_mutex mutex_;
 };
 
 } // namespace tinydb::query

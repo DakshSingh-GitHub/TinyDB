@@ -22,11 +22,14 @@ add_library(tinydb_core STATIC
     src/query/executor.cpp
     src/query/lexer.cpp
     src/query/parser.cpp
+    src/storage/arc_replacer.cpp
     src/storage/buffer_pool.cpp
     src/storage/deserializer.cpp
     src/storage/disk_manager.cpp
     src/storage/serializer.cpp
     src/storage/slotted_page.cpp
+    src/transaction/lock_manager.cpp
+    src/transaction/mvcc.cpp
     src/transaction/transaction_manager.cpp
     src/transaction/wal_manager.cpp
     src/version.cpp

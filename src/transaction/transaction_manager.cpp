@@ -44,12 +44,13 @@ TransactionManager::TransactionManager(storage::BufferPool* buffer_pool, WALMana
     : buffer_pool_(buffer_pool), wal_manager_(wal_manager)
 {}
 
-Result<Transaction*> TransactionManager::begin()
+Result<Transaction*> TransactionManager::begin(IsolationLevel iso)
 {
     const TxnID tid = next_txn_id_.fetch_add(1, std::memory_order_relaxed);
     auto txn = std::make_unique<Transaction>();
     txn->txn_id = tid;
     txn->state = TxnState::ACTIVE;
+    txn->isolation_level = iso;
 
     LogRecord rec{};
     rec.txn_id = tid;
@@ -61,6 +62,9 @@ Result<Transaction*> TransactionManager::begin()
         return std::unexpected(lsn.error());
     }
     txn->last_lsn = *lsn;
+
+    mvcc_manager_.register_txn(tid, iso);
+    txn->snapshot = mvcc_manager_.take_snapshot(tid, next_txn_id_.load(std::memory_order_acquire));
 
     Transaction* raw = txn.get();
     {
@@ -216,6 +220,12 @@ Result<void> TransactionManager::commit(Transaction& txn)
         return make_error(ErrorCode::TxAborted, "Cannot commit non-active transaction");
     }
 
+    if (auto ssi_res = mvcc_manager_.mark_committed(txn.txn_id); !ssi_res) {
+        // SSI dangerous structure detected: abort and return SerializationFailure.
+        (void)abort(txn);
+        return ssi_res;
+    }
+
     LogRecord rec{};
     rec.txn_id = txn.txn_id;
     rec.prev_lsn = txn.last_lsn;
@@ -234,6 +244,7 @@ Result<void> TransactionManager::commit(Transaction& txn)
 
     txn.state = TxnState::COMMITTED;
     const TxnID tid = txn.txn_id;
+    lock_manager_.unlock_all(tid);
     {
         std::lock_guard lock(mutex_);
         active_txns_.erase(tid);
@@ -289,15 +300,10 @@ Result<void> TransactionManager::apply_undo_mutation(LogRecordType original_type
     return {};
 }
 
-Result<void> TransactionManager::abort(Transaction& txn)
+Result<void> TransactionManager::undo_write_set_range(Transaction& txn, std::size_t target_size)
 {
-    if (txn.state != TxnState::ACTIVE) {
-        return make_error(ErrorCode::TxAborted, "Cannot abort non-active transaction");
-    }
-
-    // Walk undo chain backward, writing a CLR for each undone operation.
-    for (auto it = txn.write_set.rbegin(); it != txn.write_set.rend(); ++it) {
-        const UndoEntry& entry = *it;
+    while (txn.write_set.size() > target_size) {
+        const UndoEntry& entry = txn.write_set.back();
 
         LogRecord clr{};
         clr.txn_id = txn.txn_id;
@@ -334,6 +340,19 @@ Result<void> TransactionManager::abort(Transaction& txn)
             !res) {
             return res;
         }
+        txn.write_set.pop_back();
+    }
+    return {};
+}
+
+Result<void> TransactionManager::abort(Transaction& txn)
+{
+    if (txn.state != TxnState::ACTIVE && txn.state != TxnState::PREPARED) {
+        return make_error(ErrorCode::TxAborted, "Cannot abort non-active transaction");
+    }
+
+    if (auto res = undo_write_set_range(txn, 0); !res) {
+        return res;
     }
 
     LogRecord abort_rec{};
@@ -353,11 +372,173 @@ Result<void> TransactionManager::abort(Transaction& txn)
 
     txn.state = TxnState::ABORTED;
     const TxnID tid = txn.txn_id;
+    mvcc_manager_.mark_aborted(tid);
+    lock_manager_.unlock_all(tid);
     {
         std::lock_guard lock(mutex_);
         active_txns_.erase(tid);
     }
     return {};
+}
+
+Result<void> TransactionManager::savepoint(Transaction& txn, std::string_view name)
+{
+    if (txn.state != TxnState::ACTIVE) {
+        return make_error(ErrorCode::TxAborted, "Transaction is not active");
+    }
+    if (name.empty()) {
+        return make_error(ErrorCode::InvalidArgument, "Savepoint name cannot be empty");
+    }
+    txn.savepoints.push_back(Savepoint{std::string(name), txn.write_set.size(), txn.last_lsn});
+    return {};
+}
+
+Result<void> TransactionManager::release_savepoint(Transaction& txn, std::string_view name)
+{
+    if (txn.state != TxnState::ACTIVE) {
+        return make_error(ErrorCode::TxAborted, "Transaction is not active");
+    }
+    for (auto it = txn.savepoints.rbegin(); it != txn.savepoints.rend(); ++it) {
+        if (it->name == name) {
+            // Release this savepoint and any nested savepoints created after it.
+            txn.savepoints.erase(std::next(it).base(), txn.savepoints.end());
+            return {};
+        }
+    }
+    return make_error(ErrorCode::KeyNotFound, "Savepoint not found: " + std::string(name));
+}
+
+Result<void> TransactionManager::rollback_to_savepoint(Transaction& txn, std::string_view name)
+{
+    if (txn.state != TxnState::ACTIVE) {
+        return make_error(ErrorCode::TxAborted, "Transaction is not active");
+    }
+    for (auto it = txn.savepoints.rbegin(); it != txn.savepoints.rend(); ++it) {
+        if (it->name == name) {
+            const std::size_t target_size = it->write_set_size;
+            // Discard savepoints created after this one, keeping this savepoint active.
+            txn.savepoints.erase(it.base(), txn.savepoints.end());
+            return undo_write_set_range(txn, target_size);
+        }
+    }
+    return make_error(ErrorCode::KeyNotFound, "Savepoint not found: " + std::string(name));
+}
+
+Result<void> TransactionManager::prepare(Transaction& txn, std::string_view gid)
+{
+    if (txn.state != TxnState::ACTIVE) {
+        return make_error(ErrorCode::TxAborted, "Cannot prepare non-active transaction");
+    }
+    if (gid.empty()) {
+        return make_error(ErrorCode::InvalidArgument, "Prepared transaction GID cannot be empty");
+    }
+
+    {
+        std::lock_guard lock(mutex_);
+        if (prepared_txns_.find(std::string(gid)) != prepared_txns_.end()) {
+            return make_error(ErrorCode::DuplicateKey,
+                              "Prepared transaction GID already exists: " + std::string(gid));
+        }
+    }
+
+    LogRecord rec{};
+    rec.txn_id = txn.txn_id;
+    rec.prev_lsn = txn.last_lsn;
+    rec.type = LogRecordType::PREPARE;
+    rec.after_image.assign(reinterpret_cast<const std::byte*>(gid.data()),
+                           reinterpret_cast<const std::byte*>(gid.data()) + gid.size());
+
+    auto prep_lsn = wal_manager_->append_record(rec);
+    if (!prep_lsn) {
+        return std::unexpected(prep_lsn.error());
+    }
+    txn.last_lsn = *prep_lsn;
+
+    if (auto res = wal_manager_->flush_to(*prep_lsn); !res) {
+        return res;
+    }
+
+    txn.state = TxnState::PREPARED;
+    txn.prepared_gid = std::string(gid);
+    mvcc_manager_.mark_prepared(txn.txn_id);
+
+    std::lock_guard lock(mutex_);
+    auto it = active_txns_.find(txn.txn_id);
+    if (it != active_txns_.end()) {
+        prepared_txns_[txn.prepared_gid] = std::move(it->second);
+        active_txns_.erase(it);
+    }
+    return {};
+}
+
+Result<void> TransactionManager::commit_prepared(std::string_view gid)
+{
+    std::unique_ptr<Transaction> txn;
+    {
+        std::lock_guard lock(mutex_);
+        auto it = prepared_txns_.find(std::string(gid));
+        if (it == prepared_txns_.end()) {
+            return make_error(ErrorCode::KeyNotFound,
+                              "Prepared transaction not found: " + std::string(gid));
+        }
+        txn = std::move(it->second);
+        prepared_txns_.erase(it);
+    }
+
+    if (auto ssi_res = mvcc_manager_.mark_committed(txn->txn_id); !ssi_res) {
+        (void)abort(*txn);
+        return ssi_res;
+    }
+
+    LogRecord rec{};
+    rec.txn_id = txn->txn_id;
+    rec.prev_lsn = txn->last_lsn;
+    rec.type = LogRecordType::COMMIT;
+
+    auto commit_lsn = wal_manager_->append_record(rec);
+    if (!commit_lsn) {
+        return std::unexpected(commit_lsn.error());
+    }
+    txn->last_lsn = *commit_lsn;
+
+    if (auto res = wal_manager_->flush_to(*commit_lsn); !res) {
+        return res;
+    }
+
+    txn->state = TxnState::COMMITTED;
+    lock_manager_.unlock_all(txn->txn_id);
+    return {};
+}
+
+Result<void> TransactionManager::rollback_prepared(std::string_view gid)
+{
+    std::unique_ptr<Transaction> txn;
+    {
+        std::lock_guard lock(mutex_);
+        auto it = prepared_txns_.find(std::string(gid));
+        if (it == prepared_txns_.end()) {
+            return make_error(ErrorCode::KeyNotFound,
+                              "Prepared transaction not found: " + std::string(gid));
+        }
+        txn = std::move(it->second);
+        prepared_txns_.erase(it);
+    }
+    return abort(*txn);
+}
+
+Snapshot TransactionManager::refresh_snapshot(Transaction& txn)
+{
+    if (txn.isolation_level == IsolationLevel::READ_COMMITTED) {
+        txn.snapshot = mvcc_manager_.take_snapshot(
+            txn.txn_id, next_txn_id_.load(std::memory_order_acquire));
+    }
+    return txn.snapshot;
+}
+
+Snapshot TransactionManager::current_snapshot() const
+{
+    return mvcc_manager_.take_snapshot(INVALID_TXN_ID,
+                                       next_txn_id_.load(std::memory_order_acquire));
 }
 
 Result<void> TransactionManager::checkpoint()
@@ -369,10 +550,14 @@ Result<void> TransactionManager::checkpoint()
         return res;
     }
 
-    // If no active transactions remain, truncate prior WAL records before writing
-    // the new CHECKPOINT marker so the WAL stays compact while preserving monotonic
-    // LSN and TxnID watermarks across restarts.
-    if (active_txn_count() == 0) {
+    // Only truncate prior WAL records when neither active nor prepared 2PC
+    // transactions remain, preserving PREPARE records across checkpoints.
+    bool can_truncate = false;
+    {
+        std::lock_guard lock(mutex_);
+        can_truncate = active_txns_.empty() && prepared_txns_.empty();
+    }
+    if (can_truncate) {
         if (auto res = wal_manager_->truncate(); !res) {
             return res;
         }
@@ -519,12 +704,42 @@ Result<RecoveryStats> TransactionManager::recover()
                 dirty_page_table[rec.page_id] = rec.lsn;
             }
             break;
+        case LogRecordType::PREPARE: {
+            loser_txns.erase(rec.txn_id);
+            std::string gid(reinterpret_cast<const char*>(rec.after_image.data()),
+                            rec.after_image.size());
+            auto ptxn = std::make_unique<Transaction>();
+            ptxn->txn_id = rec.txn_id;
+            ptxn->state = TxnState::PREPARED;
+            ptxn->last_lsn = rec.lsn;
+            ptxn->prepared_gid = gid;
+            mvcc_manager_.register_txn(rec.txn_id, IsolationLevel::READ_COMMITTED);
+            mvcc_manager_.mark_prepared(rec.txn_id);
+            prepared_txns_[std::move(gid)] = std::move(ptxn);
+            break;
+        }
         case LogRecordType::COMMIT:
             loser_txns.erase(rec.txn_id);
+            if (!prepared_txns_.empty()) {
+                for (auto pit = prepared_txns_.begin(); pit != prepared_txns_.end(); ++pit) {
+                    if (pit->second->txn_id == rec.txn_id) {
+                        prepared_txns_.erase(pit);
+                        break;
+                    }
+                }
+            }
             ++stats.committed_txns;
             break;
         case LogRecordType::ABORT:
             loser_txns.erase(rec.txn_id);
+            if (!prepared_txns_.empty()) {
+                for (auto pit = prepared_txns_.begin(); pit != prepared_txns_.end(); ++pit) {
+                    if (pit->second->txn_id == rec.txn_id) {
+                        prepared_txns_.erase(pit);
+                        break;
+                    }
+                }
+            }
             ++stats.aborted_txns;
             break;
         case LogRecordType::CHECKPOINT:
@@ -536,6 +751,42 @@ Result<RecoveryStats> TransactionManager::recover()
 
     wal_manager_->set_next_lsn(max_lsn + 1);
     next_txn_id_.store(max_txn_id + 1, std::memory_order_release);
+
+    // Reconstruct write_set for surviving 2PC prepared transactions by walking
+    // their prev_lsn chain back to BEGIN (respecting CLRs / undo_next_lsn).
+    for (auto& [gid, ptxn] : prepared_txns_) {
+        (void)gid;
+        std::vector<UndoEntry> reversed_ops;
+        LSN cur = ptxn->last_lsn;
+        while (cur != INVALID_LSN) {
+            auto idx_it = lsn_to_index.find(cur);
+            if (idx_it == lsn_to_index.end()) {
+                break;
+            }
+            const LogRecord& rec = records[idx_it->second];
+            if (rec.type == LogRecordType::BEGIN) {
+                break;
+            }
+            if (rec.type == LogRecordType::CLR) {
+                cur = rec.undo_next_lsn;
+                continue;
+            }
+            if (rec.type == LogRecordType::INSERT || rec.type == LogRecordType::UPDATE ||
+                rec.type == LogRecordType::DELETE || rec.type == LogRecordType::FORWARD) {
+                reversed_ops.push_back(UndoEntry{
+                    rec.type,
+                    rec.lsn,
+                    rec.prev_lsn,
+                    rec.page_id,
+                    rec.slot_id,
+                    rec.before_image,
+                });
+            }
+            cur = rec.prev_lsn;
+        }
+        std::reverse(reversed_ops.begin(), reversed_ops.end());
+        ptxn->write_set = std::move(reversed_ops);
+    }
 
     // ---- Phase 2: Redo ----
     if (!dirty_page_table.empty()) {

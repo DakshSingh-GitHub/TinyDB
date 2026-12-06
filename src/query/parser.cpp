@@ -121,18 +121,111 @@ Result<Statement> Parser::parse_statement()
         return parse_update();
     case TokenType::KW_DELETE:
         return parse_delete();
-    case TokenType::KW_BEGIN:
+    case TokenType::KW_BEGIN: {
         advance();
         match(TokenType::KW_TRANSACTION);
-        return Statement{BeginStmt{}};
-    case TokenType::KW_COMMIT:
+        BeginStmt stmt{};
+        if (match(TokenType::KW_ISOLATION)) {
+            if (auto r = expect(TokenType::KW_LEVEL, "LEVEL"); !r) {
+                return std::unexpected(r.error());
+            }
+            auto iso = parse_isolation_level();
+            if (!iso) {
+                return std::unexpected(iso.error());
+            }
+            stmt.isolation_level = *iso;
+        }
+        return Statement{stmt};
+    }
+    case TokenType::KW_COMMIT: {
         advance();
+        if (match(TokenType::KW_PREPARED)) {
+            auto gid = expect(TokenType::STRING_LITERAL, "prepared transaction GID string");
+            if (!gid) {
+                return std::unexpected(gid.error());
+            }
+            return Statement{CommitPreparedStmt{gid->text}};
+        }
         match(TokenType::KW_TRANSACTION);
         return Statement{CommitStmt{}};
-    case TokenType::KW_ROLLBACK:
+    }
+    case TokenType::KW_ROLLBACK: {
         advance();
+        if (match(TokenType::KW_PREPARED)) {
+            auto gid = expect(TokenType::STRING_LITERAL, "prepared transaction GID string");
+            if (!gid) {
+                return std::unexpected(gid.error());
+            }
+            return Statement{RollbackPreparedStmt{gid->text}};
+        }
         match(TokenType::KW_TRANSACTION);
+        if (match(TokenType::KW_TO)) {
+            match(TokenType::KW_SAVEPOINT);
+            auto sp = parse_identifier("savepoint name");
+            if (!sp) {
+                return std::unexpected(sp.error());
+            }
+            return Statement{RollbackToSavepointStmt{std::move(*sp)}};
+        }
         return Statement{RollbackStmt{}};
+    }
+    case TokenType::KW_SAVEPOINT: {
+        advance();
+        auto sp = parse_identifier("savepoint name");
+        if (!sp) {
+            return std::unexpected(sp.error());
+        }
+        return Statement{SavepointStmt{std::move(*sp)}};
+    }
+    case TokenType::KW_RELEASE: {
+        advance();
+        match(TokenType::KW_SAVEPOINT);
+        auto sp = parse_identifier("savepoint name");
+        if (!sp) {
+            return std::unexpected(sp.error());
+        }
+        return Statement{ReleaseSavepointStmt{std::move(*sp)}};
+    }
+    case TokenType::KW_PREPARE: {
+        advance();
+        if (auto r = expect(TokenType::KW_TRANSACTION, "TRANSACTION"); !r) {
+            return std::unexpected(r.error());
+        }
+        auto gid = expect(TokenType::STRING_LITERAL, "prepared transaction GID string");
+        if (!gid) {
+            return std::unexpected(gid.error());
+        }
+        return Statement{PrepareTransactionStmt{gid->text}};
+    }
+    case TokenType::KW_SET: {
+        advance();
+        if (auto r = expect(TokenType::KW_TRANSACTION, "TRANSACTION"); !r) {
+            return std::unexpected(r.error());
+        }
+        if (auto r = expect(TokenType::KW_ISOLATION, "ISOLATION"); !r) {
+            return std::unexpected(r.error());
+        }
+        if (auto r = expect(TokenType::KW_LEVEL, "LEVEL"); !r) {
+            return std::unexpected(r.error());
+        }
+        auto iso = parse_isolation_level();
+        if (!iso) {
+            return std::unexpected(iso.error());
+        }
+        return Statement{SetIsolationLevelStmt{*iso}};
+    }
+    case TokenType::KW_VACUUM: {
+        advance();
+        VacuumStmt stmt{};
+        if (check(TokenType::IDENTIFIER)) {
+            auto tbl = parse_identifier("table name");
+            if (!tbl) {
+                return std::unexpected(tbl.error());
+            }
+            stmt.table_name = std::move(*tbl);
+        }
+        return Statement{std::move(stmt)};
+    }
     default: {
         const Token& tok = peek();
         return make_error(ErrorCode::SyntaxError,
@@ -160,6 +253,27 @@ Result<Statement> Parser::parse_create()
     return make_error(ErrorCode::SyntaxError,
                       "Expected TABLE or INDEX after CREATE at line " +
                           std::to_string(peek().line));
+}
+
+Result<transaction::IsolationLevel> Parser::parse_isolation_level()
+{
+    if (match(TokenType::KW_READ)) {
+        if (auto r = expect(TokenType::KW_COMMITTED, "COMMITTED"); !r) {
+            return std::unexpected(r.error());
+        }
+        return transaction::IsolationLevel::READ_COMMITTED;
+    }
+    if (match(TokenType::KW_REPEATABLE)) {
+        if (auto r = expect(TokenType::KW_READ, "READ"); !r) {
+            return std::unexpected(r.error());
+        }
+        return transaction::IsolationLevel::REPEATABLE_READ;
+    }
+    if (match(TokenType::KW_SERIALIZABLE)) {
+        return transaction::IsolationLevel::SERIALIZABLE;
+    }
+    return make_error(ErrorCode::SyntaxError,
+                      "Expected isolation level (READ COMMITTED, REPEATABLE READ, or SERIALIZABLE)");
 }
 
 Result<DataType> Parser::parse_data_type()

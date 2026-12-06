@@ -18,6 +18,8 @@ enum class ErrorCode : uint8_t {
     SemanticError,
     ConstraintViolation,
     TxAborted,
+    Deadlock,
+    SerializationFailure,
     InvalidArgument,
 };
 
@@ -55,6 +57,10 @@ using Result = std::expected<T, Error>;
         return "ConstraintViolation";
     case ErrorCode::TxAborted:
         return "TxAborted";
+    case ErrorCode::Deadlock:
+        return "Deadlock";
+    case ErrorCode::SerializationFailure:
+        return "SerializationFailure";
     case ErrorCode::InvalidArgument:
         return "InvalidArgument";
     }

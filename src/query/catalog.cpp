@@ -59,8 +59,9 @@ Result<std::vector<std::byte>> Catalog::serialize_catalog() const
 {
     // Estimate upper bound conservatively.
     std::size_t estimated = 4;
-    for (const auto& [key, t] : tables_) {
+    for (const auto& [key, tp] : tables_) {
         (void)key;
+        const TableInfo& t = *tp;
         estimated += 4 + t.name.size() + 4 + 4 + 4;
         for (const auto& c : t.columns) {
             estimated += 4 + c.name.size() + 3;
@@ -78,8 +79,9 @@ Result<std::vector<std::byte>> Catalog::serialize_catalog() const
     if (auto r = w.write_u32(static_cast<uint32_t>(tables_.size())); !r) {
         return std::unexpected(r.error());
     }
-    for (const auto& [key, t] : tables_) {
+    for (const auto& [key, tp] : tables_) {
         (void)key;
+        const TableInfo& t = *tp;
         if (auto r = w.write_string(t.name); !r) return std::unexpected(r.error());
         if (auto r = w.write_u32(t.first_heap_page_id); !r) return std::unexpected(r.error());
         if (auto r = w.write_u32(t.last_heap_page_id); !r) return std::unexpected(r.error());
@@ -122,9 +124,9 @@ Result<void> Catalog::deserialize_catalog(std::span<const std::byte> data)
         return std::unexpected(table_cnt.error());
     }
 
-    std::map<std::string, TableInfo> loaded;
+    std::map<std::string, std::shared_ptr<TableInfo>> loaded;
     for (uint32_t t = 0; t < *table_cnt; ++t) {
-        TableInfo info{};
+        auto info = std::make_shared<TableInfo>();
         auto name = r.read_string();
         auto first_pid = r.read_u32();
         auto last_pid = r.read_u32();
@@ -132,10 +134,10 @@ Result<void> Catalog::deserialize_catalog(std::span<const std::byte> data)
         if (!name || !first_pid || !last_pid || !col_cnt) {
             return make_error(ErrorCode::CorruptPage, "Corrupt table entry in catalog");
         }
-        info.name = std::move(*name);
-        info.first_heap_page_id = *first_pid;
-        info.last_heap_page_id = *last_pid;
-        info.columns.reserve(*col_cnt);
+        info->name = std::move(*name);
+        info->first_heap_page_id = *first_pid;
+        info->last_heap_page_id = *last_pid;
+        info->columns.reserve(*col_cnt);
 
         for (uint32_t c = 0; c < *col_cnt; ++c) {
             auto cname = r.read_string();
@@ -145,7 +147,7 @@ Result<void> Catalog::deserialize_catalog(std::span<const std::byte> data)
             if (!cname || !ctype || !nullable || !pk) {
                 return make_error(ErrorCode::CorruptPage, "Corrupt column entry in catalog");
             }
-            info.columns.push_back(
+            info->columns.push_back(
                 ColumnDef{std::move(*cname), static_cast<DataType>(*ctype), *nullable, *pk});
         }
 
@@ -153,7 +155,7 @@ Result<void> Catalog::deserialize_catalog(std::span<const std::byte> data)
         if (!idx_cnt) {
             return make_error(ErrorCode::CorruptPage, "Corrupt index count in catalog");
         }
-        info.indexes.reserve(*idx_cnt);
+        info->indexes.reserve(*idx_cnt);
         for (uint32_t i = 0; i < *idx_cnt; ++i) {
             auto iname = r.read_string();
             auto tname = r.read_string();
@@ -165,7 +167,7 @@ Result<void> Catalog::deserialize_catalog(std::span<const std::byte> data)
             if (!iname || !tname || !cname || !col_idx || !ktype || !root_pid || !uniq) {
                 return make_error(ErrorCode::CorruptPage, "Corrupt index entry in catalog");
             }
-            info.indexes.push_back(IndexInfo{
+            info->indexes.push_back(IndexInfo{
                 std::move(*iname),
                 std::move(*tname),
                 std::move(*cname),
@@ -176,7 +178,8 @@ Result<void> Catalog::deserialize_catalog(std::span<const std::byte> data)
             });
         }
 
-        loaded[to_lower_ascii(info.name)] = std::move(info);
+        const std::string key = to_lower_ascii(info->name);
+        loaded.emplace(key, std::move(info));
     }
 
     tables_ = std::move(loaded);
@@ -185,6 +188,7 @@ Result<void> Catalog::deserialize_catalog(std::span<const std::byte> data)
 
 Result<void> Catalog::load()
 {
+    std::lock_guard lock(mutex_);
     if (buffer_pool_->disk_manager()->num_pages() == 0) {
         PageID pid = INVALID_PAGE_ID;
         {
@@ -208,6 +212,7 @@ Result<void> Catalog::load()
 
 Result<void> Catalog::reload()
 {
+    std::lock_guard lock(mutex_);
     auto g0 = buffer_pool_->fetch_page_read(CATALOG_PAGE_ID);
     if (!g0) {
         return std::unexpected(g0.error());
@@ -271,6 +276,10 @@ Result<void> Catalog::reload()
 
 Result<void> Catalog::save(transaction::Transaction* txn)
 {
+    std::lock_guard lock(mutex_);
+    if (txn != nullptr) {
+        txn->touched_catalog = true;
+    }
     auto payload_res = serialize_catalog();
     if (!payload_res) {
         return std::unexpected(payload_res.error());
@@ -406,31 +415,35 @@ Result<void> Catalog::save(transaction::Transaction* txn)
     return {};
 }
 
-Result<TableInfo*> Catalog::create_table(TableInfo info, transaction::Transaction* txn)
+Result<std::shared_ptr<TableInfo>> Catalog::create_table(TableInfo info,
+                                                           transaction::Transaction* txn)
 {
+    std::lock_guard lock(mutex_);
     const std::string key = to_lower_ascii(info.name);
     if (tables_.contains(key)) {
         return make_error(ErrorCode::SemanticError,
                           "Table already exists: " + info.name);
     }
-    auto [it, inserted] = tables_.emplace(key, std::move(info));
+    auto ptr = std::make_shared<TableInfo>(std::move(info));
+    auto [it, inserted] = tables_.emplace(key, ptr);
     (void)inserted;
     if (auto res = save(txn); !res) {
         tables_.erase(it);
         return std::unexpected(res.error());
     }
-    return &it->second;
+    return ptr;
 }
 
 Result<void> Catalog::drop_table(std::string_view table_name, transaction::Transaction* txn)
 {
+    std::lock_guard lock(mutex_);
     const std::string key = to_lower_ascii(table_name);
     auto it = tables_.find(key);
     if (it == tables_.end()) {
         return make_error(ErrorCode::SemanticError,
                           "Table does not exist: " + std::string(table_name));
     }
-    TableInfo backup = std::move(it->second);
+    auto backup = std::move(it->second);
     tables_.erase(it);
     if (auto res = save(txn); !res) {
         tables_.emplace(key, std::move(backup));
@@ -442,10 +455,11 @@ Result<void> Catalog::drop_table(std::string_view table_name, transaction::Trans
 Result<IndexInfo*> Catalog::add_index(std::string_view table_name, IndexInfo idx,
                                       transaction::Transaction* txn)
 {
+    std::lock_guard lock(mutex_);
     if (index_exists(idx.name)) {
         return make_error(ErrorCode::SemanticError, "Index already exists: " + idx.name);
     }
-    auto* table = get_table(table_name);
+    auto table = get_table(table_name);
     if (table == nullptr) {
         return make_error(ErrorCode::SemanticError,
                           "Table does not exist: " + std::string(table_name));
@@ -458,35 +472,39 @@ Result<IndexInfo*> Catalog::add_index(std::string_view table_name, IndexInfo idx
     return &table->indexes.back();
 }
 
-TableInfo* Catalog::get_table(std::string_view table_name) noexcept
+std::shared_ptr<TableInfo> Catalog::get_table(std::string_view table_name) noexcept
 {
+    std::lock_guard lock(mutex_);
     auto it = tables_.find(to_lower_ascii(table_name));
-    return it != tables_.end() ? &it->second : nullptr;
+    return it != tables_.end() ? it->second : nullptr;
 }
 
-const TableInfo* Catalog::get_table(std::string_view table_name) const noexcept
+std::shared_ptr<const TableInfo> Catalog::get_table(std::string_view table_name) const noexcept
 {
+    std::lock_guard lock(mutex_);
     auto it = tables_.find(to_lower_ascii(table_name));
-    return it != tables_.end() ? &it->second : nullptr;
+    return it != tables_.end() ? it->second : nullptr;
 }
 
 std::vector<std::string> Catalog::list_tables() const
 {
+    std::lock_guard lock(mutex_);
     std::vector<std::string> names;
     names.reserve(tables_.size());
     for (const auto& [k, info] : tables_) {
         (void)k;
-        names.push_back(info.name);
+        names.push_back(info->name);
     }
     return names;
 }
 
 bool Catalog::index_exists(std::string_view index_name) const noexcept
 {
+    std::lock_guard lock(mutex_);
     const std::string target = to_lower_ascii(index_name);
     for (const auto& [k, table] : tables_) {
         (void)k;
-        for (const auto& idx : table.indexes) {
+        for (const auto& idx : table->indexes) {
             if (to_lower_ascii(idx.name) == target) {
                 return true;
             }

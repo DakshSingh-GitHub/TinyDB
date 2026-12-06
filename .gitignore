@@ -7,3 +7,6 @@
 /.vscode/
 /*.db
 /*.db.wal
+
+# Upcoming features / work in progress
+/upcoming/

@@ -9,10 +9,28 @@
 
 #include "tinydb/common/serializer.hpp"
 #include "tinydb/storage/slotted_page.hpp"
+#include "tinydb/transaction/lock_manager.hpp"
+#include "tinydb/transaction/mvcc.hpp"
 
 namespace tinydb::query {
 
 namespace {
+
+[[nodiscard]] uint64_t table_oid(const TableInfo* table) noexcept
+{
+    return static_cast<uint64_t>(std::hash<std::string>{}(table->name));
+}
+
+[[nodiscard]] ExecutionContext make_exec_ctx(storage::BufferPool* bp, Catalog* cat,
+                                             transaction::TransactionManager* tm,
+                                             transaction::Transaction* txn)
+{
+    ExecutionContext ctx{bp, cat, tm, txn, {}};
+    if (tm != nullptr) {
+        ctx.snapshot = (txn != nullptr) ? tm->refresh_snapshot(*txn) : tm->current_snapshot();
+    }
+    return ctx;
+}
 
 // Helper to insert serialized tuple bytes into a table's heap page chain, allocating a new
 // slotted page if necessary and logging all page/tuple mutations to WAL.
@@ -651,8 +669,8 @@ Result<Value> evaluate_expr(const Expr& expr, const TableInfo* schema, const Tup
 
 // ---- SeqScanExecutor ----
 
-SeqScanExecutor::SeqScanExecutor(ExecutionContext ctx, const TableInfo* table)
-    : ctx_(ctx), table_(table)
+SeqScanExecutor::SeqScanExecutor(ExecutionContext ctx, std::shared_ptr<const TableInfo> table)
+    : ctx_(ctx), table_(std::move(table))
 {
     columns_.reserve(table_->columns.size());
     for (const auto& c : table_->columns) {
@@ -665,6 +683,18 @@ Result<void> SeqScanExecutor::init()
     current_page_id_ = table_->first_heap_page_id;
     current_slot_ = 0;
     last_rid_ = RID{};
+    if (ctx_.txn_manager != nullptr && ctx_.txn != nullptr) {
+        const uint64_t oid = table_oid(table_.get());
+        if (auto lk = ctx_.txn_manager->lock_manager().lock(
+                ctx_.txn->txn_id, transaction::LockResource::table(oid),
+                transaction::LockMode::IS);
+            !lk) {
+            return std::unexpected(lk.error());
+        }
+        if (ctx_.txn->isolation_level == transaction::IsolationLevel::SERIALIZABLE) {
+            ctx_.txn_manager->mvcc_manager().record_siread_table(ctx_.txn->txn_id, oid);
+        }
+    }
     return {};
 }
 
@@ -687,11 +717,33 @@ Result<std::optional<Tuple>> SeqScanExecutor::next()
             if (!raw) {
                 return std::unexpected(raw.error());
             }
-            auto tuple = deserialize_tuple(*raw);
+            const auto hdr = transaction::MvccManager::decode_header(*raw);
+            if (ctx_.txn_manager != nullptr &&
+                !ctx_.txn_manager->mvcc_manager().is_visible(hdr, ctx_.snapshot)) {
+                if (ctx_.txn != nullptr &&
+                    ctx_.txn->isolation_level == transaction::IsolationLevel::SERIALIZABLE) {
+                    if (hdr.xmin != 0 && hdr.xmin != ctx_.txn->txn_id) {
+                        ctx_.txn_manager->mvcc_manager().on_read_newer_version(ctx_.txn->txn_id,
+                                                                               hdr.xmin);
+                    }
+                    if (hdr.xmax != INVALID_TXN_ID && hdr.xmax != ctx_.txn->txn_id) {
+                        ctx_.txn_manager->mvcc_manager().on_read_newer_version(ctx_.txn->txn_id,
+                                                                               hdr.xmax);
+                    }
+                }
+                continue;
+            }
+            const RID rid{current_page_id_, sid};
+            if (ctx_.txn_manager != nullptr && ctx_.txn != nullptr &&
+                ctx_.txn->isolation_level == transaction::IsolationLevel::SERIALIZABLE) {
+                ctx_.txn_manager->mvcc_manager().record_siread_tuple(ctx_.txn->txn_id, rid);
+            }
+            auto payload = transaction::MvccManager::decode_payload(*raw);
+            auto tuple = deserialize_tuple(payload);
             if (!tuple) {
                 return std::unexpected(tuple.error());
             }
-            last_rid_ = RID{current_page_id_, sid};
+            last_rid_ = rid;
             return std::move(*tuple);
         }
 
@@ -703,12 +755,12 @@ Result<std::optional<Tuple>> SeqScanExecutor::next()
 
 // ---- IndexScanExecutor ----
 
-IndexScanExecutor::IndexScanExecutor(ExecutionContext ctx, const TableInfo* table,
+IndexScanExecutor::IndexScanExecutor(ExecutionContext ctx, std::shared_ptr<const TableInfo> table,
                                      IndexInfo index_info, std::optional<Value> low,
                                      std::optional<Value> high, bool low_inclusive,
                                      bool high_inclusive)
     : ctx_(ctx)
-    , table_(table)
+    , table_(std::move(table))
     , index_info_(std::move(index_info))
     , low_(std::move(low))
     , high_(std::move(high))
@@ -728,6 +780,18 @@ Result<void> IndexScanExecutor::init()
                                                ctx_.txn_manager);
     iter_ = tree_->range_scan(low_, high_, low_inclusive_, high_inclusive_);
     last_rid_ = RID{};
+    if (ctx_.txn_manager != nullptr && ctx_.txn != nullptr) {
+        const uint64_t oid = table_oid(table_.get());
+        if (auto lk = ctx_.txn_manager->lock_manager().lock(
+                ctx_.txn->txn_id, transaction::LockResource::table(oid),
+                transaction::LockMode::IS);
+            !lk) {
+            return std::unexpected(lk.error());
+        }
+        if (ctx_.txn->isolation_level == transaction::IsolationLevel::SERIALIZABLE) {
+            ctx_.txn_manager->mvcc_manager().record_siread_table(ctx_.txn->txn_id, oid);
+        }
+    }
     return {};
 }
 
@@ -748,33 +812,57 @@ Result<std::optional<Tuple>> IndexScanExecutor::next()
         if (!resolved->has_value()) {
             continue;
         }
-        const RID rid = **resolved;
-        auto guard = ctx_.buffer_pool->fetch_page_read(rid.page_id);
-        if (!guard) {
-            return std::unexpected(guard.error());
+        RID cur_rid = **resolved;
+        for (int hop = 0; hop < 64 && cur_rid.is_valid(); ++hop) {
+            auto guard = ctx_.buffer_pool->fetch_page_read(cur_rid.page_id);
+            if (!guard) {
+                return std::unexpected(guard.error());
+            }
+            storage::ConstSlottedPage sp(guard->data());
+            if (sp.is_slot_deleted(cur_rid.slot_id) || sp.is_slot_forwarded(cur_rid.slot_id)) {
+                break;
+            }
+            auto raw = sp.get_tuple(cur_rid.slot_id);
+            if (!raw) {
+                return std::unexpected(raw.error());
+            }
+            const auto hdr = transaction::MvccManager::decode_header(*raw);
+            if (ctx_.txn_manager == nullptr ||
+                ctx_.txn_manager->mvcc_manager().is_visible(hdr, ctx_.snapshot)) {
+                if (ctx_.txn_manager != nullptr && ctx_.txn != nullptr &&
+                    ctx_.txn->isolation_level == transaction::IsolationLevel::SERIALIZABLE) {
+                    ctx_.txn_manager->mvcc_manager().record_siread_tuple(ctx_.txn->txn_id,
+                                                                         cur_rid);
+                }
+                auto payload = transaction::MvccManager::decode_payload(*raw);
+                auto tuple = deserialize_tuple(payload);
+                if (!tuple) {
+                    return std::unexpected(tuple.error());
+                }
+                last_rid_ = cur_rid;
+                return std::move(*tuple);
+            }
+            if (ctx_.txn_manager != nullptr && ctx_.txn != nullptr &&
+                ctx_.txn->isolation_level == transaction::IsolationLevel::SERIALIZABLE) {
+                if (hdr.xmin != 0 && hdr.xmin != ctx_.txn->txn_id) {
+                    ctx_.txn_manager->mvcc_manager().on_read_newer_version(ctx_.txn->txn_id,
+                                                                           hdr.xmin);
+                }
+                if (hdr.xmax != INVALID_TXN_ID && hdr.xmax != ctx_.txn->txn_id) {
+                    ctx_.txn_manager->mvcc_manager().on_read_newer_version(ctx_.txn->txn_id,
+                                                                           hdr.xmax);
+                }
+            }
+            cur_rid = hdr.prev_version_rid;
         }
-        storage::ConstSlottedPage sp(guard->data());
-        if (sp.is_slot_deleted(rid.slot_id) || sp.is_slot_forwarded(rid.slot_id)) {
-            continue;
-        }
-        auto raw = sp.get_tuple(rid.slot_id);
-        if (!raw) {
-            return std::unexpected(raw.error());
-        }
-        auto tuple = deserialize_tuple(*raw);
-        if (!tuple) {
-            return std::unexpected(tuple.error());
-        }
-        last_rid_ = rid;
-        return std::move(*tuple);
     }
 }
 
 // ---- FilterExecutor ----
 
-FilterExecutor::FilterExecutor(std::unique_ptr<Executor> child, const TableInfo* schema,
-                               const Expr* predicate)
-    : child_(std::move(child)), schema_(schema), predicate_(predicate)
+FilterExecutor::FilterExecutor(std::unique_ptr<Executor> child,
+                               std::shared_ptr<const TableInfo> schema, const Expr* predicate)
+    : child_(std::move(child)), schema_(std::move(schema)), predicate_(predicate)
 {}
 
 Result<void> FilterExecutor::init() { return child_->init(); }
@@ -789,7 +877,7 @@ Result<std::optional<Tuple>> FilterExecutor::next()
         if (predicate_ == nullptr) {
             return row;
         }
-        auto val = evaluate_expr(*predicate_, schema_, &**row);
+        auto val = evaluate_expr(*predicate_, schema_.get(), &**row);
         if (!val) {
             return std::unexpected(val.error());
         }
@@ -805,9 +893,10 @@ Result<std::optional<Tuple>> FilterExecutor::next()
 
 // ---- ProjectExecutor ----
 
-ProjectExecutor::ProjectExecutor(std::unique_ptr<Executor> child, const TableInfo* schema,
+ProjectExecutor::ProjectExecutor(std::unique_ptr<Executor> child,
+                                 std::shared_ptr<const TableInfo> schema,
                                  const std::vector<SelectItem>& select_list)
-    : child_(std::move(child)), schema_(schema), select_list_(select_list)
+    : child_(std::move(child)), schema_(std::move(schema)), select_list_(select_list)
 {
     for (const auto& item : select_list_) {
         if (item.is_star) {
@@ -839,7 +928,7 @@ Result<std::optional<Tuple>> ProjectExecutor::next()
                 projected.push_back(val);
             }
         } else {
-            auto val = evaluate_expr(*item.expr, schema_, &**row);
+            auto val = evaluate_expr(*item.expr, schema_.get(), &**row);
             if (!val) {
                 return std::unexpected(val.error());
             }
@@ -851,9 +940,10 @@ Result<std::optional<Tuple>> ProjectExecutor::next()
 
 // ---- SortExecutor ----
 
-SortExecutor::SortExecutor(std::unique_ptr<Executor> child, const TableInfo* schema,
+SortExecutor::SortExecutor(std::unique_ptr<Executor> child,
+                           std::shared_ptr<const TableInfo> schema,
                            std::vector<OrderByItem> order_by)
-    : child_(std::move(child)), schema_(schema), order_by_(std::move(order_by))
+    : child_(std::move(child)), schema_(std::move(schema)), order_by_(std::move(order_by))
 {}
 
 Result<void> SortExecutor::init()
@@ -933,8 +1023,9 @@ Result<std::optional<Tuple>> LimitExecutor::next()
 
 // ---- InsertExecutor ----
 
-InsertExecutor::InsertExecutor(ExecutionContext ctx, TableInfo* table, const InsertStmt& stmt)
-    : ctx_(ctx), table_(table), stmt_(stmt), columns_{"inserted"}
+InsertExecutor::InsertExecutor(ExecutionContext ctx, std::shared_ptr<TableInfo> table,
+                               const InsertStmt& stmt)
+    : ctx_(ctx), table_(std::move(table)), stmt_(stmt), columns_{"inserted"}
 {}
 
 Result<void> InsertExecutor::init()
@@ -1014,7 +1105,7 @@ Result<std::optional<Tuple>> InsertExecutor::next()
             if (!idx_info.is_unique || is_null(tuple[idx_info.column_index])) {
                 continue;
             }
-            auto tree = open_index_tree(ctx_, table_, idx_pos);
+            auto tree = open_index_tree(ctx_, table_.get(), idx_pos);
             auto found = tree.find(tuple[idx_info.column_index]);
             if (!found) {
                 return std::unexpected(found.error());
@@ -1030,9 +1121,37 @@ Result<std::optional<Tuple>> InsertExecutor::next()
         if (!encoded) {
             return std::unexpected(encoded.error());
         }
-        auto rid = heap_insert_tuple(ctx_, table_, *encoded);
+
+        const TxnID writer_tid = (ctx_.txn != nullptr) ? ctx_.txn->txn_id : 0;
+        if (ctx_.txn_manager != nullptr && ctx_.txn != nullptr) {
+            if (auto lk = ctx_.txn_manager->lock_manager().lock(
+                    writer_tid, transaction::LockResource::table(table_oid(table_.get())),
+                    transaction::LockMode::IX);
+                !lk) {
+                return std::unexpected(lk.error());
+            }
+        }
+        const transaction::MvccHeader hdr{writer_tid, INVALID_TXN_ID, RID{},
+                                          transaction::MvccHeader::FLAG_NONE};
+        const auto mvcc_bytes = transaction::MvccManager::encode_tuple(hdr, *encoded);
+
+        auto rid = heap_insert_tuple(ctx_, table_.get(), mvcc_bytes);
         if (!rid) {
             return std::unexpected(rid.error());
+        }
+
+        if (ctx_.txn_manager != nullptr && ctx_.txn != nullptr) {
+            if (auto lk = ctx_.txn_manager->lock_manager().lock(
+                    writer_tid, transaction::LockResource::tuple(*rid),
+                    transaction::LockMode::X);
+                !lk) {
+                return std::unexpected(lk.error());
+            }
+            if (auto ssi = ctx_.txn_manager->mvcc_manager().on_tuple_write(
+                    writer_tid, ctx_.snapshot, table_oid(table_.get()), *rid, true);
+                !ssi) {
+                return std::unexpected(ssi.error());
+            }
         }
 
         // Update all indexes on the table.
@@ -1041,7 +1160,7 @@ Result<std::optional<Tuple>> InsertExecutor::next()
             if (is_null(tuple[col_idx])) {
                 continue;
             }
-            auto tree = open_index_tree(ctx_, table_, idx_pos);
+            auto tree = open_index_tree(ctx_, table_.get(), idx_pos);
             if (auto res = tree.insert(tuple[col_idx], *rid, ctx_.txn); !res) {
                 if (res.error().code == ErrorCode::DuplicateKey) {
                     return make_error(ErrorCode::ConstraintViolation, res.error().message);
@@ -1058,9 +1177,9 @@ Result<std::optional<Tuple>> InsertExecutor::next()
 
 // ---- UpdateExecutor ----
 
-UpdateExecutor::UpdateExecutor(ExecutionContext ctx, TableInfo* table,
+UpdateExecutor::UpdateExecutor(ExecutionContext ctx, std::shared_ptr<TableInfo> table,
                                std::unique_ptr<Executor> child, const UpdateStmt& stmt)
-    : ctx_(ctx), table_(table), child_(std::move(child)), stmt_(stmt), columns_{"updated"}
+    : ctx_(ctx), table_(std::move(table)), child_(std::move(child)), stmt_(stmt), columns_{"updated"}
 {}
 
 Result<void> UpdateExecutor::init()
@@ -1107,7 +1226,7 @@ Result<std::optional<Tuple>> UpdateExecutor::next()
     for (const auto& [old_rid, old_tuple] : targets_) {
         Tuple new_tuple = old_tuple;
         for (const auto& [col_idx, expr] : resolved_assignments) {
-            auto val = evaluate_expr(*expr, table_, &old_tuple);
+            auto val = evaluate_expr(*expr, table_.get(), &old_tuple);
             if (!val) {
                 return std::unexpected(val.error());
             }
@@ -1124,10 +1243,70 @@ Result<std::optional<Tuple>> UpdateExecutor::next()
             new_tuple[col_idx] = std::move(*coerced);
         }
 
-        auto old_bytes = serialize_tuple(old_tuple);
-        auto new_bytes = serialize_tuple(new_tuple);
-        if (!old_bytes) return std::unexpected(old_bytes.error());
-        if (!new_bytes) return std::unexpected(new_bytes.error());
+        auto old_bytes_res = serialize_tuple(old_tuple);
+        auto new_bytes_res = serialize_tuple(new_tuple);
+        if (!old_bytes_res) return std::unexpected(old_bytes_res.error());
+        if (!new_bytes_res) return std::unexpected(new_bytes_res.error());
+
+        const TxnID writer_tid = (ctx_.txn != nullptr) ? ctx_.txn->txn_id : 0;
+        transaction::MvccHeader current_hdr{0, INVALID_TXN_ID, RID{}, 0};
+        std::vector<std::byte> old_raw_bytes;
+        {
+            auto rg = ctx_.buffer_pool->fetch_page_read(old_rid.page_id);
+            if (!rg) {
+                return std::unexpected(rg.error());
+            }
+            storage::ConstSlottedPage sp(rg->data());
+            auto raw = sp.get_tuple(old_rid.slot_id);
+            if (!raw) {
+                return std::unexpected(raw.error());
+            }
+            current_hdr = transaction::MvccManager::decode_header(*raw);
+            old_raw_bytes.assign(raw->begin(), raw->end());
+        }
+
+        if (ctx_.txn_manager != nullptr && ctx_.txn != nullptr) {
+            if (auto cf = ctx_.txn_manager->mvcc_manager().check_write_conflict(
+                    current_hdr, ctx_.snapshot, ctx_.txn->isolation_level, writer_tid);
+                !cf) {
+                return std::unexpected(cf.error());
+            }
+            if (auto lk = ctx_.txn_manager->lock_manager().lock(
+                    writer_tid, transaction::LockResource::table(table_oid(table_.get())),
+                    transaction::LockMode::IX);
+                !lk) {
+                return std::unexpected(lk.error());
+            }
+            if (auto lk = ctx_.txn_manager->lock_manager().lock(
+                    writer_tid, transaction::LockResource::tuple(old_rid),
+                    transaction::LockMode::X);
+                !lk) {
+                return std::unexpected(lk.error());
+            }
+            if (auto ssi = ctx_.txn_manager->mvcc_manager().on_tuple_write(
+                    writer_tid, ctx_.snapshot, table_oid(table_.get()), old_rid, false);
+                !ssi) {
+                return std::unexpected(ssi.error());
+            }
+        }
+
+        // Preserve old version in an undo slot when updated by a different transaction.
+        RID prev_ver_rid = current_hdr.prev_version_rid;
+        if (ctx_.txn != nullptr && current_hdr.xmin != writer_tid) {
+            transaction::MvccHeader old_ver_hdr = current_hdr;
+            old_ver_hdr.xmax = writer_tid;
+            auto old_ver_bytes =
+                transaction::MvccManager::encode_tuple(old_ver_hdr, *old_bytes_res);
+            auto undo_rid = heap_insert_tuple(ctx_, table_.get(), old_ver_bytes);
+            if (!undo_rid) {
+                return std::unexpected(undo_rid.error());
+            }
+            prev_ver_rid = *undo_rid;
+        }
+
+        const transaction::MvccHeader new_hdr{writer_tid, INVALID_TXN_ID, prev_ver_rid, 0};
+        const auto new_mvcc_bytes =
+            transaction::MvccManager::encode_tuple(new_hdr, *new_bytes_res);
 
         RID new_rid = old_rid;
         bool updated_in_place = false;
@@ -1138,13 +1317,13 @@ Result<std::optional<Tuple>> UpdateExecutor::next()
                 return std::unexpected(guard.error());
             }
             storage::SlottedPage sp(guard->data());
-            auto upd = sp.update_tuple(old_rid.slot_id, *new_bytes);
+            auto upd = sp.update_tuple(old_rid.slot_id, new_mvcc_bytes);
             if (upd) {
                 updated_in_place = true;
                 if (ctx_.txn != nullptr && ctx_.txn_manager != nullptr) {
                     auto lsn = ctx_.txn_manager->log_update(*ctx_.txn, old_rid.page_id,
-                                                            old_rid.slot_id, *old_bytes,
-                                                            *new_bytes);
+                                                            old_rid.slot_id, old_raw_bytes,
+                                                            new_mvcc_bytes);
                     if (!lsn) {
                         return std::unexpected(lsn.error());
                     }
@@ -1157,7 +1336,7 @@ Result<std::optional<Tuple>> UpdateExecutor::next()
 
         if (!updated_in_place) {
             // Tuple grew past page capacity: insert on another page and forward the old slot.
-            auto relocated = heap_insert_tuple(ctx_, table_, *new_bytes);
+            auto relocated = heap_insert_tuple(ctx_, table_.get(), new_mvcc_bytes);
             if (!relocated) {
                 return std::unexpected(relocated.error());
             }
@@ -1182,9 +1361,9 @@ Result<std::optional<Tuple>> UpdateExecutor::next()
                 Result<LSN> lsn =
                     forwarded_old_slot
                         ? ctx_.txn_manager->log_forward(*ctx_.txn, old_rid.page_id,
-                                                        old_rid.slot_id, *old_bytes, new_rid)
+                                                        old_rid.slot_id, old_raw_bytes, new_rid)
                         : ctx_.txn_manager->log_delete(*ctx_.txn, old_rid.page_id,
-                                                       old_rid.slot_id, *old_bytes);
+                                                       old_rid.slot_id, old_raw_bytes);
                 if (!lsn) {
                     return std::unexpected(lsn.error());
                 }
@@ -1201,7 +1380,7 @@ Result<std::optional<Tuple>> UpdateExecutor::next()
             if (!key_changed && !rid_changed) {
                 continue;
             }
-            auto tree = open_index_tree(ctx_, table_, idx_pos);
+            auto tree = open_index_tree(ctx_, table_.get(), idx_pos);
             if (!is_null(old_tuple[col_idx])) {
                 if (auto r = remove_index_entry(ctx_, tree, old_tuple[col_idx], old_rid); !r) {
                     return std::unexpected(r.error());
@@ -1225,9 +1404,9 @@ Result<std::optional<Tuple>> UpdateExecutor::next()
 
 // ---- DeleteExecutor ----
 
-DeleteExecutor::DeleteExecutor(ExecutionContext ctx, TableInfo* table,
+DeleteExecutor::DeleteExecutor(ExecutionContext ctx, std::shared_ptr<TableInfo> table,
                                std::unique_ptr<Executor> child)
-    : ctx_(ctx), table_(table), child_(std::move(child)), columns_{"deleted"}
+    : ctx_(ctx), table_(std::move(table)), child_(std::move(child)), columns_{"deleted"}
 {}
 
 Result<void> DeleteExecutor::init()
@@ -1260,13 +1439,54 @@ Result<std::optional<Tuple>> DeleteExecutor::next()
     done_ = true;
 
     for (const auto& [rid, tuple] : targets_) {
+        const TxnID writer_tid = (ctx_.txn != nullptr) ? ctx_.txn->txn_id : 0;
+        transaction::MvccHeader current_hdr{0, INVALID_TXN_ID, RID{}, 0};
+        std::vector<std::byte> old_raw_bytes;
+        {
+            auto rg = ctx_.buffer_pool->fetch_page_read(rid.page_id);
+            if (!rg) {
+                return std::unexpected(rg.error());
+            }
+            storage::ConstSlottedPage sp(rg->data());
+            auto raw = sp.get_tuple(rid.slot_id);
+            if (!raw) {
+                return std::unexpected(raw.error());
+            }
+            current_hdr = transaction::MvccManager::decode_header(*raw);
+            old_raw_bytes.assign(raw->begin(), raw->end());
+        }
+
+        if (ctx_.txn_manager != nullptr && ctx_.txn != nullptr) {
+            if (auto cf = ctx_.txn_manager->mvcc_manager().check_write_conflict(
+                    current_hdr, ctx_.snapshot, ctx_.txn->isolation_level, writer_tid);
+                !cf) {
+                return std::unexpected(cf.error());
+            }
+            if (auto lk = ctx_.txn_manager->lock_manager().lock(
+                    writer_tid, transaction::LockResource::table(table_oid(table_.get())),
+                    transaction::LockMode::IX);
+                !lk) {
+                return std::unexpected(lk.error());
+            }
+            if (auto lk = ctx_.txn_manager->lock_manager().lock(
+                    writer_tid, transaction::LockResource::tuple(rid), transaction::LockMode::X);
+                !lk) {
+                return std::unexpected(lk.error());
+            }
+            if (auto ssi = ctx_.txn_manager->mvcc_manager().on_tuple_write(
+                    writer_tid, ctx_.snapshot, table_oid(table_.get()), rid, false);
+                !ssi) {
+                return std::unexpected(ssi.error());
+            }
+        }
+
         // Remove from all indexes first.
         for (std::size_t idx_pos = 0; idx_pos < table_->indexes.size(); ++idx_pos) {
             const uint32_t col_idx = table_->indexes[idx_pos].column_index;
             if (is_null(tuple[col_idx])) {
                 continue;
             }
-            auto tree = open_index_tree(ctx_, table_, idx_pos);
+            auto tree = open_index_tree(ctx_, table_.get(), idx_pos);
             if (auto r = remove_index_entry(ctx_, tree, tuple[col_idx], rid); !r) {
                 return std::unexpected(r.error());
             }
@@ -1282,16 +1502,24 @@ Result<std::optional<Tuple>> DeleteExecutor::next()
             return std::unexpected(guard.error());
         }
         storage::SlottedPage sp(guard->data());
-        if (auto del = sp.delete_tuple(rid.slot_id); !del) {
-            return std::unexpected(del.error());
-        }
         if (ctx_.txn != nullptr && ctx_.txn_manager != nullptr) {
-            auto lsn = ctx_.txn_manager->log_delete(*ctx_.txn, rid.page_id, rid.slot_id,
-                                                    *old_bytes);
+            // Mark xmax = writer_tid for MVCC visibility; VACUUM will reclaim later.
+            current_hdr.xmax = writer_tid;
+            auto deleted_mvcc =
+                transaction::MvccManager::encode_tuple(current_hdr, *old_bytes);
+            if (auto upd = sp.update_tuple(rid.slot_id, deleted_mvcc); !upd) {
+                return std::unexpected(upd.error());
+            }
+            auto lsn = ctx_.txn_manager->log_update(*ctx_.txn, rid.page_id, rid.slot_id,
+                                                    old_raw_bytes, deleted_mvcc);
             if (!lsn) {
                 return std::unexpected(lsn.error());
             }
             sp.set_lsn(*lsn);
+        } else {
+            if (auto del = sp.delete_tuple(rid.slot_id); !del) {
+                return std::unexpected(del.error());
+            }
         }
         ++deleted_count_;
     }
@@ -1306,15 +1534,14 @@ QueryEngine::QueryEngine(storage::BufferPool* buffer_pool, Catalog* catalog,
     : buffer_pool_(buffer_pool), catalog_(catalog), txn_manager_(txn_manager)
 {}
 
-std::unique_ptr<Executor> QueryEngine::build_scan_executor(ExecutionContext ctx,
-                                                           const TableInfo* table,
-                                                           const Expr* where_clause,
-                                                           bool& used_index)
+std::unique_ptr<Executor> QueryEngine::build_scan_executor(
+    ExecutionContext ctx, std::shared_ptr<const TableInfo> table, const Expr* where_clause,
+    bool& used_index)
 {
     used_index = false;
     std::unique_ptr<Executor> scan;
 
-    if (auto plan = extract_index_plan(table, where_clause); plan.has_value()) {
+    if (auto plan = extract_index_plan(table.get(), where_clause); plan.has_value()) {
         used_index = true;
         scan = std::make_unique<IndexScanExecutor>(ctx, table, std::move(plan->index),
                                                    std::move(plan->low), std::move(plan->high),
@@ -1324,7 +1551,7 @@ std::unique_ptr<Executor> QueryEngine::build_scan_executor(ExecutionContext ctx,
     }
 
     if (where_clause != nullptr) {
-        return std::make_unique<FilterExecutor>(std::move(scan), table, where_clause);
+        return std::make_unique<FilterExecutor>(std::move(scan), std::move(table), where_clause);
     }
     return scan;
 }
@@ -1352,6 +1579,9 @@ Result<QueryResult> QueryEngine::execute_statement(const Statement& stmt,
     }
     if (const auto* s = std::get_if<DeleteStmt>(&stmt)) {
         return exec_delete(*s, txn);
+    }
+    if (const auto* s = std::get_if<VacuumStmt>(&stmt)) {
+        return exec_vacuum(*s);
     }
     return make_error(ErrorCode::InvalidArgument,
                       "Transaction control statements must be handled by Database");
@@ -1383,11 +1613,11 @@ Result<std::string> QueryEngine::explain_statement(const Statement& stmt) const
     };
 
     if (const auto* s = std::get_if<SelectStmt>(&stmt)) {
-        const TableInfo* table = catalog_->get_table(s->table_name);
+        auto table = catalog_->get_table(s->table_name);
         if (table == nullptr) {
             return make_error(ErrorCode::SemanticError, "Table not found: " + s->table_name);
         }
-        std::string plan = format_scan(table, s->where_clause.get());
+        std::string plan = format_scan(table.get(), s->where_clause.get());
         if (!s->order_by.empty()) {
             plan = "Sort -> " + plan;
         }
@@ -1397,18 +1627,18 @@ Result<std::string> QueryEngine::explain_statement(const Statement& stmt) const
         return "Project -> " + plan;
     }
     if (const auto* s = std::get_if<UpdateStmt>(&stmt)) {
-        const TableInfo* table = catalog_->get_table(s->table_name);
+        auto table = catalog_->get_table(s->table_name);
         if (table == nullptr) {
             return make_error(ErrorCode::SemanticError, "Table not found: " + s->table_name);
         }
-        return "Update(" + s->table_name + ") -> " + format_scan(table, s->where_clause.get());
+        return "Update(" + s->table_name + ") -> " + format_scan(table.get(), s->where_clause.get());
     }
     if (const auto* s = std::get_if<DeleteStmt>(&stmt)) {
-        const TableInfo* table = catalog_->get_table(s->table_name);
+        auto table = catalog_->get_table(s->table_name);
         if (table == nullptr) {
             return make_error(ErrorCode::SemanticError, "Table not found: " + s->table_name);
         }
-        return "Delete(" + s->table_name + ") -> " + format_scan(table, s->where_clause.get());
+        return "Delete(" + s->table_name + ") -> " + format_scan(table.get(), s->where_clause.get());
     }
     if (const auto* s = std::get_if<InsertStmt>(&stmt)) {
         return "Insert(" + s->table_name + ", rows=" + std::to_string(s->rows.size()) + ")";
@@ -1523,7 +1753,7 @@ Result<QueryResult> QueryEngine::exec_drop_table(const DropTableStmt& stmt,
 Result<QueryResult> QueryEngine::exec_create_index(const CreateIndexStmt& stmt,
                                                    transaction::Transaction* txn)
 {
-    TableInfo* table = catalog_->get_table(stmt.table_name);
+    auto table = catalog_->get_table(stmt.table_name);
     if (table == nullptr) {
         return make_error(ErrorCode::SemanticError,
                           "Table does not exist: " + stmt.table_name);
@@ -1548,7 +1778,7 @@ Result<QueryResult> QueryEngine::exec_create_index(const CreateIndexStmt& stmt,
     index::BPlusTree tree = std::move(*tree_res);
 
     // Backfill all existing live tuples into the newly created B+ Tree index.
-    ExecutionContext ctx{buffer_pool_, catalog_, txn_manager_, txn};
+    ExecutionContext ctx = make_exec_ctx(buffer_pool_, catalog_, txn_manager_, txn);
     SeqScanExecutor scan(ctx, table);
     if (auto r = scan.init(); !r) {
         return std::unexpected(r.error());
@@ -1594,13 +1824,13 @@ Result<QueryResult> QueryEngine::exec_create_index(const CreateIndexStmt& stmt,
 Result<QueryResult> QueryEngine::exec_insert(const InsertStmt& stmt,
                                              transaction::Transaction* txn)
 {
-    TableInfo* table = catalog_->get_table(stmt.table_name);
+    auto table = catalog_->get_table(stmt.table_name);
     if (table == nullptr) {
         return make_error(ErrorCode::SemanticError,
                           "Table does not exist: " + stmt.table_name);
     }
 
-    ExecutionContext ctx{buffer_pool_, catalog_, txn_manager_, txn};
+    ExecutionContext ctx = make_exec_ctx(buffer_pool_, catalog_, txn_manager_, txn);
     InsertExecutor exec(ctx, table, stmt);
     if (auto r = exec.init(); !r) {
         return std::unexpected(r.error());
@@ -1619,13 +1849,13 @@ Result<QueryResult> QueryEngine::exec_insert(const InsertStmt& stmt,
 Result<QueryResult> QueryEngine::exec_select(const SelectStmt& stmt,
                                              transaction::Transaction* txn)
 {
-    const TableInfo* table = catalog_->get_table(stmt.table_name);
+    auto table = catalog_->get_table(stmt.table_name);
     if (table == nullptr) {
         return make_error(ErrorCode::SemanticError,
                           "Table does not exist: " + stmt.table_name);
     }
 
-    ExecutionContext ctx{buffer_pool_, catalog_, txn_manager_, txn};
+    ExecutionContext ctx = make_exec_ctx(buffer_pool_, catalog_, txn_manager_, txn);
     bool used_index = false;
     std::unique_ptr<Executor> plan =
         build_scan_executor(ctx, table, stmt.where_clause.get(), used_index);
@@ -1666,13 +1896,13 @@ Result<QueryResult> QueryEngine::exec_select(const SelectStmt& stmt,
 Result<QueryResult> QueryEngine::exec_update(const UpdateStmt& stmt,
                                              transaction::Transaction* txn)
 {
-    TableInfo* table = catalog_->get_table(stmt.table_name);
+    auto table = catalog_->get_table(stmt.table_name);
     if (table == nullptr) {
         return make_error(ErrorCode::SemanticError,
                           "Table does not exist: " + stmt.table_name);
     }
 
-    ExecutionContext ctx{buffer_pool_, catalog_, txn_manager_, txn};
+    ExecutionContext ctx = make_exec_ctx(buffer_pool_, catalog_, txn_manager_, txn);
     bool used_index = false;
     auto scan = build_scan_executor(ctx, table, stmt.where_clause.get(), used_index);
     UpdateExecutor exec(ctx, table, std::move(scan), stmt);
@@ -1695,13 +1925,13 @@ Result<QueryResult> QueryEngine::exec_update(const UpdateStmt& stmt,
 Result<QueryResult> QueryEngine::exec_delete(const DeleteStmt& stmt,
                                              transaction::Transaction* txn)
 {
-    TableInfo* table = catalog_->get_table(stmt.table_name);
+    auto table = catalog_->get_table(stmt.table_name);
     if (table == nullptr) {
         return make_error(ErrorCode::SemanticError,
                           "Table does not exist: " + stmt.table_name);
     }
 
-    ExecutionContext ctx{buffer_pool_, catalog_, txn_manager_, txn};
+    ExecutionContext ctx = make_exec_ctx(buffer_pool_, catalog_, txn_manager_, txn);
     bool used_index = false;
     auto scan = build_scan_executor(ctx, table, stmt.where_clause.get(), used_index);
     DeleteExecutor exec(ctx, table, std::move(scan));
@@ -1718,6 +1948,89 @@ Result<QueryResult> QueryEngine::exec_delete(const DeleteStmt& stmt,
     res.affected_rows = exec.affected_rows();
     res.used_index = used_index;
     res.message = "Deleted " + std::to_string(res.affected_rows) + " row(s)";
+    return res;
+}
+
+Result<QueryResult> QueryEngine::exec_vacuum(const VacuumStmt& stmt)
+{
+    std::vector<std::string> target_tables;
+    if (stmt.table_name.has_value()) {
+        if (catalog_->get_table(*stmt.table_name) == nullptr) {
+            return make_error(ErrorCode::SemanticError,
+                              "Table does not exist: " + *stmt.table_name);
+        }
+        target_tables.push_back(*stmt.table_name);
+    } else {
+        target_tables = catalog_->list_tables();
+    }
+
+    const TxnID oldest_active =
+        (txn_manager_ != nullptr)
+            ? txn_manager_->mvcc_manager().oldest_active_xmin(txn_manager_->next_txn_id())
+            : 1;
+
+    uint64_t reclaimed = 0;
+    for (const auto& tname : target_tables) {
+        auto table = catalog_->get_table(tname);
+        if (table == nullptr) {
+            continue;
+        }
+
+        PageID pid = table->first_heap_page_id;
+        while (pid != INVALID_PAGE_ID) {
+            auto guard = buffer_pool_->fetch_page_write(pid);
+            if (!guard) {
+                return std::unexpected(guard.error());
+            }
+            storage::SlottedPage sp(guard->data());
+            const uint16_t count = sp.slot_count();
+            bool modified_page = false;
+
+            for (SlotID sid = 0; sid < count; ++sid) {
+                if (sp.is_slot_deleted(sid) || sp.is_slot_forwarded(sid)) {
+                    continue;
+                }
+                auto raw = sp.get_tuple(sid);
+                if (!raw) {
+                    continue;
+                }
+                const auto hdr = transaction::MvccManager::decode_header(*raw);
+                if (txn_manager_ != nullptr &&
+                    txn_manager_->mvcc_manager().is_dead(hdr, oldest_active)) {
+                    // Best-effort index cleanup for any dead version.
+                    auto payload = transaction::MvccManager::decode_payload(*raw);
+                    if (auto tup = deserialize_tuple(payload); tup.has_value()) {
+                        for (std::size_t idx_pos = 0; idx_pos < table->indexes.size(); ++idx_pos) {
+                            const uint32_t col_idx = table->indexes[idx_pos].column_index;
+                            if (col_idx < tup->size() && !is_null((*tup)[col_idx])) {
+                                auto tree = open_index_tree(
+                                    ExecutionContext{buffer_pool_, catalog_, txn_manager_, nullptr,
+                                                     {}},
+                                    table.get(), idx_pos);
+                                (void)tree.remove((*tup)[col_idx], RID{pid, sid}, nullptr);
+                            }
+                        }
+                    }
+                    if (auto del = sp.delete_tuple(sid); del.has_value()) {
+                        modified_page = true;
+                        ++reclaimed;
+                    }
+                }
+            }
+            if (modified_page) {
+                (void)sp.compact();
+            }
+            pid = sp.next_page_id();
+        }
+    }
+
+    if (txn_manager_ != nullptr) {
+        txn_manager_->mvcc_manager().prune_history(oldest_active);
+    }
+
+    QueryResult res{};
+    res.affected_rows = reclaimed;
+    res.message = "VACUUM complete (reclaimed " + std::to_string(reclaimed) + " dead tuple(s))";
     return res;
 }
 

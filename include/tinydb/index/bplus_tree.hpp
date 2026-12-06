@@ -3,7 +3,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <optional>
+#include <shared_mutex>
+#include <span>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -125,20 +129,41 @@ private:
     [[nodiscard]] bool can_merge(const Node& left, const Node& right,
                                  const CompositeKey* pull_down_key) const noexcept;
 
+    [[nodiscard]] Result<Node> parse_node(PageID page_id,
+                                          std::span<const std::byte, PAGE_SIZE> page_bytes) const;
     [[nodiscard]] Result<Node> read_node(PageID page_id) const;
-    [[nodiscard]] Result<void> write_node(const Node& node, transaction::Transaction* txn);
+    [[nodiscard]] Result<void> write_node_to_guard(const Node& node,
+                                                   storage::WritePageGuard& guard,
+                                                   transaction::Transaction* txn);
+    [[nodiscard]] Result<void> write_node(
+        const Node& node, transaction::Transaction* txn,
+        std::unordered_map<PageID, storage::WritePageGuard>* held_latches = nullptr);
     [[nodiscard]] Result<Node> allocate_node(bool is_leaf, transaction::Transaction* txn);
+
+    [[nodiscard]] bool is_safe_for_insert(const Node& node,
+                                          std::size_t extra_bytes = 64) const noexcept;
+    [[nodiscard]] bool is_safe_for_remove(const Node& node) const noexcept;
+
+    [[nodiscard]] Result<std::pair<storage::ReadPageGuard, Node>> find_leaf_crabbed_read(
+        const CompositeKey& target) const;
+    [[nodiscard]] Result<std::pair<storage::ReadPageGuard, Node>> find_leftmost_leaf_crabbed() const;
 
     [[nodiscard]] Result<PageID> find_leaf_page(const CompositeKey& target) const;
     [[nodiscard]] Result<PageID> find_leftmost_leaf() const;
 
-    [[nodiscard]] Result<void> insert_into_parent(PageID left_id, const CompositeKey& sep_key,
-                                                  PageID right_id,
-                                                  transaction::Transaction* txn);
-    [[nodiscard]] Result<void> split_internal(Node& node, transaction::Transaction* txn);
-    [[nodiscard]] Result<void> handle_underflow(Node& node, transaction::Transaction* txn);
-    [[nodiscard]] Result<void> update_parent_pointer(PageID child_id, PageID new_parent_id,
-                                                     transaction::Transaction* txn);
+    [[nodiscard]] Result<void> insert_into_parent(
+        PageID left_id, const CompositeKey& sep_key, PageID right_id,
+        transaction::Transaction* txn,
+        std::unordered_map<PageID, storage::WritePageGuard>* held_latches = nullptr);
+    [[nodiscard]] Result<void> split_internal(
+        Node& node, transaction::Transaction* txn,
+        std::unordered_map<PageID, storage::WritePageGuard>* held_latches = nullptr);
+    [[nodiscard]] Result<void> handle_underflow(
+        Node& node, transaction::Transaction* txn,
+        std::unordered_map<PageID, storage::WritePageGuard>* held_latches = nullptr);
+    [[nodiscard]] Result<void> update_parent_pointer(
+        PageID child_id, PageID new_parent_id, transaction::Transaction* txn,
+        std::unordered_map<PageID, storage::WritePageGuard>* held_latches = nullptr);
     [[nodiscard]] Result<void> set_root(PageID new_root);
 
     storage::BufferPool* buffer_pool_;
@@ -148,6 +173,7 @@ private:
     transaction::TransactionManager* txn_manager_{nullptr};
     RootChangeCallback on_root_change_;
     std::size_t max_order_{0};
+    mutable std::unique_ptr<std::shared_mutex> tree_latch_{std::make_unique<std::shared_mutex>()};
 };
 
 } // namespace tinydb::index

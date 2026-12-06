@@ -6,6 +6,8 @@
 #include <memory>
 #include <mutex>
 #include <span>
+#include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -13,6 +15,8 @@
 #include "tinydb/common/status.hpp"
 #include "tinydb/common/types.hpp"
 #include "tinydb/storage/buffer_pool.hpp"
+#include "tinydb/transaction/lock_manager.hpp"
+#include "tinydb/transaction/mvcc.hpp"
 #include "tinydb/transaction/wal_manager.hpp"
 
 namespace tinydb::transaction {
@@ -21,6 +25,13 @@ enum class TxnState : uint8_t {
     ACTIVE = 0,
     COMMITTED = 1,
     ABORTED = 2,
+    PREPARED = 3,
+};
+
+struct Savepoint {
+    std::string name;
+    std::size_t write_set_size{0};
+    LSN last_lsn{INVALID_LSN};
 };
 
 struct UndoEntry {
@@ -35,8 +46,13 @@ struct UndoEntry {
 struct Transaction {
     TxnID txn_id{INVALID_TXN_ID};
     TxnState state{TxnState::ACTIVE};
+    IsolationLevel isolation_level{IsolationLevel::READ_COMMITTED};
+    Snapshot snapshot{};
     LSN last_lsn{INVALID_LSN};
     std::vector<UndoEntry> write_set;
+    std::vector<Savepoint> savepoints;
+    std::string prepared_gid;
+    bool touched_catalog{false};
 };
 
 struct RecoveryStats {
@@ -55,9 +71,32 @@ public:
     TransactionManager(const TransactionManager&) = delete;
     TransactionManager& operator=(const TransactionManager&) = delete;
 
-    [[nodiscard]] Result<Transaction*> begin();
+    [[nodiscard]] Result<Transaction*> begin(
+        IsolationLevel iso = IsolationLevel::READ_COMMITTED);
     [[nodiscard]] Result<void> commit(Transaction& txn);
     [[nodiscard]] Result<void> abort(Transaction& txn);
+
+    // Nested transactions (Savepoints)
+    [[nodiscard]] Result<void> savepoint(Transaction& txn, std::string_view name);
+    [[nodiscard]] Result<void> release_savepoint(Transaction& txn, std::string_view name);
+    [[nodiscard]] Result<void> rollback_to_savepoint(Transaction& txn, std::string_view name);
+
+    // Two-Phase Commit (2PC)
+    [[nodiscard]] Result<void> prepare(Transaction& txn, std::string_view gid);
+    [[nodiscard]] Result<void> commit_prepared(std::string_view gid);
+    [[nodiscard]] Result<void> rollback_prepared(std::string_view gid);
+
+    // MVCC & Locking accessors
+    [[nodiscard]] Snapshot refresh_snapshot(Transaction& txn);
+    [[nodiscard]] Snapshot current_snapshot() const;
+    [[nodiscard]] TxnID next_txn_id() const noexcept
+    {
+        return next_txn_id_.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] LockManager& lock_manager() noexcept { return lock_manager_; }
+    [[nodiscard]] const LockManager& lock_manager() const noexcept { return lock_manager_; }
+    [[nodiscard]] MvccManager& mvcc_manager() noexcept { return mvcc_manager_; }
+    [[nodiscard]] const MvccManager& mvcc_manager() const noexcept { return mvcc_manager_; }
 
     [[nodiscard]] Result<LSN> log_insert(Transaction& txn, PageID page_id, SlotID slot_id,
                                          std::span<const std::byte> after_image);
@@ -85,12 +124,17 @@ private:
                                                    LSN clr_lsn);
     [[nodiscard]] Result<void> apply_redo_record(const LogRecord& rec);
 
+    [[nodiscard]] Result<void> undo_write_set_range(Transaction& txn, std::size_t target_size);
+
     storage::BufferPool* buffer_pool_;
     WALManager* wal_manager_;
+    LockManager lock_manager_;
+    MvccManager mvcc_manager_;
 
     mutable std::mutex mutex_;
     std::atomic<TxnID> next_txn_id_{1};
     std::unordered_map<TxnID, std::unique_ptr<Transaction>> active_txns_;
+    std::unordered_map<std::string, std::unique_ptr<Transaction>> prepared_txns_;
 };
 
 } // namespace tinydb::transaction

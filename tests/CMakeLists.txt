@@ -3,6 +3,7 @@ include(GoogleTest)
 add_executable(tinydb_unit_tests
     unit/bplus_tree_test.cpp
     unit/buffer_pool_test.cpp
+    unit/concurrency_mvcc_test.cpp
     unit/executor_test.cpp
     unit/parser_test.cpp
     unit/serialization_test.cpp
@@ -21,6 +22,7 @@ tinydb_enable_sanitizers(tinydb_unit_tests)
 gtest_discover_tests(tinydb_unit_tests)
 
 add_executable(tinydb_integration_tests
+    integration/mvcc_integration_test.cpp
     integration/sql_integration_test.cpp
 )
 

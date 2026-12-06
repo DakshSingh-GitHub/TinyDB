@@ -102,6 +102,31 @@ bool BPlusTree::can_merge(const Node& left, const Node& right,
     return node_payload_size(left) + node_payload_size(right) + pull_bytes <= MAX_PAYLOAD_BYTES;
 }
 
+bool BPlusTree::is_safe_for_insert(const Node& node, std::size_t extra_bytes) const noexcept
+{
+    const std::size_t count = node.is_leaf ? node.leaf_entries.size() : node.internal_keys.size();
+    if (max_order_ > 0 && count + 1 > max_order_) {
+        return false;
+    }
+    return node_payload_size(node) + extra_bytes <= MAX_PAYLOAD_BYTES;
+}
+
+bool BPlusTree::is_safe_for_remove(const Node& node) const noexcept
+{
+    if (node.parent_page_id == INVALID_PAGE_ID) {
+        if (node.is_leaf) {
+            return true;
+        }
+        return node.internal_keys.size() > 1;
+    }
+    const std::size_t count = node.is_leaf ? node.leaf_entries.size() : node.internal_keys.size();
+    if (max_order_ > 0) {
+        const std::size_t min_keys = std::max<std::size_t>(1, max_order_ / 2);
+        return count > min_keys;
+    }
+    return count > 1 && node_payload_size(node) > MAX_PAYLOAD_BYTES / 3;
+}
+
 // ---- Construction ----
 
 BPlusTree::BPlusTree(storage::BufferPool* buffer_pool, PageID root_page_id, DataType key_type,
@@ -133,13 +158,10 @@ Result<BPlusTree> BPlusTree::create(storage::BufferPool* buffer_pool, DataType k
 
 // ---- Page Serialization ----
 
-Result<BPlusTree::Node> BPlusTree::read_node(PageID page_id) const
+Result<BPlusTree::Node> BPlusTree::parse_node(
+    PageID page_id, std::span<const std::byte, PAGE_SIZE> page_bytes) const
 {
-    auto guard = buffer_pool_->fetch_page_read(page_id);
-    if (!guard) {
-        return std::unexpected(guard.error());
-    }
-    BinaryReader r(guard->data());
+    BinaryReader r(page_bytes);
 
     auto lsn = r.read_u64();
     (void)lsn;
@@ -221,22 +243,27 @@ Result<BPlusTree::Node> BPlusTree::read_node(PageID page_id) const
     return node;
 }
 
-Result<void> BPlusTree::write_node(const Node& node, transaction::Transaction* txn)
+Result<BPlusTree::Node> BPlusTree::read_node(PageID page_id) const
 {
-    auto guard = buffer_pool_->fetch_page_write(node.page_id);
+    auto guard = buffer_pool_->fetch_page_read(page_id);
     if (!guard) {
         return std::unexpected(guard.error());
     }
+    return parse_node(page_id, guard->data());
+}
 
+Result<void> BPlusTree::write_node_to_guard(const Node& node, storage::WritePageGuard& guard,
+                                            transaction::Transaction* txn)
+{
     std::array<std::byte, PAGE_SIZE> before_image{};
     if (txn != nullptr && txn_manager_ != nullptr) {
-        std::memcpy(before_image.data(), guard->const_data().data(), PAGE_SIZE);
+        std::memcpy(before_image.data(), guard.const_data().data(), PAGE_SIZE);
     }
 
-    const LSN existing_lsn = storage::read_page_lsn(guard->const_data());
-    std::memset(guard->data().data(), 0, PAGE_SIZE);
+    const LSN existing_lsn = storage::read_page_lsn(guard.const_data());
+    std::memset(guard.data().data(), 0, PAGE_SIZE);
 
-    BinaryWriter w(guard->data());
+    BinaryWriter w(guard.data());
     const uint16_t key_count = static_cast<uint16_t>(
         node.is_leaf ? node.leaf_entries.size() : node.internal_keys.size());
 
@@ -268,13 +295,29 @@ Result<void> BPlusTree::write_node(const Node& node, transaction::Transaction* t
 
     if (txn != nullptr && txn_manager_ != nullptr) {
         auto lsn = txn_manager_->log_page_write(*txn, node.page_id, before_image,
-                                                guard->const_data());
+                                                guard.const_data());
         if (!lsn) {
             return std::unexpected(lsn.error());
         }
-        storage::write_page_lsn(guard->data(), *lsn);
+        storage::write_page_lsn(guard.data(), *lsn);
     }
     return {};
+}
+
+Result<void> BPlusTree::write_node(
+    const Node& node, transaction::Transaction* txn,
+    std::unordered_map<PageID, storage::WritePageGuard>* held_latches)
+{
+    if (held_latches != nullptr) {
+        if (auto it = held_latches->find(node.page_id); it != held_latches->end()) {
+            return write_node_to_guard(node, it->second, txn);
+        }
+    }
+    auto guard = buffer_pool_->fetch_page_write(node.page_id);
+    if (!guard) {
+        return std::unexpected(guard.error());
+    }
+    return write_node_to_guard(node, *guard, txn);
 }
 
 Result<BPlusTree::Node> BPlusTree::allocate_node(bool is_leaf, transaction::Transaction* txn)
@@ -311,37 +354,60 @@ Result<void> BPlusTree::set_root(PageID new_root)
     return {};
 }
 
-Result<void> BPlusTree::update_parent_pointer(PageID child_id, PageID new_parent_id,
-                                              transaction::Transaction* txn)
+Result<void> BPlusTree::update_parent_pointer(
+    PageID child_id, PageID new_parent_id, transaction::Transaction* txn,
+    std::unordered_map<PageID, storage::WritePageGuard>* held_latches)
 {
-    auto child = read_node(child_id);
+    if (held_latches != nullptr) {
+        if (auto it = held_latches->find(child_id); it != held_latches->end()) {
+            auto child = parse_node(child_id, it->second.const_data());
+            if (!child) {
+                return std::unexpected(child.error());
+            }
+            child->parent_page_id = new_parent_id;
+            return write_node_to_guard(*child, it->second, txn);
+        }
+    }
+    auto guard = buffer_pool_->fetch_page_write(child_id);
+    if (!guard) {
+        return std::unexpected(guard.error());
+    }
+    auto child = parse_node(child_id, guard->const_data());
     if (!child) {
         return std::unexpected(child.error());
     }
     child->parent_page_id = new_parent_id;
-    return write_node(*child, txn);
+    return write_node_to_guard(*child, *guard, txn);
 }
 
-// ---- Tree Traversal ----
+// ---- Tree Traversal (with Read Latch Crabbing) ----
 
-Result<PageID> BPlusTree::find_leaf_page(const CompositeKey& target) const
+Result<std::pair<storage::ReadPageGuard, BPlusTree::Node>> BPlusTree::find_leaf_crabbed_read(
+    const CompositeKey& target) const
 {
     constexpr std::size_t kMaxTreeDepth = 64;
     std::unordered_set<PageID> visited;
+    std::shared_lock<std::shared_mutex> tree_lk(*tree_latch_);
     PageID cur_id = root_page_id_;
-    while (cur_id != INVALID_PAGE_ID) {
-        if (!visited.insert(cur_id).second || visited.size() > kMaxTreeDepth) {
-            return make_error(ErrorCode::CorruptPage,
-                              "Cycle or excessive depth in B+ Tree traversal");
-        }
-        auto node = read_node(cur_id);
+    if (cur_id == INVALID_PAGE_ID) {
+        return make_error(ErrorCode::CorruptPage, "B+ Tree has INVALID_PAGE_ID root");
+    }
+
+    auto cur_guard = buffer_pool_->fetch_page_read(cur_id);
+    if (!cur_guard) {
+        return std::unexpected(cur_guard.error());
+    }
+    visited.insert(cur_id);
+
+    while (true) {
+        auto node = parse_node(cur_id, cur_guard->data());
         if (!node) {
             return std::unexpected(node.error());
         }
         if (node->is_leaf) {
-            return cur_id;
+            return std::make_pair(std::move(*cur_guard), std::move(*node));
         }
-        // Binary search internal keys: find first separator > target.
+
         auto it = std::upper_bound(
             node->internal_keys.begin(), node->internal_keys.end(), target,
             [](const CompositeKey& t, const CompositeKey& sep) {
@@ -353,34 +419,87 @@ Result<PageID> BPlusTree::find_leaf_page(const CompositeKey& target) const
             return make_error(ErrorCode::CorruptPage,
                               "Internal B+ Tree node child index out of bounds");
         }
-        cur_id = node->children[child_idx];
-    }
-    return make_error(ErrorCode::CorruptPage, "B+ Tree has INVALID_PAGE_ID root");
-}
-
-Result<PageID> BPlusTree::find_leftmost_leaf() const
-{
-    constexpr std::size_t kMaxTreeDepth = 64;
-    std::unordered_set<PageID> visited;
-    PageID cur_id = root_page_id_;
-    while (cur_id != INVALID_PAGE_ID) {
-        if (!visited.insert(cur_id).second || visited.size() > kMaxTreeDepth) {
+        const PageID child_id = node->children[child_idx];
+        if (!visited.insert(child_id).second || visited.size() > kMaxTreeDepth) {
             return make_error(ErrorCode::CorruptPage,
                               "Cycle or excessive depth in B+ Tree traversal");
         }
-        auto node = read_node(cur_id);
+
+        // Lock coupling: acquire child latch BEFORE releasing parent latch.
+        auto child_guard = buffer_pool_->fetch_page_read(child_id);
+        if (!child_guard) {
+            return std::unexpected(child_guard.error());
+        }
+        cur_guard = std::move(child_guard);
+        cur_id = child_id;
+        if (tree_lk.owns_lock()) {
+            tree_lk.unlock();
+        }
+    }
+}
+
+Result<std::pair<storage::ReadPageGuard, BPlusTree::Node>>
+BPlusTree::find_leftmost_leaf_crabbed() const
+{
+    constexpr std::size_t kMaxTreeDepth = 64;
+    std::unordered_set<PageID> visited;
+    std::shared_lock<std::shared_mutex> tree_lk(*tree_latch_);
+    PageID cur_id = root_page_id_;
+    if (cur_id == INVALID_PAGE_ID) {
+        return make_error(ErrorCode::CorruptPage, "B+ Tree has INVALID_PAGE_ID root");
+    }
+
+    auto cur_guard = buffer_pool_->fetch_page_read(cur_id);
+    if (!cur_guard) {
+        return std::unexpected(cur_guard.error());
+    }
+    visited.insert(cur_id);
+
+    while (true) {
+        auto node = parse_node(cur_id, cur_guard->data());
         if (!node) {
             return std::unexpected(node.error());
         }
         if (node->is_leaf) {
-            return cur_id;
+            return std::make_pair(std::move(*cur_guard), std::move(*node));
         }
         if (node->children.empty()) {
             return make_error(ErrorCode::CorruptPage, "Internal B+ Tree node has no children");
         }
-        cur_id = node->children.front();
+        const PageID child_id = node->children.front();
+        if (!visited.insert(child_id).second || visited.size() > kMaxTreeDepth) {
+            return make_error(ErrorCode::CorruptPage,
+                              "Cycle or excessive depth in B+ Tree traversal");
+        }
+
+        auto child_guard = buffer_pool_->fetch_page_read(child_id);
+        if (!child_guard) {
+            return std::unexpected(child_guard.error());
+        }
+        cur_guard = std::move(child_guard);
+        cur_id = child_id;
+        if (tree_lk.owns_lock()) {
+            tree_lk.unlock();
+        }
     }
-    return make_error(ErrorCode::CorruptPage, "B+ Tree has INVALID_PAGE_ID root");
+}
+
+Result<PageID> BPlusTree::find_leaf_page(const CompositeKey& target) const
+{
+    auto res = find_leaf_crabbed_read(target);
+    if (!res) {
+        return std::unexpected(res.error());
+    }
+    return res->second.page_id;
+}
+
+Result<PageID> BPlusTree::find_leftmost_leaf() const
+{
+    auto res = find_leftmost_leaf_crabbed();
+    if (!res) {
+        return std::unexpected(res.error());
+    }
+    return res->second.page_id;
 }
 
 // ---- Lookup ----
@@ -388,37 +507,49 @@ Result<PageID> BPlusTree::find_leftmost_leaf() const
 Result<std::optional<RID>> BPlusTree::find(const Value& key) const
 {
     const CompositeKey probe{key, RID{0, 0}};
-    auto leaf_id = find_leaf_page(probe);
-    if (!leaf_id) {
-        return std::unexpected(leaf_id.error());
+    auto leaf_pair = find_leaf_crabbed_read(probe);
+    if (!leaf_pair) {
+        return std::unexpected(leaf_pair.error());
     }
 
     std::unordered_set<PageID> visited_leaves;
-    PageID cur = *leaf_id;
-    while (cur != INVALID_PAGE_ID) {
-        if (!visited_leaves.insert(cur).second) {
-            return make_error(ErrorCode::CorruptPage, "Cycle detected in B+ Tree leaf chain");
-        }
-        auto leaf = read_node(cur);
-        if (!leaf) {
-            return std::unexpected(leaf.error());
-        }
-        if (!leaf->is_leaf) {
+    storage::ReadPageGuard cur_guard = std::move(leaf_pair->first);
+    Node leaf = std::move(leaf_pair->second);
+    visited_leaves.insert(leaf.page_id);
+
+    while (true) {
+        if (!leaf.is_leaf) {
             return make_error(ErrorCode::CorruptPage,
                               "Non-leaf page encountered in B+ Tree leaf chain");
         }
         auto it = std::lower_bound(
-            leaf->leaf_entries.begin(), leaf->leaf_entries.end(), key,
+            leaf.leaf_entries.begin(), leaf.leaf_entries.end(), key,
             [](const IndexEntry& entry, const Value& k) {
                 return compare_keys(entry.key, k) < 0;
             });
-        if (it != leaf->leaf_entries.end()) {
+        if (it != leaf.leaf_entries.end()) {
             if (compare_keys(it->key, key) == 0) {
                 return it->rid;
             }
             return std::nullopt;
         }
-        cur = leaf->next_page_id;
+        if (leaf.next_page_id == INVALID_PAGE_ID) {
+            break;
+        }
+        if (!visited_leaves.insert(leaf.next_page_id).second) {
+            return make_error(ErrorCode::CorruptPage, "Cycle detected in B+ Tree leaf chain");
+        }
+        // Latch crab right along the leaf chain.
+        auto next_guard = buffer_pool_->fetch_page_read(leaf.next_page_id);
+        if (!next_guard) {
+            return std::unexpected(next_guard.error());
+        }
+        auto next_node = parse_node(leaf.next_page_id, next_guard->data());
+        if (!next_node) {
+            return std::unexpected(next_node.error());
+        }
+        cur_guard = std::move(*next_guard);
+        leaf = std::move(*next_node);
     }
     return std::nullopt;
 }
@@ -444,28 +575,127 @@ Result<std::vector<RID>> BPlusTree::find_all(const Value& key) const
 
 Result<void> BPlusTree::insert(const Value& key, RID rid, transaction::Transaction* txn)
 {
-    if (unique_) {
-        auto existing = find(key);
-        if (!existing) {
-            return std::unexpected(existing.error());
+    const CompositeKey target{key, rid};
+    const std::size_t entry_bytes = serialized_value_size(key) + 6;
+
+    // Optimistic pass: read-crab to leaf, upgrade only the leaf to a write latch if safe.
+    {
+        auto leaf_pair = find_leaf_crabbed_read(target);
+        if (!leaf_pair) {
+            return std::unexpected(leaf_pair.error());
         }
-        if (existing->has_value()) {
+        const PageID leaf_id = leaf_pair->second.page_id;
+        leaf_pair->first.drop();
+
+        std::shared_lock<std::shared_mutex> tree_lk(*tree_latch_);
+        auto leaf_guard = buffer_pool_->fetch_page_write(leaf_id);
+        if (!leaf_guard) {
+            return std::unexpected(leaf_guard.error());
+        }
+        auto leaf_res = parse_node(leaf_id, leaf_guard->const_data());
+        if (!leaf_res) {
+            return std::unexpected(leaf_res.error());
+        }
+        Node& leaf = *leaf_res;
+
+        // Verify leaf is still valid and target wasn't split to a right sibling.
+        const bool in_range =
+            leaf.is_leaf &&
+            (leaf.next_page_id == INVALID_PAGE_ID ||
+             (!leaf.leaf_entries.empty() &&
+              compare_composite(CompositeKey{leaf.leaf_entries.back().key,
+                                             leaf.leaf_entries.back().rid},
+                                target) >= 0));
+
+        if (in_range && is_safe_for_insert(leaf, entry_bytes)) {
+            if (unique_) {
+                auto key_it = std::lower_bound(
+                    leaf.leaf_entries.begin(), leaf.leaf_entries.end(), key,
+                    [](const IndexEntry& e, const Value& k) {
+                        return compare_keys(e.key, k) < 0;
+                    });
+                if (key_it != leaf.leaf_entries.end() && compare_keys(key_it->key, key) == 0) {
+                    return make_error(ErrorCode::DuplicateKey,
+                                      "Duplicate key violation in unique index: " +
+                                          value_to_string(key));
+                }
+            }
+            auto pos = std::lower_bound(
+                leaf.leaf_entries.begin(), leaf.leaf_entries.end(), target,
+                [](const IndexEntry& e, const CompositeKey& t) {
+                    return compare_composite(CompositeKey{e.key, e.rid}, t) < 0;
+                });
+            if (pos != leaf.leaf_entries.end() &&
+                compare_composite(CompositeKey{pos->key, pos->rid}, target) == 0) {
+                return make_error(ErrorCode::DuplicateKey,
+                                  "Duplicate (key, RID) entry in B+ Tree");
+            }
+            leaf.leaf_entries.insert(pos, IndexEntry{key, rid});
+            if (!node_overflows(leaf)) {
+                return write_node_to_guard(leaf, *leaf_guard, txn);
+            }
+        }
+    }
+
+    // Pessimistic write-crabbing pass: hold exclusive latches on unsafe ancestors.
+    std::unique_lock<std::shared_mutex> tree_lk(*tree_latch_);
+
+    std::unordered_map<PageID, storage::WritePageGuard> held_latches;
+    PageID cur_id = root_page_id_;
+    auto cur_guard = buffer_pool_->fetch_page_write(cur_id);
+    if (!cur_guard) {
+        return std::unexpected(cur_guard.error());
+    }
+    auto cur_node = parse_node(cur_id, cur_guard->const_data());
+    if (!cur_node) {
+        return std::unexpected(cur_node.error());
+    }
+
+    while (!cur_node->is_leaf) {
+        auto it = std::upper_bound(
+            cur_node->internal_keys.begin(), cur_node->internal_keys.end(), target,
+            [](const CompositeKey& t, const CompositeKey& sep) {
+                return compare_composite(t, sep) < 0;
+            });
+        const std::size_t child_idx =
+            static_cast<std::size_t>(std::distance(cur_node->internal_keys.begin(), it));
+        if (child_idx >= cur_node->children.size()) {
+            return make_error(ErrorCode::CorruptPage,
+                              "Internal B+ Tree node child index out of bounds");
+        }
+        const PageID child_id = cur_node->children[child_idx];
+        auto child_guard = buffer_pool_->fetch_page_write(child_id);
+        if (!child_guard) {
+            return std::unexpected(child_guard.error());
+        }
+        auto child_node = parse_node(child_id, child_guard->const_data());
+        if (!child_node) {
+            return std::unexpected(child_node.error());
+        }
+
+        held_latches.emplace(cur_id, std::move(*cur_guard));
+        if (is_safe_for_insert(*child_node, entry_bytes)) {
+            held_latches.clear();
+        }
+        cur_id = child_id;
+        cur_guard = std::move(*child_guard);
+        cur_node = std::move(*child_node);
+    }
+
+    held_latches.emplace(cur_id, std::move(*cur_guard));
+    Node& leaf = *cur_node;
+
+    if (unique_) {
+        auto key_it = std::lower_bound(
+            leaf.leaf_entries.begin(), leaf.leaf_entries.end(), key,
+            [](const IndexEntry& e, const Value& k) {
+                return compare_keys(e.key, k) < 0;
+            });
+        if (key_it != leaf.leaf_entries.end() && compare_keys(key_it->key, key) == 0) {
             return make_error(ErrorCode::DuplicateKey,
                               "Duplicate key violation in unique index: " + value_to_string(key));
         }
     }
-
-    const CompositeKey target{key, rid};
-    auto leaf_id = find_leaf_page(target);
-    if (!leaf_id) {
-        return std::unexpected(leaf_id.error());
-    }
-
-    auto leaf_res = read_node(*leaf_id);
-    if (!leaf_res) {
-        return std::unexpected(leaf_res.error());
-    }
-    Node& leaf = *leaf_res;
 
     auto pos = std::lower_bound(
         leaf.leaf_entries.begin(), leaf.leaf_entries.end(), target,
@@ -481,7 +711,7 @@ Result<void> BPlusTree::insert(const Value& key, RID rid, transaction::Transacti
     leaf.leaf_entries.insert(pos, IndexEntry{key, rid});
 
     if (!node_overflows(leaf)) {
-        return write_node(leaf, txn);
+        return write_node(leaf, txn, &held_latches);
     }
 
     // Split leaf node into left (leaf) and right (new_leaf).
@@ -509,30 +739,43 @@ Result<void> BPlusTree::insert(const Value& key, RID rid, transaction::Transacti
             return std::unexpected(old_next.error());
         }
         old_next->prev_page_id = right.page_id;
-        if (auto res = write_node(*old_next, txn); !res) {
+        if (auto res = write_node(*old_next, txn, &held_latches); !res) {
             return res;
         }
     }
 
-    if (auto res = write_node(leaf, txn); !res) {
+    if (auto res = write_node(leaf, txn, &held_latches); !res) {
         return res;
     }
-    if (auto res = write_node(right, txn); !res) {
+    if (auto res = write_node(right, txn, &held_latches); !res) {
         return res;
     }
 
     const CompositeKey sep_key{right.leaf_entries.front().key, right.leaf_entries.front().rid};
-    return insert_into_parent(leaf.page_id, sep_key, right.page_id, txn);
+    return insert_into_parent(leaf.page_id, sep_key, right.page_id, txn, &held_latches);
 }
 
-Result<void> BPlusTree::insert_into_parent(PageID left_id, const CompositeKey& sep_key,
-                                           PageID right_id, transaction::Transaction* txn)
+Result<void> BPlusTree::insert_into_parent(
+    PageID left_id, const CompositeKey& sep_key, PageID right_id, transaction::Transaction* txn,
+    std::unordered_map<PageID, storage::WritePageGuard>* held_latches)
 {
-    auto left_res = read_node(left_id);
-    if (!left_res) {
-        return std::unexpected(left_res.error());
+    Node left_node{};
+    if (held_latches != nullptr) {
+        if (auto it = held_latches->find(left_id); it != held_latches->end()) {
+            auto parsed = parse_node(left_id, it->second.const_data());
+            if (!parsed) return std::unexpected(parsed.error());
+            left_node = std::move(*parsed);
+        } else {
+            auto r = read_node(left_id);
+            if (!r) return std::unexpected(r.error());
+            left_node = std::move(*r);
+        }
+    } else {
+        auto r = read_node(left_id);
+        if (!r) return std::unexpected(r.error());
+        left_node = std::move(*r);
     }
-    const PageID parent_id = left_res->parent_page_id;
+    const PageID parent_id = left_node.parent_page_id;
 
     if (parent_id == INVALID_PAGE_ID) {
         // Create new root internal node.
@@ -545,23 +788,34 @@ Result<void> BPlusTree::insert_into_parent(PageID left_id, const CompositeKey& s
         new_root.children.push_back(left_id);
         new_root.children.push_back(right_id);
 
-        if (auto res = write_node(new_root, txn); !res) {
+        if (auto res = write_node(new_root, txn, held_latches); !res) {
             return res;
         }
-        if (auto res = update_parent_pointer(left_id, new_root.page_id, txn); !res) {
+        if (auto res = update_parent_pointer(left_id, new_root.page_id, txn, held_latches); !res) {
             return res;
         }
-        if (auto res = update_parent_pointer(right_id, new_root.page_id, txn); !res) {
+        if (auto res = update_parent_pointer(right_id, new_root.page_id, txn, held_latches); !res) {
             return res;
         }
         return set_root(new_root.page_id);
     }
 
-    auto parent_res = read_node(parent_id);
-    if (!parent_res) {
-        return std::unexpected(parent_res.error());
+    Node parent{};
+    if (held_latches != nullptr) {
+        if (auto it = held_latches->find(parent_id); it != held_latches->end()) {
+            auto parsed = parse_node(parent_id, it->second.const_data());
+            if (!parsed) return std::unexpected(parsed.error());
+            parent = std::move(*parsed);
+        } else {
+            auto r = read_node(parent_id);
+            if (!r) return std::unexpected(r.error());
+            parent = std::move(*r);
+        }
+    } else {
+        auto r = read_node(parent_id);
+        if (!r) return std::unexpected(r.error());
+        parent = std::move(*r);
     }
-    Node& parent = *parent_res;
 
     auto child_it = std::find(parent.children.begin(), parent.children.end(), left_id);
     if (child_it == parent.children.end()) {
@@ -576,13 +830,15 @@ Result<void> BPlusTree::insert_into_parent(PageID left_id, const CompositeKey& s
                            right_id);
 
     if (!node_overflows(parent)) {
-        return write_node(parent, txn);
+        return write_node(parent, txn, held_latches);
     }
 
-    return split_internal(parent, txn);
+    return split_internal(parent, txn, held_latches);
 }
 
-Result<void> BPlusTree::split_internal(Node& node, transaction::Transaction* txn)
+Result<void> BPlusTree::split_internal(
+    Node& node, transaction::Transaction* txn,
+    std::unordered_map<PageID, storage::WritePageGuard>* held_latches)
 {
     auto right_res = allocate_node(false, txn);
     if (!right_res) {
@@ -605,20 +861,20 @@ Result<void> BPlusTree::split_internal(Node& node, transaction::Transaction* txn
     node.children.erase(node.children.begin() + static_cast<std::ptrdiff_t>(mid + 1),
                         node.children.end());
 
-    if (auto res = write_node(node, txn); !res) {
+    if (auto res = write_node(node, txn, held_latches); !res) {
         return res;
     }
-    if (auto res = write_node(right, txn); !res) {
+    if (auto res = write_node(right, txn, held_latches); !res) {
         return res;
     }
 
     for (PageID child_id : right.children) {
-        if (auto res = update_parent_pointer(child_id, right.page_id, txn); !res) {
+        if (auto res = update_parent_pointer(child_id, right.page_id, txn, held_latches); !res) {
             return res;
         }
     }
 
-    return insert_into_parent(node.page_id, promoted, right.page_id, txn);
+    return insert_into_parent(node.page_id, promoted, right.page_id, txn, held_latches);
 }
 
 // ---- Remove, Redistribute & Merge ----
@@ -638,16 +894,98 @@ Result<bool> BPlusTree::remove(const Value& key, transaction::Transaction* txn)
 Result<bool> BPlusTree::remove(const Value& key, RID rid, transaction::Transaction* txn)
 {
     const CompositeKey target{key, rid};
-    auto leaf_id = find_leaf_page(target);
-    if (!leaf_id) {
-        return std::unexpected(leaf_id.error());
+
+    // Optimistic pass: read-crab to leaf, write-latch leaf only if safe.
+    {
+        auto leaf_pair = find_leaf_crabbed_read(target);
+        if (!leaf_pair) {
+            return std::unexpected(leaf_pair.error());
+        }
+        const PageID leaf_id = leaf_pair->second.page_id;
+        leaf_pair->first.drop();
+
+        std::shared_lock<std::shared_mutex> tree_lk(*tree_latch_);
+        auto leaf_guard = buffer_pool_->fetch_page_write(leaf_id);
+        if (!leaf_guard) {
+            return std::unexpected(leaf_guard.error());
+        }
+        auto leaf_res = parse_node(leaf_id, leaf_guard->const_data());
+        if (!leaf_res) {
+            return std::unexpected(leaf_res.error());
+        }
+        Node& leaf = *leaf_res;
+
+        if (leaf.is_leaf && is_safe_for_remove(leaf)) {
+            auto it = std::lower_bound(
+                leaf.leaf_entries.begin(), leaf.leaf_entries.end(), target,
+                [](const IndexEntry& e, const CompositeKey& t) {
+                    return compare_composite(CompositeKey{e.key, e.rid}, t) < 0;
+                });
+            if (it != leaf.leaf_entries.end() &&
+                compare_composite(CompositeKey{it->key, it->rid}, target) == 0) {
+                leaf.leaf_entries.erase(it);
+                if (!node_underflows(leaf)) {
+                    if (auto res = write_node_to_guard(leaf, *leaf_guard, txn); !res) {
+                        return std::unexpected(res.error());
+                    }
+                    return true;
+                }
+            } else if (leaf.next_page_id == INVALID_PAGE_ID ||
+                       (!leaf.leaf_entries.empty() &&
+                        compare_composite(CompositeKey{leaf.leaf_entries.back().key,
+                                                       leaf.leaf_entries.back().rid},
+                                          target) >= 0)) {
+                return false;
+            }
+        }
     }
 
-    auto leaf_res = read_node(*leaf_id);
-    if (!leaf_res) {
-        return std::unexpected(leaf_res.error());
+    // Pessimistic write-crabbing pass.
+    std::unique_lock<std::shared_mutex> tree_lk(*tree_latch_);
+    std::unordered_map<PageID, storage::WritePageGuard> held_latches;
+    PageID cur_id = root_page_id_;
+    auto cur_guard = buffer_pool_->fetch_page_write(cur_id);
+    if (!cur_guard) {
+        return std::unexpected(cur_guard.error());
     }
-    Node& leaf = *leaf_res;
+    auto cur_node = parse_node(cur_id, cur_guard->const_data());
+    if (!cur_node) {
+        return std::unexpected(cur_node.error());
+    }
+
+    while (!cur_node->is_leaf) {
+        auto it = std::upper_bound(
+            cur_node->internal_keys.begin(), cur_node->internal_keys.end(), target,
+            [](const CompositeKey& t, const CompositeKey& sep) {
+                return compare_composite(t, sep) < 0;
+            });
+        const std::size_t child_idx =
+            static_cast<std::size_t>(std::distance(cur_node->internal_keys.begin(), it));
+        if (child_idx >= cur_node->children.size()) {
+            return make_error(ErrorCode::CorruptPage,
+                              "Internal B+ Tree node child index out of bounds");
+        }
+        const PageID child_id = cur_node->children[child_idx];
+        auto child_guard = buffer_pool_->fetch_page_write(child_id);
+        if (!child_guard) {
+            return std::unexpected(child_guard.error());
+        }
+        auto child_node = parse_node(child_id, child_guard->const_data());
+        if (!child_node) {
+            return std::unexpected(child_node.error());
+        }
+
+        held_latches.emplace(cur_id, std::move(*cur_guard));
+        if (is_safe_for_remove(*child_node)) {
+            held_latches.clear();
+        }
+        cur_id = child_id;
+        cur_guard = std::move(*child_guard);
+        cur_node = std::move(*child_node);
+    }
+
+    held_latches.emplace(cur_id, std::move(*cur_guard));
+    Node& leaf = *cur_node;
 
     auto it = std::lower_bound(
         leaf.leaf_entries.begin(), leaf.leaf_entries.end(), target,
@@ -661,25 +999,28 @@ Result<bool> BPlusTree::remove(const Value& key, RID rid, transaction::Transacti
     }
 
     leaf.leaf_entries.erase(it);
-    if (auto res = write_node(leaf, txn); !res) {
+    if (auto res = write_node(leaf, txn, &held_latches); !res) {
         return std::unexpected(res.error());
     }
 
     if (node_underflows(leaf)) {
-        if (auto res = handle_underflow(leaf, txn); !res) {
+        if (auto res = handle_underflow(leaf, txn, &held_latches); !res) {
             return std::unexpected(res.error());
         }
     }
     return true;
 }
 
-Result<void> BPlusTree::handle_underflow(Node& node, transaction::Transaction* txn)
+Result<void> BPlusTree::handle_underflow(
+    Node& node, transaction::Transaction* txn,
+    std::unordered_map<PageID, storage::WritePageGuard>* held_latches)
 {
     if (node.parent_page_id == INVALID_PAGE_ID) {
         // Root collapse: if internal root has 0 keys and 1 child, promote child.
         if (!node.is_leaf && node.internal_keys.empty() && node.children.size() == 1) {
             const PageID new_root_id = node.children.front();
-            if (auto res = update_parent_pointer(new_root_id, INVALID_PAGE_ID, txn); !res) {
+            if (auto res = update_parent_pointer(new_root_id, INVALID_PAGE_ID, txn, held_latches);
+                !res) {
                 return res;
             }
             return set_root(new_root_id);
@@ -687,11 +1028,22 @@ Result<void> BPlusTree::handle_underflow(Node& node, transaction::Transaction* t
         return {};
     }
 
-    auto parent_res = read_node(node.parent_page_id);
-    if (!parent_res) {
-        return std::unexpected(parent_res.error());
+    Node parent{};
+    if (held_latches != nullptr) {
+        if (auto it = held_latches->find(node.parent_page_id); it != held_latches->end()) {
+            auto parsed = parse_node(node.parent_page_id, it->second.const_data());
+            if (!parsed) return std::unexpected(parsed.error());
+            parent = std::move(*parsed);
+        } else {
+            auto r = read_node(node.parent_page_id);
+            if (!r) return std::unexpected(r.error());
+            parent = std::move(*r);
+        }
+    } else {
+        auto r = read_node(node.parent_page_id);
+        if (!r) return std::unexpected(r.error());
+        parent = std::move(*r);
     }
-    Node& parent = *parent_res;
 
     auto child_it = std::find(parent.children.begin(), parent.children.end(), node.page_id);
     if (child_it == parent.children.end()) {
@@ -716,9 +1068,9 @@ Result<void> BPlusTree::handle_underflow(Node& node, transaction::Transaction* t
                     left.leaf_entries.pop_back();
                     node.leaf_entries.insert(node.leaf_entries.begin(), borrowed);
                     parent.internal_keys[idx - 1] = CompositeKey{borrowed.key, borrowed.rid};
-                    if (auto r = write_node(left, txn); !r) return r;
-                    if (auto r = write_node(node, txn); !r) return r;
-                    return write_node(parent, txn);
+                    if (auto r = write_node(left, txn, held_latches); !r) return r;
+                    if (auto r = write_node(node, txn, held_latches); !r) return r;
+                    return write_node(parent, txn, held_latches);
                 }
             } else {
                 const CompositeKey& sep = parent.internal_keys[idx - 1];
@@ -734,10 +1086,10 @@ Result<void> BPlusTree::handle_underflow(Node& node, transaction::Transaction* t
                     node.children.insert(node.children.begin(), moved_child);
                     parent.internal_keys[idx - 1] = promoted;
 
-                    if (auto r = write_node(left, txn); !r) return r;
-                    if (auto r = write_node(node, txn); !r) return r;
-                    if (auto r = write_node(parent, txn); !r) return r;
-                    return update_parent_pointer(moved_child, node.page_id, txn);
+                    if (auto r = write_node(left, txn, held_latches); !r) return r;
+                    if (auto r = write_node(node, txn, held_latches); !r) return r;
+                    if (auto r = write_node(parent, txn, held_latches); !r) return r;
+                    return update_parent_pointer(moved_child, node.page_id, txn, held_latches);
                 }
             }
         }
@@ -760,9 +1112,9 @@ Result<void> BPlusTree::handle_underflow(Node& node, transaction::Transaction* t
                     node.leaf_entries.push_back(borrowed);
                     parent.internal_keys[idx] = CompositeKey{
                         right.leaf_entries.front().key, right.leaf_entries.front().rid};
-                    if (auto r = write_node(node, txn); !r) return r;
-                    if (auto r = write_node(right, txn); !r) return r;
-                    return write_node(parent, txn);
+                    if (auto r = write_node(node, txn, held_latches); !r) return r;
+                    if (auto r = write_node(right, txn, held_latches); !r) return r;
+                    return write_node(parent, txn, held_latches);
                 }
             } else {
                 const CompositeKey& sep = parent.internal_keys[idx];
@@ -778,10 +1130,10 @@ Result<void> BPlusTree::handle_underflow(Node& node, transaction::Transaction* t
                     node.children.push_back(moved_child);
                     parent.internal_keys[idx] = promoted;
 
-                    if (auto r = write_node(node, txn); !r) return r;
-                    if (auto r = write_node(right, txn); !r) return r;
-                    if (auto r = write_node(parent, txn); !r) return r;
-                    return update_parent_pointer(moved_child, node.page_id, txn);
+                    if (auto r = write_node(node, txn, held_latches); !r) return r;
+                    if (auto r = write_node(right, txn, held_latches); !r) return r;
+                    if (auto r = write_node(parent, txn, held_latches); !r) return r;
+                    return update_parent_pointer(moved_child, node.page_id, txn, held_latches);
                 }
             }
         }
@@ -806,7 +1158,7 @@ Result<void> BPlusTree::handle_underflow(Node& node, transaction::Transaction* t
                         return std::unexpected(next_leaf.error());
                     }
                     next_leaf->prev_page_id = left.page_id;
-                    if (auto r = write_node(*next_leaf, txn); !r) return r;
+                    if (auto r = write_node(*next_leaf, txn, held_latches); !r) return r;
                 }
             } else {
                 left.internal_keys.push_back(sep);
@@ -815,7 +1167,10 @@ Result<void> BPlusTree::handle_underflow(Node& node, transaction::Transaction* t
                 left.children.insert(left.children.end(), node.children.begin(),
                                      node.children.end());
                 for (PageID child_id : node.children) {
-                    if (auto r = update_parent_pointer(child_id, left.page_id, txn); !r) return r;
+                    if (auto r = update_parent_pointer(child_id, left.page_id, txn, held_latches);
+                        !r) {
+                        return r;
+                    }
                 }
             }
 
@@ -823,11 +1178,11 @@ Result<void> BPlusTree::handle_underflow(Node& node, transaction::Transaction* t
                                        static_cast<std::ptrdiff_t>(idx - 1));
             parent.children.erase(parent.children.begin() + static_cast<std::ptrdiff_t>(idx));
 
-            if (auto r = write_node(left, txn); !r) return r;
-            if (auto r = write_node(parent, txn); !r) return r;
+            if (auto r = write_node(left, txn, held_latches); !r) return r;
+            if (auto r = write_node(parent, txn, held_latches); !r) return r;
 
             if (parent.parent_page_id == INVALID_PAGE_ID || node_underflows(parent)) {
-                return handle_underflow(parent, txn);
+                return handle_underflow(parent, txn, held_latches);
             }
             return {};
         }
@@ -851,7 +1206,7 @@ Result<void> BPlusTree::handle_underflow(Node& node, transaction::Transaction* t
                         return std::unexpected(next_leaf.error());
                     }
                     next_leaf->prev_page_id = node.page_id;
-                    if (auto r = write_node(*next_leaf, txn); !r) return r;
+                    if (auto r = write_node(*next_leaf, txn, held_latches); !r) return r;
                 }
             } else {
                 node.internal_keys.push_back(sep);
@@ -860,7 +1215,10 @@ Result<void> BPlusTree::handle_underflow(Node& node, transaction::Transaction* t
                 node.children.insert(node.children.end(), right.children.begin(),
                                      right.children.end());
                 for (PageID child_id : right.children) {
-                    if (auto r = update_parent_pointer(child_id, node.page_id, txn); !r) return r;
+                    if (auto r = update_parent_pointer(child_id, node.page_id, txn, held_latches);
+                        !r) {
+                        return r;
+                    }
                 }
             }
 
@@ -868,11 +1226,11 @@ Result<void> BPlusTree::handle_underflow(Node& node, transaction::Transaction* t
                                        static_cast<std::ptrdiff_t>(idx));
             parent.children.erase(parent.children.begin() + static_cast<std::ptrdiff_t>(idx + 1));
 
-            if (auto r = write_node(node, txn); !r) return r;
-            if (auto r = write_node(parent, txn); !r) return r;
+            if (auto r = write_node(node, txn, held_latches); !r) return r;
+            if (auto r = write_node(parent, txn, held_latches); !r) return r;
 
             if (parent.parent_page_id == INVALID_PAGE_ID || node_underflows(parent)) {
-                return handle_underflow(parent, txn);
+                return handle_underflow(parent, txn, held_latches);
             }
             return {};
         }

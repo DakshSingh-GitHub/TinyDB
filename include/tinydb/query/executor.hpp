@@ -13,6 +13,7 @@
 #include "tinydb/query/ast.hpp"
 #include "tinydb/query/catalog.hpp"
 #include "tinydb/storage/buffer_pool.hpp"
+#include "tinydb/transaction/mvcc.hpp"
 #include "tinydb/transaction/transaction_manager.hpp"
 
 namespace tinydb::query {
@@ -31,6 +32,7 @@ struct ExecutionContext {
     Catalog* catalog{nullptr};
     transaction::TransactionManager* txn_manager{nullptr};
     transaction::Transaction* txn{nullptr};
+    transaction::Snapshot snapshot{};
 };
 
 [[nodiscard]] Result<Value> evaluate_expr(const Expr& expr, const TableInfo* schema,
@@ -49,7 +51,7 @@ public:
 
 class SeqScanExecutor : public Executor {
 public:
-    SeqScanExecutor(ExecutionContext ctx, const TableInfo* table);
+    SeqScanExecutor(ExecutionContext ctx, std::shared_ptr<const TableInfo> table);
 
     [[nodiscard]] Result<void> init() override;
     [[nodiscard]] Result<std::optional<Tuple>> next() override;
@@ -61,7 +63,7 @@ public:
 
 private:
     ExecutionContext ctx_;
-    const TableInfo* table_;
+    std::shared_ptr<const TableInfo> table_;
     std::vector<std::string> columns_;
     PageID current_page_id_{INVALID_PAGE_ID};
     SlotID current_slot_{0};
@@ -70,9 +72,9 @@ private:
 
 class IndexScanExecutor : public Executor {
 public:
-    IndexScanExecutor(ExecutionContext ctx, const TableInfo* table, IndexInfo index_info,
-                      std::optional<Value> low, std::optional<Value> high, bool low_inclusive,
-                      bool high_inclusive);
+    IndexScanExecutor(ExecutionContext ctx, std::shared_ptr<const TableInfo> table,
+                      IndexInfo index_info, std::optional<Value> low, std::optional<Value> high,
+                      bool low_inclusive, bool high_inclusive);
 
     [[nodiscard]] Result<void> init() override;
     [[nodiscard]] Result<std::optional<Tuple>> next() override;
@@ -84,7 +86,7 @@ public:
 
 private:
     ExecutionContext ctx_;
-    const TableInfo* table_;
+    std::shared_ptr<const TableInfo> table_;
     IndexInfo index_info_;
     std::optional<Value> low_;
     std::optional<Value> high_;
@@ -98,7 +100,8 @@ private:
 
 class FilterExecutor : public Executor {
 public:
-    FilterExecutor(std::unique_ptr<Executor> child, const TableInfo* schema, const Expr* predicate);
+    FilterExecutor(std::unique_ptr<Executor> child, std::shared_ptr<const TableInfo> schema,
+                   const Expr* predicate);
 
     [[nodiscard]] Result<void> init() override;
     [[nodiscard]] Result<std::optional<Tuple>> next() override;
@@ -110,13 +113,13 @@ public:
 
 private:
     std::unique_ptr<Executor> child_;
-    const TableInfo* schema_;
+    std::shared_ptr<const TableInfo> schema_;
     const Expr* predicate_;
 };
 
 class ProjectExecutor : public Executor {
 public:
-    ProjectExecutor(std::unique_ptr<Executor> child, const TableInfo* schema,
+    ProjectExecutor(std::unique_ptr<Executor> child, std::shared_ptr<const TableInfo> schema,
                     const std::vector<SelectItem>& select_list);
 
     [[nodiscard]] Result<void> init() override;
@@ -128,14 +131,14 @@ public:
 
 private:
     std::unique_ptr<Executor> child_;
-    const TableInfo* schema_;
+    std::shared_ptr<const TableInfo> schema_;
     const std::vector<SelectItem>& select_list_;
     std::vector<std::string> columns_;
 };
 
 class SortExecutor : public Executor {
 public:
-    SortExecutor(std::unique_ptr<Executor> child, const TableInfo* schema,
+    SortExecutor(std::unique_ptr<Executor> child, std::shared_ptr<const TableInfo> schema,
                  std::vector<OrderByItem> order_by);
 
     [[nodiscard]] Result<void> init() override;
@@ -147,7 +150,7 @@ public:
 
 private:
     std::unique_ptr<Executor> child_;
-    const TableInfo* schema_;
+    std::shared_ptr<const TableInfo> schema_;
     std::vector<OrderByItem> order_by_;
     std::vector<std::pair<std::size_t, bool>> sort_keys_;
     std::vector<Tuple> sorted_rows_;
@@ -173,7 +176,7 @@ private:
 
 class InsertExecutor : public Executor {
 public:
-    InsertExecutor(ExecutionContext ctx, TableInfo* table, const InsertStmt& stmt);
+    InsertExecutor(ExecutionContext ctx, std::shared_ptr<TableInfo> table, const InsertStmt& stmt);
 
     [[nodiscard]] Result<void> init() override;
     [[nodiscard]] Result<std::optional<Tuple>> next() override;
@@ -185,7 +188,7 @@ public:
 
 private:
     ExecutionContext ctx_;
-    TableInfo* table_;
+    std::shared_ptr<TableInfo> table_;
     const InsertStmt& stmt_;
     std::vector<std::string> columns_;
     uint64_t inserted_count_{0};
@@ -194,8 +197,8 @@ private:
 
 class UpdateExecutor : public Executor {
 public:
-    UpdateExecutor(ExecutionContext ctx, TableInfo* table, std::unique_ptr<Executor> child,
-                   const UpdateStmt& stmt);
+    UpdateExecutor(ExecutionContext ctx, std::shared_ptr<TableInfo> table,
+                   std::unique_ptr<Executor> child, const UpdateStmt& stmt);
 
     [[nodiscard]] Result<void> init() override;
     [[nodiscard]] Result<std::optional<Tuple>> next() override;
@@ -207,7 +210,7 @@ public:
 
 private:
     ExecutionContext ctx_;
-    TableInfo* table_;
+    std::shared_ptr<TableInfo> table_;
     std::unique_ptr<Executor> child_;
     const UpdateStmt& stmt_;
     std::vector<std::string> columns_;
@@ -218,7 +221,8 @@ private:
 
 class DeleteExecutor : public Executor {
 public:
-    DeleteExecutor(ExecutionContext ctx, TableInfo* table, std::unique_ptr<Executor> child);
+    DeleteExecutor(ExecutionContext ctx, std::shared_ptr<TableInfo> table,
+                   std::unique_ptr<Executor> child);
 
     [[nodiscard]] Result<void> init() override;
     [[nodiscard]] Result<std::optional<Tuple>> next() override;
@@ -230,7 +234,7 @@ public:
 
 private:
     ExecutionContext ctx_;
-    TableInfo* table_;
+    std::shared_ptr<TableInfo> table_;
     std::unique_ptr<Executor> child_;
     std::vector<std::string> columns_;
     std::vector<std::pair<RID, Tuple>> targets_;
@@ -262,8 +266,10 @@ private:
                                                   transaction::Transaction* txn);
     [[nodiscard]] Result<QueryResult> exec_delete(const DeleteStmt& stmt,
                                                   transaction::Transaction* txn);
+    [[nodiscard]] Result<QueryResult> exec_vacuum(const VacuumStmt& stmt);
 
-    std::unique_ptr<Executor> build_scan_executor(ExecutionContext ctx, const TableInfo* table,
+    std::unique_ptr<Executor> build_scan_executor(ExecutionContext ctx,
+                                                  std::shared_ptr<const TableInfo> table,
                                                   const Expr* where_clause, bool& used_index);
 
     storage::BufferPool* buffer_pool_;

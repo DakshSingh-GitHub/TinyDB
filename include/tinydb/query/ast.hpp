@@ -9,6 +9,7 @@
 
 #include "tinydb/common/types.hpp"
 #include "tinydb/query/catalog.hpp"
+#include "tinydb/transaction/mvcc.hpp"
 
 namespace tinydb::query {
 
@@ -124,12 +125,40 @@ struct DeleteStmt {
     ExprPtr where_clause;
 };
 
-struct BeginStmt {};
+struct BeginStmt {
+    std::optional<transaction::IsolationLevel> isolation_level;
+};
 struct CommitStmt {};
 struct RollbackStmt {};
+struct SavepointStmt {
+    std::string name;
+};
+struct ReleaseSavepointStmt {
+    std::string name;
+};
+struct RollbackToSavepointStmt {
+    std::string name;
+};
+struct PrepareTransactionStmt {
+    std::string gid;
+};
+struct CommitPreparedStmt {
+    std::string gid;
+};
+struct RollbackPreparedStmt {
+    std::string gid;
+};
+struct SetIsolationLevelStmt {
+    transaction::IsolationLevel isolation_level{transaction::IsolationLevel::READ_COMMITTED};
+};
+struct VacuumStmt {
+    std::optional<std::string> table_name;
+};
 
-using Statement = std::variant<CreateTableStmt, DropTableStmt, CreateIndexStmt, InsertStmt,
-                               SelectStmt, UpdateStmt, DeleteStmt, BeginStmt, CommitStmt,
-                               RollbackStmt>;
+using Statement =
+    std::variant<CreateTableStmt, DropTableStmt, CreateIndexStmt, InsertStmt, SelectStmt,
+                 UpdateStmt, DeleteStmt, BeginStmt, CommitStmt, RollbackStmt, SavepointStmt,
+                 ReleaseSavepointStmt, RollbackToSavepointStmt, PrepareTransactionStmt,
+                 CommitPreparedStmt, RollbackPreparedStmt, SetIsolationLevelStmt, VacuumStmt>;
 
 } // namespace tinydb::query
