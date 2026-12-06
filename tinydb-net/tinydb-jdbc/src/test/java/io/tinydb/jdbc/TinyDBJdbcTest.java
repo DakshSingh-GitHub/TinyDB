@@ -250,4 +250,159 @@ class TinyDBJdbcTest {
             }
         }
     }
+
+    @Test
+    void concurrentRepeatableReadSnapshotIsolationDoesNotBlock() throws Exception {
+        Path dbPath = tempDir.resolve("jdbc_repeatable_read.db");
+        try (TinyDBServer server = TinyDBServer.open(dbPath, ServerConfig.onPort(0))) {
+            server.start();
+            String url = "jdbc:tinydb://127.0.0.1:" + server.port();
+
+            try (Connection setup = DriverManager.getConnection(url);
+                 Statement stmt = setup.createStatement()) {
+                stmt.executeUpdate("CREATE TABLE accounts (id INT PRIMARY KEY, bal INT)");
+                stmt.executeUpdate("INSERT INTO accounts VALUES (1, 100)");
+            }
+
+            try (Connection c1 = DriverManager.getConnection(url);
+                 Connection c2 = DriverManager.getConnection(url)) {
+                c1.setTransactionIsolation(Connection.TRANSACTION_REPEATABLE_READ);
+                c2.setTransactionIsolation(Connection.TRANSACTION_REPEATABLE_READ);
+                assertEquals(Connection.TRANSACTION_REPEATABLE_READ, c1.getTransactionIsolation());
+                assertEquals(Connection.TRANSACTION_REPEATABLE_READ, c2.getTransactionIsolation());
+
+                c1.setAutoCommit(false);
+                c2.setAutoCommit(false);
+
+                try (Statement s1 = c1.createStatement();
+                     Statement s2 = c2.createStatement()) {
+                    try (ResultSet rs1 = s1.executeQuery("SELECT bal FROM accounts WHERE id = 1")) {
+                        assertTrue(rs1.next());
+                        assertEquals(100, rs1.getInt(1));
+                    }
+
+                    // c2 updates and commits concurrently while c1 holds an open snapshot.
+                    assertEquals(1, s2.executeUpdate("UPDATE accounts SET bal = 250 WHERE id = 1"));
+                    c2.commit();
+
+                    // c1 continues to observe its repeatable-read snapshot (bal = 100).
+                    try (ResultSet rs1Again = s1.executeQuery("SELECT bal FROM accounts WHERE id = 1")) {
+                        assertTrue(rs1Again.next());
+                        assertEquals(100, rs1Again.getInt(1));
+                    }
+                    c1.commit();
+                }
+            }
+        }
+    }
+
+    @Test
+    void concurrentSerializableTransactionsTriggerSsiSqlState40001() throws Exception {
+        Path dbPath = tempDir.resolve("jdbc_serializable_ssi.db");
+        try (TinyDBServer server = TinyDBServer.open(dbPath, ServerConfig.onPort(0))) {
+            server.start();
+            String url = "jdbc:tinydb://127.0.0.1:" + server.port();
+
+            try (Connection setup = DriverManager.getConnection(url);
+                 Statement stmt = setup.createStatement()) {
+                stmt.executeUpdate("CREATE TABLE ssi_tbl (id INT PRIMARY KEY, val INT)");
+                stmt.executeUpdate("INSERT INTO ssi_tbl VALUES (1, 10)");
+                stmt.executeUpdate("INSERT INTO ssi_tbl VALUES (2, 20)");
+            }
+
+            try (Connection c1 = DriverManager.getConnection(url);
+                 Connection c2 = DriverManager.getConnection(url)) {
+                c1.setTransactionIsolation(Connection.TRANSACTION_SERIALIZABLE);
+                c2.setTransactionIsolation(Connection.TRANSACTION_SERIALIZABLE);
+                assertEquals(Connection.TRANSACTION_SERIALIZABLE, c1.getTransactionIsolation());
+
+                c1.setAutoCommit(false);
+                c2.setAutoCommit(false);
+
+                try (Statement s1 = c1.createStatement();
+                     Statement s2 = c2.createStatement()) {
+                    try (ResultSet r1 = s1.executeQuery("SELECT val FROM ssi_tbl WHERE id = 2")) {
+                        assertTrue(r1.next());
+                    }
+                    try (ResultSet r2 = s2.executeQuery("SELECT val FROM ssi_tbl WHERE id = 1")) {
+                        assertTrue(r2.next());
+                    }
+
+                    java.sql.SQLException ssiEx = null;
+                    boolean c1Ok = false;
+                    try {
+                        s1.executeUpdate("UPDATE ssi_tbl SET val = 11 WHERE id = 1");
+                        c1Ok = true;
+                    } catch (java.sql.SQLException ex) {
+                        ssiEx = ex;
+                    }
+
+                    boolean c2Ok = false;
+                    try {
+                        s2.executeUpdate("UPDATE ssi_tbl SET val = 22 WHERE id = 2");
+                        c2Ok = true;
+                    } catch (java.sql.SQLException ex) {
+                        if (ssiEx == null) {
+                            ssiEx = ex;
+                        }
+                    }
+
+                    if (c1Ok) {
+                        try {
+                            c1.commit();
+                        } catch (java.sql.SQLException ex) {
+                            if (ssiEx == null) {
+                                ssiEx = ex;
+                            }
+                        }
+                    }
+                    if (c2Ok) {
+                        try {
+                            c2.commit();
+                        } catch (java.sql.SQLException ex) {
+                            if (ssiEx == null) {
+                                ssiEx = ex;
+                            }
+                        }
+                    }
+                    assertTrue(ssiEx != null, "Expected SSI SQLException with SQLState 40001");
+                    assertEquals("40001", ssiEx.getSQLState());
+                }
+            }
+        }
+    }
+
+    @Test
+    void savepointRollbackPreservesOuterTransactionAndCommitsPriorWrites() throws Exception {
+        Path dbPath = tempDir.resolve("jdbc_savepoint.db");
+        try (TinyDBServer server = TinyDBServer.open(dbPath, ServerConfig.onPort(0))) {
+            server.start();
+            String url = "jdbc:tinydb://127.0.0.1:" + server.port();
+
+            try (Connection conn = DriverManager.getConnection(url);
+                 Statement stmt = conn.createStatement()) {
+                stmt.executeUpdate("CREATE TABLE sp_tbl (id INT PRIMARY KEY, name VARCHAR)");
+                conn.setAutoCommit(false);
+
+                stmt.executeUpdate("INSERT INTO sp_tbl VALUES (1, 'before_sp')");
+                java.sql.Savepoint sp = conn.setSavepoint("sp1");
+                assertEquals("sp1", sp.getSavepointName());
+
+                stmt.executeUpdate("INSERT INTO sp_tbl VALUES (2, 'after_sp')");
+                conn.rollback(sp);
+
+                stmt.executeUpdate("INSERT INTO sp_tbl VALUES (3, 'after_rollback_sp')");
+                conn.commit();
+
+                conn.setAutoCommit(true);
+                try (ResultSet rs = stmt.executeQuery("SELECT id FROM sp_tbl ORDER BY id ASC")) {
+                    assertTrue(rs.next());
+                    assertEquals(1, rs.getInt(1));
+                    assertTrue(rs.next());
+                    assertEquals(3, rs.getInt(1));
+                    assertFalse(rs.next());
+                }
+            }
+        }
+    }
 }

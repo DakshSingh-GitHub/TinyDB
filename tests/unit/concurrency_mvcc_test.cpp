@@ -12,6 +12,7 @@
 #include "tinydb/storage/disk_manager.hpp"
 #include "tinydb/storage/slotted_page.hpp"
 #include "tinydb/transaction/lock_manager.hpp"
+#include "tinydb/transaction/mvcc.hpp"
 
 using namespace tinydb;
 using namespace tinydb::storage;
@@ -221,4 +222,26 @@ TEST(BPlusTreeConcurrency, ConcurrentInsertsAndScansWithLatchCrabbing)
 
     std::filesystem::remove(path);
     std::filesystem::remove(std::filesystem::path(path.string() + ".wal"));
+}
+
+TEST(MvccVisibility, PruneHistoryPreservesAbortedStatus)
+{
+    MvccManager mvcc;
+    mvcc.register_txn(1, IsolationLevel::READ_COMMITTED);
+    mvcc.register_txn(2, IsolationLevel::READ_COMMITTED);
+    mvcc.mark_aborted(1);
+    ASSERT_TRUE(mvcc.mark_committed(2).has_value());
+
+    mvcc.prune_history(100);
+
+    Snapshot snap = mvcc.take_snapshot(100, 101);
+    MvccHeader aborted_hdr{};
+    aborted_hdr.xmin = 1;
+    aborted_hdr.xmax = INVALID_TXN_ID;
+    EXPECT_FALSE(mvcc.is_visible(aborted_hdr, snap));
+
+    MvccHeader committed_hdr{};
+    committed_hdr.xmin = 2;
+    committed_hdr.xmax = INVALID_TXN_ID;
+    EXPECT_TRUE(mvcc.is_visible(committed_hdr, snap));
 }

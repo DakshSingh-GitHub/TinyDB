@@ -34,11 +34,14 @@ import java.util.Objects;
 import java.util.Properties;
 import java.util.concurrent.Executor;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.regex.Pattern;
 
 /**
  * JDBC {@link Connection} backed by a TCP socket speaking the TinyDB binary wire protocol.
  */
 public final class TinyDBConnection implements Connection {
+
+    private static final Pattern VALID_IDENTIFIER = Pattern.compile("^[A-Za-z_][A-Za-z0-9_]*$");
 
     private final Socket socket;
     private final InputStream in;
@@ -49,6 +52,8 @@ public final class TinyDBConnection implements Connection {
     private volatile boolean closed = false;
     private boolean autoCommit = true;
     private boolean inExplicitTransaction = false;
+    private volatile int transactionIsolation = Connection.TRANSACTION_READ_COMMITTED;
+    private int nextSavepointId = 1;
 
     private TinyDBConnection(Socket socket, int defaultSocketTimeoutMs) throws IOException {
         this.socket = socket;
@@ -83,9 +88,12 @@ public final class TinyDBConnection implements Connection {
         try {
             ensureOpenLocked();
             String upperTrimmed = sql.trim().toUpperCase(Locale.ROOT);
+            boolean isRollbackEnd = upperTrimmed.startsWith("ROLLBACK")
+                    && !upperTrimmed.startsWith("ROLLBACK TO");
             boolean isTxnControl = upperTrimmed.startsWith("BEGIN")
                     || upperTrimmed.startsWith("COMMIT")
-                    || upperTrimmed.startsWith("ROLLBACK");
+                    || isRollbackEnd
+                    || upperTrimmed.startsWith("SET TRANSACTION ISOLATION LEVEL");
 
             if (!autoCommit && !inExplicitTransaction && !isTxnControl) {
                 ProtocolMessage.Response beginResp = sendAndReceiveLocked(new ProtocolMessage.QueryRequest("BEGIN;"));
@@ -102,7 +110,7 @@ public final class TinyDBConnection implements Connection {
 
             if (upperTrimmed.startsWith("BEGIN")) {
                 inExplicitTransaction = true;
-            } else if (upperTrimmed.startsWith("COMMIT") || upperTrimmed.startsWith("ROLLBACK")) {
+            } else if (upperTrimmed.startsWith("COMMIT") || isRollbackEnd) {
                 inExplicitTransaction = false;
             }
             return resp;
@@ -345,13 +353,32 @@ public final class TinyDBConnection implements Connection {
 
     @Override
     public void setTransactionIsolation(int level) throws SQLException {
-        throw new SQLFeatureNotSupportedException("setTransactionIsolation is not supported");
+        String sqlLevel = switch (level) {
+            case Connection.TRANSACTION_READ_COMMITTED -> "READ COMMITTED";
+            case Connection.TRANSACTION_REPEATABLE_READ -> "REPEATABLE READ";
+            case Connection.TRANSACTION_SERIALIZABLE -> "SERIALIZABLE";
+            default -> throw new SQLFeatureNotSupportedException(
+                    "Unsupported transaction isolation level: " + level);
+        };
+
+        ioLock.lock();
+        try {
+            ensureOpenLocked();
+            ProtocolMessage.Response resp = sendAndReceiveLocked(
+                    new ProtocolMessage.QueryRequest("SET TRANSACTION ISOLATION LEVEL " + sqlLevel + ";"));
+            if (resp instanceof ProtocolMessage.ErrorResponse err) {
+                throw SqlStateMapper.toSqlException(err);
+            }
+            this.transactionIsolation = level;
+        } finally {
+            ioLock.unlock();
+        }
     }
 
     @Override
     public int getTransactionIsolation() throws SQLException {
         ensureOpen();
-        return Connection.TRANSACTION_READ_COMMITTED;
+        return transactionIsolation;
     }
 
     @Override
@@ -405,22 +432,108 @@ public final class TinyDBConnection implements Connection {
 
     @Override
     public Savepoint setSavepoint() throws SQLException {
-        throw new SQLFeatureNotSupportedException("setSavepoint is not supported");
+        ioLock.lock();
+        try {
+            ensureOpenLocked();
+            ensureInManualTransactionLocked("Cannot set savepoint in auto-commit mode");
+            int id = nextSavepointId++;
+            String sqlName = "tinydb_sp_" + id;
+            executeSavepointCommandLocked("SAVEPOINT " + sqlName + ";");
+            return new TinyDBSavepoint(id, null, sqlName);
+        } finally {
+            ioLock.unlock();
+        }
     }
 
     @Override
     public Savepoint setSavepoint(String name) throws SQLException {
-        throw new SQLFeatureNotSupportedException("setSavepoint is not supported");
+        if (name == null || !VALID_IDENTIFIER.matcher(name).matches()) {
+            throw new SQLException("Invalid savepoint name: " + name, "42602");
+        }
+        ioLock.lock();
+        try {
+            ensureOpenLocked();
+            ensureInManualTransactionLocked("Cannot set savepoint in auto-commit mode");
+            executeSavepointCommandLocked("SAVEPOINT " + name + ";");
+            return new TinyDBSavepoint(-1, name, name);
+        } finally {
+            ioLock.unlock();
+        }
     }
 
     @Override
     public void rollback(Savepoint savepoint) throws SQLException {
-        throw new SQLFeatureNotSupportedException("rollback(Savepoint) is not supported");
+        TinyDBSavepoint sp = requireTinyDBSavepoint(savepoint);
+        ioLock.lock();
+        try {
+            ensureOpenLocked();
+            if (autoCommit) {
+                throw new SQLException("Cannot rollback to savepoint in auto-commit mode", "25000");
+            }
+            executeSavepointCommandLocked("ROLLBACK TO SAVEPOINT " + sp.sqlName() + ";");
+        } finally {
+            ioLock.unlock();
+        }
     }
 
     @Override
     public void releaseSavepoint(Savepoint savepoint) throws SQLException {
-        throw new SQLFeatureNotSupportedException("releaseSavepoint is not supported");
+        TinyDBSavepoint sp = requireTinyDBSavepoint(savepoint);
+        ioLock.lock();
+        try {
+            ensureOpenLocked();
+            if (autoCommit) {
+                throw new SQLException("Cannot release savepoint in auto-commit mode", "25000");
+            }
+            executeSavepointCommandLocked("RELEASE SAVEPOINT " + sp.sqlName() + ";");
+        } finally {
+            ioLock.unlock();
+        }
+    }
+
+    private void ensureInManualTransactionLocked(String autoCommitErrMsg) throws SQLException {
+        if (autoCommit) {
+            throw new SQLException(autoCommitErrMsg, "25000");
+        }
+        if (!inExplicitTransaction) {
+            ProtocolMessage.Response beginResp = sendAndReceiveLocked(new ProtocolMessage.QueryRequest("BEGIN;"));
+            if (beginResp instanceof ProtocolMessage.ErrorResponse err) {
+                throw SqlStateMapper.toSqlException(err);
+            }
+            inExplicitTransaction = true;
+        }
+    }
+
+    private void executeSavepointCommandLocked(String sql) throws SQLException {
+        ProtocolMessage.Response resp = sendAndReceiveLocked(new ProtocolMessage.QueryRequest(sql));
+        if (resp instanceof ProtocolMessage.ErrorResponse err) {
+            throw SqlStateMapper.toSqlException(err);
+        }
+    }
+
+    private static TinyDBSavepoint requireTinyDBSavepoint(Savepoint savepoint) throws SQLException {
+        if (!(savepoint instanceof TinyDBSavepoint sp)) {
+            throw new SQLException("Foreign or null Savepoint is not supported", "0A000");
+        }
+        return sp;
+    }
+
+    private record TinyDBSavepoint(int id, String name, String sqlName) implements Savepoint {
+        @Override
+        public int getSavepointId() throws SQLException {
+            if (name != null) {
+                throw new SQLException("Named savepoint does not have an ID");
+            }
+            return id;
+        }
+
+        @Override
+        public String getSavepointName() throws SQLException {
+            if (name == null) {
+                throw new SQLException("Unnamed savepoint does not have a name");
+            }
+            return name;
+        }
     }
 
     @Override

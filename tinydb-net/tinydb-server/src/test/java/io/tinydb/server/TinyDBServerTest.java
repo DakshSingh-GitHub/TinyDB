@@ -108,7 +108,7 @@ class TinyDBServerTest {
     }
 
     @Test
-    void explicitTransactionIsolationBlocksCompetingSessionUntilCommit() throws Exception {
+    void concurrentSessionsObserveMvccSnapshotIsolationWithoutBlocking() throws Exception {
         Path dbPath = tempDir.resolve("isolation.db");
         ServerConfig cfg = new ServerConfig("127.0.0.1", 0, 32, 15_000, 15_000L);
 
@@ -123,74 +123,41 @@ class TinyDBServerTest {
                         sessionA.send(new ProtocolMessage.QueryRequest(
                                 "CREATE TABLE ledger (id INT PRIMARY KEY, note VARCHAR)")));
 
-                // Session A starts an explicit transaction and inserts a row.
+                // Session A starts an explicit transaction and inserts a row without committing.
                 assertInstanceOf(ProtocolMessage.UpdateOkResponse.class,
                         sessionA.send(new ProtocolMessage.QueryRequest("BEGIN;")));
                 assertInstanceOf(ProtocolMessage.UpdateOkResponse.class,
                         sessionA.send(new ProtocolMessage.QueryRequest(
                                 "INSERT INTO ledger VALUES (100, 'from_session_a')")));
 
-                // Session B concurrently attempts SELECT and INSERT; it must wait cleanly.
-                CountDownLatch bStarted = new CountDownLatch(1);
-                AtomicBoolean bCompleted = new AtomicBoolean(false);
-                CountDownLatch bFinished = new CountDownLatch(1);
-                List<ProtocolMessage.Response> bResponses = new ArrayList<>();
+                // Session B concurrently executes SELECT and INSERT without blocking on Session A.
+                ProtocolMessage.ResultSetResponse bSel = assertInstanceOf(
+                        ProtocolMessage.ResultSetResponse.class,
+                        sessionB.send(new ProtocolMessage.QueryRequest("SELECT id, note FROM ledger ORDER BY id ASC")));
+                assertTrue(bSel.rows().isEmpty(), "Session B must not see Session A's uncommitted row");
 
-                Thread sessionBThread = Thread.ofVirtual().start(() -> {
-                    bStarted.countDown();
-                    try {
-                        ProtocolMessage.Response sel = sessionB.send(
-                                new ProtocolMessage.QueryRequest("SELECT id, note FROM ledger ORDER BY id ASC"));
-                        ProtocolMessage.Response ins = sessionB.send(
-                                new ProtocolMessage.QueryRequest(
-                                        "INSERT INTO ledger VALUES (200, 'from_session_b')"));
-                        synchronized (bResponses) {
-                            bResponses.add(sel);
-                            bResponses.add(ins);
-                        }
-                        bCompleted.set(true);
-                    } catch (IOException e) {
-                        throw new RuntimeException(e);
-                    } finally {
-                        bFinished.countDown();
-                    }
-                });
+                ProtocolMessage.UpdateOkResponse bIns = assertInstanceOf(
+                        ProtocolMessage.UpdateOkResponse.class,
+                        sessionB.send(new ProtocolMessage.QueryRequest(
+                                "INSERT INTO ledger VALUES (200, 'from_session_b')")));
+                assertEquals(1L, bIns.affectedRows());
 
-                assertTrue(bStarted.await(5, TimeUnit.SECONDS));
-                Thread.sleep(200);
-                assertFalse(bCompleted.get(),
-                        "Session B must wait while Session A holds the transaction lease");
-
-                // Session A commits, releasing the lease.
+                // Session A commits; both rows are now visible.
                 assertInstanceOf(ProtocolMessage.UpdateOkResponse.class,
                         sessionA.send(new ProtocolMessage.QueryRequest("COMMIT;")));
 
-                assertTrue(bFinished.await(10, TimeUnit.SECONDS));
-                sessionBThread.join(5_000);
-                assertTrue(bCompleted.get());
-
-                synchronized (bResponses) {
-                    ProtocolMessage.ResultSetResponse bSel =
-                            assertInstanceOf(ProtocolMessage.ResultSetResponse.class, bResponses.get(0));
-                    assertEquals(1, bSel.rows().size());
-                    assertEquals(new WireValue.IntValue(100L), bSel.rows().get(0).get(0));
-
-                    ProtocolMessage.UpdateOkResponse bIns =
-                            assertInstanceOf(ProtocolMessage.UpdateOkResponse.class, bResponses.get(1));
-                    assertEquals(1L, bIns.affectedRows());
-                }
-
-                // Both rows are visible after B completes.
                 ProtocolMessage.ResultSetResponse all = assertInstanceOf(
                         ProtocolMessage.ResultSetResponse.class,
-                        sessionA.send(new ProtocolMessage.QueryRequest("SELECT id FROM ledger ORDER BY id ASC")));
+                        sessionB.send(new ProtocolMessage.QueryRequest("SELECT id FROM ledger ORDER BY id ASC")));
                 assertEquals(2, all.rows().size());
+                assertEquals(new WireValue.IntValue(100L), all.rows().get(0).get(0));
+                assertEquals(new WireValue.IntValue(200L), all.rows().get(1).get(0));
             }
         }
     }
 
     @Test
-    void abruptDisconnectRollsBackUncommittedTransactionAndUnblocksWaiter() throws Exception {
+    void abruptDisconnectRollsBackUncommittedTransaction() throws Exception {
         Path dbPath = tempDir.resolve("abrupt_disconnect.db");
         ServerConfig cfg = new ServerConfig("127.0.0.1", 0, 32, 15_000, 15_000L);
 
@@ -214,36 +181,15 @@ class TinyDBServerTest {
                         sessionA.send(new ProtocolMessage.QueryRequest(
                                 "INSERT INTO orders VALUES (999, 'uncommitted_item')")));
 
-                // Session B starts waiting for the lease.
-                CountDownLatch bStarted = new CountDownLatch(1);
-                CountDownLatch bDone = new CountDownLatch(1);
-                ProtocolMessage.Response[] bResult = new ProtocolMessage.Response[1];
-
-                Thread waiter = Thread.ofVirtual().start(() -> {
-                    bStarted.countDown();
-                    try {
-                        bResult[0] = sessionB.send(
-                                new ProtocolMessage.QueryRequest("SELECT id, item FROM orders ORDER BY id ASC"));
-                    } catch (IOException e) {
-                        throw new RuntimeException(e);
-                    } finally {
-                        bDone.countDown();
-                    }
-                });
-
-                assertTrue(bStarted.await(5, TimeUnit.SECONDS));
-                Thread.sleep(150);
-                assertEquals(1L, bDone.getCount(), "Session B should be blocked on Session A's lease");
-
                 // Force-drop Session A's TCP socket without ROLLBACK or CLOSE.
                 sessionA.abortRawSocket();
 
-                // Server must roll back row 999 and immediately unblock Session B.
-                assertTrue(bDone.await(10, TimeUnit.SECONDS));
-                waiter.join(5_000);
+                // Poll briefly until Session A's handler closes its TinyDBSession and rolls back row 999.
+                Thread.sleep(100);
 
-                ProtocolMessage.ResultSetResponse rs =
-                        assertInstanceOf(ProtocolMessage.ResultSetResponse.class, bResult[0]);
+                ProtocolMessage.ResultSetResponse rs = assertInstanceOf(
+                        ProtocolMessage.ResultSetResponse.class,
+                        sessionB.send(new ProtocolMessage.QueryRequest("SELECT id, item FROM orders ORDER BY id ASC")));
                 assertEquals(1, rs.rows().size());
                 assertEquals(new WireValue.IntValue(1L), rs.rows().get(0).get(0));
                 assertEquals(new WireValue.StringValue("committed_item"), rs.rows().get(0).get(1));
@@ -282,9 +228,9 @@ class TinyDBServerTest {
     }
 
     @Test
-    void transactionLeaseTimeoutRollsBackIdleOwnerAndUnblocksWaiter() throws Exception {
-        Path dbPath = tempDir.resolve("lease_timeout.db");
-        ServerConfig cfg = new ServerConfig("127.0.0.1", 0, 16, 10_000, 250L);
+    void concurrentSerializableSessionsDetectWriteSkewConflict() throws Exception {
+        Path dbPath = tempDir.resolve("serializable_conflict.db");
+        ServerConfig cfg = new ServerConfig("127.0.0.1", 0, 16, 10_000, 10_000L);
 
         try (TinyDBServer server = TinyDBServer.open(dbPath, cfg)) {
             server.start();
@@ -295,25 +241,56 @@ class TinyDBServerTest {
 
                 assertInstanceOf(ProtocolMessage.UpdateOkResponse.class,
                         sessionA.send(new ProtocolMessage.QueryRequest(
-                                "CREATE TABLE t_timeout (id INT PRIMARY KEY)")));
-
-                assertInstanceOf(ProtocolMessage.UpdateOkResponse.class,
-                        sessionA.send(new ProtocolMessage.QueryRequest("BEGIN;")));
+                                "CREATE TABLE acct (id INT PRIMARY KEY, bal INT)")));
                 assertInstanceOf(ProtocolMessage.UpdateOkResponse.class,
                         sessionA.send(new ProtocolMessage.QueryRequest(
-                                "INSERT INTO t_timeout VALUES (777)")));
+                                "INSERT INTO acct VALUES (1, 100)")));
+                assertInstanceOf(ProtocolMessage.UpdateOkResponse.class,
+                        sessionA.send(new ProtocolMessage.QueryRequest(
+                                "INSERT INTO acct VALUES (2, 100)")));
 
-                // Session B waits past Session A's 250ms lease timeout; coordinator rolls back A.
-                ProtocolMessage.ResultSetResponse bSel = assertInstanceOf(
-                        ProtocolMessage.ResultSetResponse.class,
-                        sessionB.send(new ProtocolMessage.QueryRequest("SELECT id FROM t_timeout")));
-                assertTrue(bSel.rows().isEmpty(), "Timed-out uncommitted row must be rolled back");
+                assertInstanceOf(ProtocolMessage.UpdateOkResponse.class,
+                        sessionA.send(new ProtocolMessage.QueryRequest(
+                                "BEGIN ISOLATION LEVEL SERIALIZABLE;")));
+                assertInstanceOf(ProtocolMessage.UpdateOkResponse.class,
+                        sessionB.send(new ProtocolMessage.QueryRequest(
+                                "BEGIN ISOLATION LEVEL SERIALIZABLE;")));
 
-                // Session A's next statement is informed that its transaction was aborted.
-                ProtocolMessage.ErrorResponse aErr = assertInstanceOf(
-                        ProtocolMessage.ErrorResponse.class,
-                        sessionA.send(new ProtocolMessage.QueryRequest("COMMIT;")));
-                assertEquals(io.tinydb.protocol.ErrorCodes.TX_ABORTED, aErr.errorCode());
+                assertInstanceOf(ProtocolMessage.ResultSetResponse.class,
+                        sessionA.send(new ProtocolMessage.QueryRequest("SELECT bal FROM acct WHERE id = 2")));
+                assertInstanceOf(ProtocolMessage.ResultSetResponse.class,
+                        sessionB.send(new ProtocolMessage.QueryRequest("SELECT bal FROM acct WHERE id = 1")));
+
+                ProtocolMessage.Response aUpdate =
+                        sessionA.send(new ProtocolMessage.QueryRequest("UPDATE acct SET bal = 50 WHERE id = 1"));
+                ProtocolMessage.Response bUpdate =
+                        sessionB.send(new ProtocolMessage.QueryRequest("UPDATE acct SET bal = 50 WHERE id = 2"));
+
+                boolean ssiTriggered = false;
+                if (aUpdate instanceof ProtocolMessage.ErrorResponse aErr) {
+                    assertEquals(io.tinydb.protocol.ErrorCodes.SERIALIZATION_FAILURE, aErr.errorCode());
+                    ssiTriggered = true;
+                } else {
+                    ProtocolMessage.Response aCommit =
+                            sessionA.send(new ProtocolMessage.QueryRequest("COMMIT;"));
+                    if (aCommit instanceof ProtocolMessage.ErrorResponse aErr) {
+                        assertEquals(io.tinydb.protocol.ErrorCodes.SERIALIZATION_FAILURE, aErr.errorCode());
+                        ssiTriggered = true;
+                    }
+                }
+
+                if (bUpdate instanceof ProtocolMessage.ErrorResponse bErr) {
+                    assertEquals(io.tinydb.protocol.ErrorCodes.SERIALIZATION_FAILURE, bErr.errorCode());
+                    ssiTriggered = true;
+                } else {
+                    ProtocolMessage.Response bCommit =
+                            sessionB.send(new ProtocolMessage.QueryRequest("COMMIT;"));
+                    if (bCommit instanceof ProtocolMessage.ErrorResponse bErr) {
+                        assertEquals(io.tinydb.protocol.ErrorCodes.SERIALIZATION_FAILURE, bErr.errorCode());
+                        ssiTriggered = true;
+                    }
+                }
+                assertTrue(ssiTriggered, "Expected SSI SERIALIZATION_FAILURE on write skew");
             }
         }
     }

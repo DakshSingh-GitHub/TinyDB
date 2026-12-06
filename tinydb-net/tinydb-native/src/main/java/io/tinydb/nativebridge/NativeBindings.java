@@ -25,7 +25,7 @@ import java.util.concurrent.ConcurrentHashMap;
  */
 final class NativeBindings {
 
-    static final int EXPECTED_ABI_VERSION = 1;
+    static final int EXPECTED_ABI_VERSION = 2;
 
     static final StructLayout CELL_LAYOUT = MemoryLayout.structLayout(
             ValueLayout.JAVA_LONG.withName("int_val"),
@@ -88,6 +88,10 @@ final class NativeBindings {
     private final MethodHandle freeResultHandle;
     private final MethodHandle freeStringHandle;
     private final MethodHandle closeHandle;
+    private final MethodHandle sessionOpenHandle;
+    private final MethodHandle sessionExecHandle;
+    private final MethodHandle sessionInTransactionHandle;
+    private final MethodHandle sessionCloseHandle;
 
     @SuppressWarnings("restricted")
     private NativeBindings(Path libraryPath) {
@@ -112,6 +116,16 @@ final class NativeBindings {
         this.freeStringHandle = downcall(linker, lookup, "tinydb_free_string",
                 FunctionDescriptor.ofVoid(ValueLayout.ADDRESS));
         this.closeHandle = downcall(linker, lookup, "tinydb_close",
+                FunctionDescriptor.ofVoid(ValueLayout.ADDRESS));
+        this.sessionOpenHandle = downcall(linker, lookup, "tinydb_session_open",
+                FunctionDescriptor.of(ValueLayout.JAVA_INT,
+                        ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS));
+        this.sessionExecHandle = downcall(linker, lookup, "tinydb_session_exec",
+                FunctionDescriptor.of(ValueLayout.ADDRESS,
+                        ValueLayout.ADDRESS, ValueLayout.ADDRESS));
+        this.sessionInTransactionHandle = downcall(linker, lookup, "tinydb_session_in_transaction",
+                FunctionDescriptor.of(ValueLayout.JAVA_BYTE, ValueLayout.ADDRESS));
+        this.sessionCloseHandle = downcall(linker, lookup, "tinydb_session_close",
                 FunctionDescriptor.ofVoid(ValueLayout.ADDRESS));
 
         int abiVersion = abiVersion();
@@ -253,6 +267,42 @@ final class NativeBindings {
             closeHandle.invokeExact(handle);
         } catch (Throwable t) {
             throw new TinyDBNativeException("Failed to invoke tinydb_close", t);
+        }
+    }
+
+    int sessionOpen(MemorySegment handle, MemorySegment outSession, MemorySegment outErr) {
+        try {
+            return (int) sessionOpenHandle.invokeExact(handle, outSession, outErr);
+        } catch (Throwable t) {
+            throw new TinyDBNativeException("Failed to invoke tinydb_session_open", t);
+        }
+    }
+
+    MemorySegment sessionExec(MemorySegment session, MemorySegment sql) {
+        try {
+            return (MemorySegment) sessionExecHandle.invokeExact(session, sql);
+        } catch (Throwable t) {
+            throw new TinyDBNativeException("Failed to invoke tinydb_session_exec", t);
+        }
+    }
+
+    boolean sessionInTransaction(MemorySegment session) {
+        try {
+            byte b = (byte) sessionInTransactionHandle.invokeExact(session);
+            return b != 0;
+        } catch (Throwable t) {
+            throw new TinyDBNativeException("Failed to invoke tinydb_session_in_transaction", t);
+        }
+    }
+
+    void sessionClose(MemorySegment session) {
+        if (session == null || session.equals(MemorySegment.NULL)) {
+            return;
+        }
+        try {
+            sessionCloseHandle.invokeExact(session);
+        } catch (Throwable t) {
+            throw new TinyDBNativeException("Failed to invoke tinydb_session_close", t);
         }
     }
 

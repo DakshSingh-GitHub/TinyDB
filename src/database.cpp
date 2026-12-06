@@ -10,6 +10,7 @@ Session::~Session()
 {
     if (active_txn_ != nullptr && db_ != nullptr && !db_->crashed_ &&
         db_->txn_manager_ != nullptr) {
+        std::lock_guard<std::mutex> lock(db_->mutex_);
         (void)db_->txn_manager_->abort(*active_txn_);
         active_txn_ = nullptr;
     }
@@ -17,6 +18,7 @@ Session::~Session()
 
 Result<QueryResult> Session::execute(std::string_view sql)
 {
+    std::lock_guard<std::mutex> lock(db_->mutex_);
     return db_->execute_on_session(*this, sql);
 }
 

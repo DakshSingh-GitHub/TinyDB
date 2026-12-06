@@ -141,6 +141,33 @@ Run `./cmake-build-debug/tinydb_bench` (10,000 rows, 512-frame buffer pool, Appl
 | Indexed Range Scans (25-row windows) | 1,000 | 2,523 ops/s | 371.5 µs | 574.0 µs |
 | Transactional Point Updates | 2,000 | 3,979 ops/s | 244.2 µs | 395.5 µs |
 
+## TinyDB-Net (Server & JDBC)
+
+`tinydb-net` adds a Java 25+ client-server layer with true per-connection concurrent MVCC sessions:
+
+- **Architecture**: `C++23 Core + C ABI (libtinydb)` -> `tinydb-native` (Java FFM `TinyDBEngine` / `TinyDBSession`) -> `tinydb-protocol` (binary framing) -> `tinydb-server` (virtual-thread TCP server) -> `tinydb-jdbc` (`java.sql.Driver`).
+- **Build & Test**:
+  ```bash
+  cmake -S . -B cmake-build-debug
+  cmake --build cmake-build-debug -j
+  ctest --test-dir cmake-build-debug --output-on-failure
+  mvn -f tinydb-net/pom.xml test
+  ```
+- **Run TCP Server**:
+  ```bash
+  java --enable-native-access=ALL-UNNAMED \
+    -cp tinydb-net/tinydb-server/target/classes:tinydb-net/tinydb-native/target/classes:tinydb-net/tinydb-protocol/target/classes \
+    io.tinydb.server.ServerMain --db ./app.db --host 127.0.0.1 --port 9090
+  ```
+- **JDBC Connection**:
+  ```java
+  try (Connection conn = DriverManager.getConnection("jdbc:tinydb://127.0.0.1:9090")) {
+      conn.setTransactionIsolation(Connection.TRANSACTION_REPEATABLE_READ);
+      conn.setAutoCommit(false);
+      // execute statements, setSavepoint(...), commit() / rollback()
+  }
+  ```
+
 ## Project Layout
 
 ```text

@@ -304,8 +304,7 @@ void MvccManager::prune_history(TxnID oldest_active)
     }
     for (auto it = txns_.begin(); it != txns_.end();) {
         if (it->first < oldest_active &&
-            (it->second.status == CommitStatus::COMMITTED ||
-             it->second.status == CommitStatus::ABORTED)) {
+            it->second.status == CommitStatus::COMMITTED) {
             it = txns_.erase(it);
         } else {
             ++it;

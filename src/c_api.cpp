@@ -18,7 +18,12 @@
 #include "tinydb/database.hpp"
 
 struct tinydb_handle {
-    std::unique_ptr<tinydb::Database> db;
+    std::shared_ptr<tinydb::Database> db;
+};
+
+struct tinydb_session {
+    std::shared_ptr<tinydb::Database> db;
+    std::unique_ptr<tinydb::Session> session;
 };
 
 namespace {
@@ -112,6 +117,111 @@ tinydb_result_t* make_error_result(int32_t error_code, std::string_view message)
     return res;
 }
 
+tinydb_result_t* marshal_query_result(const tinydb::Result<tinydb::QueryResult>& exec_res)
+{
+    if (!exec_res) {
+        return make_error_result(static_cast<int32_t>(exec_res.error().code),
+                                 exec_res.error().message);
+    }
+
+    const auto& qr = *exec_res;
+    auto* out = static_cast<tinydb_result_t*>(std::calloc(1, sizeof(tinydb_result_t)));
+    if (out == nullptr) {
+        return nullptr;
+    }
+
+    // RAII guard ensures partial allocations are freed if an error occurs mid-copy.
+    struct ResultGuard {
+        tinydb_result_t* ptr{nullptr};
+        ~ResultGuard()
+        {
+            if (ptr != nullptr) {
+                tinydb_free_result(ptr);
+            }
+        }
+    } guard{out};
+
+    out->ok = 1;
+    out->error_code = 0;
+    out->affected_rows = qr.affected_rows;
+    out->elapsed_ms = qr.elapsed_ms;
+    out->used_index = qr.used_index ? 1u : 0u;
+    out->num_cols = qr.columns.size();
+    out->num_rows = qr.rows.size();
+
+    out->message = dup_string(qr.message);
+    if (out->message == nullptr) {
+        return make_error_result(TINYDB_ERR_OUT_OF_MEMORY,
+                                 "Failed to allocate result message");
+    }
+
+    if (out->num_cols > 0) {
+        out->columns = static_cast<const char**>(std::calloc(out->num_cols, sizeof(char*)));
+        if (out->columns == nullptr) {
+            return make_error_result(TINYDB_ERR_OUT_OF_MEMORY,
+                                     "Failed to allocate columns array");
+        }
+        for (size_t c = 0; c < out->num_cols; ++c) {
+            out->columns[c] = dup_string(qr.columns[c]);
+            if (out->columns[c] == nullptr) {
+                return make_error_result(TINYDB_ERR_OUT_OF_MEMORY,
+                                         "Failed to allocate column name");
+            }
+        }
+    }
+
+    if (out->num_rows > 0 && out->num_cols > 0) {
+        if (out->num_rows > std::numeric_limits<size_t>::max() / out->num_cols) {
+            return make_error_result(TINYDB_ERR_OUT_OF_MEMORY,
+                                     "Result cell count overflow");
+        }
+        const size_t total_cells = out->num_rows * out->num_cols;
+        out->cells = static_cast<tinydb_cell_t*>(
+            std::calloc(total_cells, sizeof(tinydb_cell_t)));
+        if (out->cells == nullptr) {
+            return make_error_result(TINYDB_ERR_OUT_OF_MEMORY,
+                                     "Failed to allocate result cells");
+        }
+
+        for (size_t r = 0; r < out->num_rows; ++r) {
+            const auto& row = qr.rows[r];
+            for (size_t c = 0; c < out->num_cols; ++c) {
+                tinydb_cell_t& cell = out->cells[r * out->num_cols + c];
+                if (c >= row.size()) {
+                    cell.type = TINYDB_TYPE_NULL;
+                    continue;
+                }
+                const tinydb::Value& val = row[c];
+                if (std::holds_alternative<std::monostate>(val)) {
+                    cell.type = TINYDB_TYPE_NULL;
+                } else if (const auto* iv = std::get_if<int64_t>(&val)) {
+                    cell.type = TINYDB_TYPE_INT64;
+                    cell.int_val = *iv;
+                } else if (const auto* dv = std::get_if<double>(&val)) {
+                    cell.type = TINYDB_TYPE_DOUBLE;
+                    cell.double_val = *dv;
+                } else if (const auto* sv = std::get_if<std::string>(&val)) {
+                    cell.type = TINYDB_TYPE_VARCHAR;
+                    cell.str_len = sv->size();
+                    cell.str_val = dup_string(*sv);
+                    if (cell.str_val == nullptr) {
+                        return make_error_result(TINYDB_ERR_OUT_OF_MEMORY,
+                                                 "Failed to allocate string cell");
+                    }
+                } else if (const auto* bv = std::get_if<bool>(&val)) {
+                    cell.type = TINYDB_TYPE_BOOL;
+                    cell.bool_val = *bv ? 1u : 0u;
+                } else {
+                    cell.type = TINYDB_TYPE_NULL;
+                }
+            }
+        }
+    }
+
+    guard.ptr = nullptr;
+    return out;
+}
+
 } // namespace
 
 extern "C" {
@@ -145,7 +255,7 @@ int32_t tinydb_open(const char* db_path, tinydb_handle_t** out_handle, char** ou
         }
 
         auto handle = std::make_unique<tinydb_handle>();
-        handle->db = std::move(*db_res);
+        handle->db = std::shared_ptr<tinydb::Database>(std::move(*db_res));
         *out_handle = handle.release();
         return 0;
     } catch (const std::bad_alloc&) {
@@ -172,108 +282,7 @@ tinydb_result_t* tinydb_exec(tinydb_handle_t* handle, const char* sql)
                                      "sql must not be NULL");
         }
 
-        auto exec_res = handle->db->execute(std::string_view(sql));
-        if (!exec_res) {
-            return make_error_result(static_cast<int32_t>(exec_res.error().code),
-                                     exec_res.error().message);
-        }
-
-        const auto& qr = *exec_res;
-        auto* out = static_cast<tinydb_result_t*>(std::calloc(1, sizeof(tinydb_result_t)));
-        if (out == nullptr) {
-            return nullptr;
-        }
-
-        // RAII guard ensures partial allocations are freed if an error occurs mid-copy.
-        struct ResultGuard {
-            tinydb_result_t* ptr{nullptr};
-            ~ResultGuard()
-            {
-                if (ptr != nullptr) {
-                    tinydb_free_result(ptr);
-                }
-            }
-        } guard{out};
-
-        out->ok = 1;
-        out->error_code = 0;
-        out->affected_rows = qr.affected_rows;
-        out->elapsed_ms = qr.elapsed_ms;
-        out->used_index = qr.used_index ? 1u : 0u;
-        out->num_cols = qr.columns.size();
-        out->num_rows = qr.rows.size();
-
-        out->message = dup_string(qr.message);
-        if (out->message == nullptr) {
-            return make_error_result(TINYDB_ERR_OUT_OF_MEMORY,
-                                     "Failed to allocate result message");
-        }
-
-        if (out->num_cols > 0) {
-            out->columns = static_cast<const char**>(std::calloc(out->num_cols, sizeof(char*)));
-            if (out->columns == nullptr) {
-                return make_error_result(TINYDB_ERR_OUT_OF_MEMORY,
-                                         "Failed to allocate columns array");
-            }
-            for (size_t c = 0; c < out->num_cols; ++c) {
-                out->columns[c] = dup_string(qr.columns[c]);
-                if (out->columns[c] == nullptr) {
-                    return make_error_result(TINYDB_ERR_OUT_OF_MEMORY,
-                                             "Failed to allocate column name");
-                }
-            }
-        }
-
-        if (out->num_rows > 0 && out->num_cols > 0) {
-            if (out->num_rows > std::numeric_limits<size_t>::max() / out->num_cols) {
-                return make_error_result(TINYDB_ERR_OUT_OF_MEMORY,
-                                         "Result cell count overflow");
-            }
-            const size_t total_cells = out->num_rows * out->num_cols;
-            out->cells = static_cast<tinydb_cell_t*>(
-                std::calloc(total_cells, sizeof(tinydb_cell_t)));
-            if (out->cells == nullptr) {
-                return make_error_result(TINYDB_ERR_OUT_OF_MEMORY,
-                                         "Failed to allocate result cells");
-            }
-
-            for (size_t r = 0; r < out->num_rows; ++r) {
-                const auto& row = qr.rows[r];
-                for (size_t c = 0; c < out->num_cols; ++c) {
-                    tinydb_cell_t& cell = out->cells[r * out->num_cols + c];
-                    if (c >= row.size()) {
-                        cell.type = TINYDB_TYPE_NULL;
-                        continue;
-                    }
-                    const tinydb::Value& val = row[c];
-                    if (std::holds_alternative<std::monostate>(val)) {
-                        cell.type = TINYDB_TYPE_NULL;
-                    } else if (const auto* iv = std::get_if<int64_t>(&val)) {
-                        cell.type = TINYDB_TYPE_INT64;
-                        cell.int_val = *iv;
-                    } else if (const auto* dv = std::get_if<double>(&val)) {
-                        cell.type = TINYDB_TYPE_DOUBLE;
-                        cell.double_val = *dv;
-                    } else if (const auto* sv = std::get_if<std::string>(&val)) {
-                        cell.type = TINYDB_TYPE_VARCHAR;
-                        cell.str_len = sv->size();
-                        cell.str_val = dup_string(*sv);
-                        if (cell.str_val == nullptr) {
-                            return make_error_result(TINYDB_ERR_OUT_OF_MEMORY,
-                                                     "Failed to allocate string cell");
-                        }
-                    } else if (const auto* bv = std::get_if<bool>(&val)) {
-                        cell.type = TINYDB_TYPE_BOOL;
-                        cell.bool_val = *bv ? 1u : 0u;
-                    } else {
-                        cell.type = TINYDB_TYPE_NULL;
-                    }
-                }
-            }
-        }
-
-        guard.ptr = nullptr;
-        return out;
+        return marshal_query_result(handle->db->execute(std::string_view(sql)));
     } catch (const std::bad_alloc&) {
         return make_error_result(TINYDB_ERR_OUT_OF_MEMORY,
                                  "Out of memory executing SQL statement");
@@ -373,6 +382,92 @@ void tinydb_close(tinydb_handle_t* handle)
 {
     try {
         delete handle;
+    } catch (...) {
+        // Never allow exceptions to unwind across the C ABI boundary.
+    }
+}
+
+int32_t tinydb_session_open(tinydb_handle_t* handle,
+                            tinydb_session_t** out_session,
+                            char** out_err)
+{
+    try {
+        if (out_err != nullptr) {
+            *out_err = nullptr;
+        }
+        if (out_session == nullptr) {
+            write_out_err(out_err, "out_session must not be NULL");
+            return encode_status_error(tinydb::ErrorCode::InvalidArgument);
+        }
+        *out_session = nullptr;
+
+        if (handle == nullptr || handle->db == nullptr) {
+            write_out_err(out_err, "handle must not be NULL");
+            return encode_status_error(tinydb::ErrorCode::InvalidArgument);
+        }
+
+        auto session_obj = handle->db->create_session();
+        if (session_obj == nullptr) {
+            write_out_err(out_err, "Failed to create TinyDB session");
+            return encode_status_error(tinydb::ErrorCode::OutOfMemory);
+        }
+
+        auto wrapper = std::make_unique<tinydb_session>();
+        wrapper->db = handle->db;
+        wrapper->session = std::move(session_obj);
+        *out_session = wrapper.release();
+        return 0;
+    } catch (const std::bad_alloc&) {
+        write_out_err(out_err, "Out of memory opening TinyDB session");
+        return encode_status_error(tinydb::ErrorCode::OutOfMemory);
+    } catch (const std::exception& e) {
+        write_out_err(out_err, e.what());
+        return encode_status_error(tinydb::ErrorCode::IOError);
+    } catch (...) {
+        write_out_err(out_err, "Unknown native exception in tinydb_session_open");
+        return encode_status_error(tinydb::ErrorCode::IOError);
+    }
+}
+
+tinydb_result_t* tinydb_session_exec(tinydb_session_t* session, const char* sql)
+{
+    try {
+        if (session == nullptr || session->session == nullptr) {
+            return make_error_result(TINYDB_ERR_INVALID_ARGUMENT,
+                                     "session must not be NULL");
+        }
+        if (sql == nullptr) {
+            return make_error_result(TINYDB_ERR_INVALID_ARGUMENT,
+                                     "sql must not be NULL");
+        }
+        return marshal_query_result(session->session->execute(std::string_view(sql)));
+    } catch (const std::bad_alloc&) {
+        return make_error_result(TINYDB_ERR_OUT_OF_MEMORY,
+                                 "Out of memory executing SQL statement");
+    } catch (const std::exception& e) {
+        return make_error_result(TINYDB_ERR_IO, e.what());
+    } catch (...) {
+        return make_error_result(TINYDB_ERR_IO,
+                                 "Unknown native exception in tinydb_session_exec");
+    }
+}
+
+uint8_t tinydb_session_in_transaction(tinydb_session_t* session)
+{
+    try {
+        if (session == nullptr || session->session == nullptr) {
+            return 0u;
+        }
+        return session->session->in_transaction() ? 1u : 0u;
+    } catch (...) {
+        return 0u;
+    }
+}
+
+void tinydb_session_close(tinydb_session_t* session)
+{
+    try {
+        delete session;
     } catch (...) {
         // Never allow exceptions to unwind across the C ABI boundary.
     }

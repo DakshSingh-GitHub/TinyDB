@@ -21,7 +21,7 @@ class TinyDBEngineTest {
     void crudIndexOrderLimitAndAllDataTypes() {
         Path dbPath = tempDir.resolve("types.db");
         try (TinyDBEngine engine = TinyDBEngine.open(dbPath)) {
-            assertEquals(1, engine.abiVersion());
+            assertEquals(2, engine.abiVersion());
 
             QueryResponse create = engine.execute(
                     "CREATE TABLE items ("
@@ -249,6 +249,34 @@ class TinyDBEngineTest {
         }
         assertTrue(engine.isClosed());
         assertThrows(IllegalStateException.class, () -> engine.execute("SELECT * FROM t"));
+    }
+
+    @Test
+    void concurrentSessionsExecuteMvccSnapshotsAndAutoRollbackOnClose() {
+        Path dbPath = tempDir.resolve("sessions.db");
+        try (TinyDBEngine engine = TinyDBEngine.open(dbPath)) {
+            assertEquals(2, engine.abiVersion());
+            assertTrue(engine.execute("CREATE TABLE items (id INT PRIMARY KEY, qty INT)").ok());
+            assertTrue(engine.execute("INSERT INTO items VALUES (1, 10)").ok());
+
+            try (TinyDBSession s1 = engine.openSession();
+                 TinyDBSession s2 = engine.openSession()) {
+                assertTrue(s1.execute("BEGIN;").ok());
+                assertTrue(s1.inTransaction());
+                assertTrue(s1.execute("INSERT INTO items VALUES (2, 20)").ok());
+
+                // s2 does not block on s1 and sees only committed row 1.
+                QueryResponse r2 = s2.execute("SELECT id FROM items ORDER BY id ASC");
+                assertTrue(r2.ok());
+                assertEquals(1, r2.rows().size());
+                assertEquals(1L, ((CellValue.IntVal) r2.rows().get(0).get(0)).value());
+            }
+
+            // s1 closed without COMMIT -> row 2 automatically rolled back.
+            QueryResponse after = engine.execute("SELECT id FROM items ORDER BY id ASC");
+            assertTrue(after.ok());
+            assertEquals(1, after.rows().size());
+        }
     }
 
     private static long readProcessRssKb() {

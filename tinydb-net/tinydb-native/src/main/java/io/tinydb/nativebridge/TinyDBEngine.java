@@ -72,6 +72,46 @@ public final class TinyDBEngine implements AutoCloseable {
         return bindings.abiVersion();
     }
 
+    /**
+     * Opens an independent MVCC session on this engine.
+     * Each session has its own lock and can execute concurrently with other sessions.
+     */
+    public TinyDBSession openSession() {
+        ensureOpenFastPath();
+
+        lock.lock();
+        try {
+            ensureOpenLocked();
+            try (Arena callArena = Arena.ofConfined()) {
+                MemorySegment outSession = callArena.allocate(ValueLayout.ADDRESS);
+                MemorySegment outErr = callArena.allocate(ValueLayout.ADDRESS);
+                outSession.set(ValueLayout.ADDRESS, 0, MemorySegment.NULL);
+                outErr.set(ValueLayout.ADDRESS, 0, MemorySegment.NULL);
+
+                int rc = bindings.sessionOpen(handle, outSession, outErr);
+                MemorySegment errPtr = outErr.get(ValueLayout.ADDRESS, 0);
+                try {
+                    if (rc != 0) {
+                        String errMsg = errPtr.equals(MemorySegment.NULL)
+                                ? "Failed to open TinyDB session (status=" + rc + ")"
+                                : NativeBindings.readCString(errPtr);
+                        throw new TinyDBNativeException(rc - 1, errMsg);
+                    }
+                } finally {
+                    bindings.freeString(errPtr);
+                }
+
+                MemorySegment sessionHandle = outSession.get(ValueLayout.ADDRESS, 0);
+                if (sessionHandle.equals(MemorySegment.NULL)) {
+                    throw new TinyDBNativeException(-1, "tinydb_session_open returned NULL handle");
+                }
+                return new TinyDBSession(bindings, sessionHandle);
+            }
+        } finally {
+            lock.unlock();
+        }
+    }
+
     public QueryResponse execute(String sql) {
         Objects.requireNonNull(sql, "sql must not be null");
         ensureOpenFastPath();
@@ -166,7 +206,7 @@ public final class TinyDBEngine implements AutoCloseable {
         }
     }
 
-    private static QueryResponse materializeResult(MemorySegment resultPtr) {
+    static QueryResponse materializeResult(MemorySegment resultPtr) {
         MemorySegment resSeg = NativeBindings.reinterpret(resultPtr, NativeBindings.RESULT_LAYOUT.byteSize());
 
         boolean ok = ((int) NativeBindings.RESULT_OK.get(resSeg, 0L)) != 0;

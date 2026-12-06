@@ -20,7 +20,7 @@ extern "C" {
 #define TINYDB_API
 #endif
 
-#define TINYDB_ABI_VERSION 1u
+#define TINYDB_ABI_VERSION 2u
 
 enum tinydb_data_type {
     TINYDB_TYPE_NULL = 0,
@@ -46,6 +46,7 @@ enum tinydb_error_code {
 };
 
 typedef struct tinydb_handle tinydb_handle_t;
+typedef struct tinydb_session tinydb_session_t;
 
 typedef struct tinydb_cell {
     int64_t int_val;
@@ -113,6 +114,35 @@ TINYDB_API void tinydb_free_string(char* str);
  * Closes and frees a tinydb_handle_t returned by tinydb_open. Safe to call with NULL.
  */
 TINYDB_API void tinydb_close(tinydb_handle_t* handle);
+
+/*
+ * Opens a new independent MVCC session on handle.
+ * Returns 0 on success and populates *out_session.
+ * Returns a non-zero status on failure and optionally allocates an error
+ * string in *out_err (caller frees with tinydb_free_string).
+ */
+TINYDB_API int32_t tinydb_session_open(tinydb_handle_t* handle,
+                                       tinydb_session_t** out_session,
+                                       char** out_err);
+
+/*
+ * Executes one or more SQL statements against session.
+ * Returns a heap-allocated tinydb_result_t (caller frees with tinydb_free_result),
+ * or NULL only on catastrophic out-of-memory.
+ */
+TINYDB_API tinydb_result_t* tinydb_session_exec(tinydb_session_t* session, const char* sql);
+
+/*
+ * Returns 1 if session currently has an active explicit transaction, 0 otherwise.
+ */
+TINYDB_API uint8_t tinydb_session_in_transaction(tinydb_session_t* session);
+
+/*
+ * Closes and frees a tinydb_session_t returned by tinydb_session_open.
+ * Any uncommitted transaction on the session is automatically aborted.
+ * Safe to call with NULL.
+ */
+TINYDB_API void tinydb_session_close(tinydb_session_t* session);
 
 #ifdef __cplusplus
 }
