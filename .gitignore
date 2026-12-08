@@ -19,3 +19,8 @@ tinydb-net/**/target/
 tinydb-net/target/
 tinydb-net/.gradle/
 tinydb-net/**/build/
+
+# Next.js / tinydb-studio
+tinydb-studio/node_modules/
+tinydb-studio/.next/
+tinydb-studio/out/

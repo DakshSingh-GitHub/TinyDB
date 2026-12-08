@@ -1,0 +1,36 @@
+@import "tailwindcss";
+
+@theme inline {
+  --font-sans: var(--font-sans), ui-sans-serif, system-ui, sans-serif;
+  --font-mono: var(--font-mono), ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  background-color: #0D0E10;
+  color: #E6E8EB;
+  margin: 0;
+  padding: 0;
+}
+
+/* Crisp technical scrollbars */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: #0D0E10;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #262A30;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #363B44;
+}
