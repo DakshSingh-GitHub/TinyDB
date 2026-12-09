@@ -1509,9 +1509,10 @@ bool handle_slash_command(std::unique_ptr<Database>& db_ptr,
                 tables_str += sorted[i];
             }
         }
-        std::cout << "username: " << p.username << "\n"
-                  << "role:     " << auth::role_to_string(p.role) << "\n"
-                  << "tables:   " << tables_str << "\n";
+        print_table(
+            {"username", "role", "allowed_tables"},
+            {{p.username, std::string(auth::role_to_string(p.role)), tables_str}},
+            {false, false, false});
         return true;
     }
 
