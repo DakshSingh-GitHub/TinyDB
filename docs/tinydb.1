@@ -1,11 +1,13 @@
 .\" Manpage for tinydb.
 .\" Contact or report issues at the TinyDB repository.
-.TH TINYDB 1 "2026-12-02" "TinyDB 0.1.0" "User Commands"
+.TH TINYDB 1 "2026-12-09" "TinyDB 0.1.0" "User Commands"
 .SH NAME
 tinydb \- embedded ACID relational SQL database CLI and interactive shell
 .SH SYNOPSIS
 .B tinydb
 [\fB\-\-db\fR \fIpath\fR]
+[\fB\-\-user\fR \fIname\fR]
+[\fB\-\-password\fR \fIpass\fR]
 [\fB\-\-exec\fR \fI"sql"\fR]
 [\fB\-\-version\fR]
 [\fB\-\-help\fR]
@@ -33,6 +35,12 @@ a new database is initialized. Defaults to
 .I tinydb.db
 in the current working directory.
 .TP
+.BI \-\-user " name"
+Username for authentication (\fBtdb\fR or a database-specific user).
+.TP
+.BI \-\-password " pass"
+Password for authentication when used with \fB\-\-user\fR.
+.TP
 .BI \-\-exec " ""sql"""
 Execute one or more semicolon-separated SQL statements non-interactively
 and exit. When multiple statements are provided, they are executed in
@@ -47,8 +55,10 @@ Display CLI usage information and exit.
 In interactive mode, SQL statements must be terminated with a semicolon
 (\fB;\fR). Multi-line SQL statements are supported; the prompt changes to
 a continuation prompt (\fB...>\fR) until a semicolon is encountered.
+The REPL prompt displays the active database name and authenticated user
+as \fBtinydb (\fIdb\fB, \fIuser\fB) >\fR.
 When an explicit transaction is active (\fBBEGIN;\fR), the prompt
-displays an asterisk (\fB*\fR) after the database name.
+displays an asterisk (\fB*\fR) after the closing parenthesis.
 .PP
 Meta-commands start with a dot (\fB.\fR) or slash (\fB/\fR) at the
 beginning of a line (outside an unfinished multi-line SQL statement) and
@@ -73,7 +83,8 @@ DDL statements for
 or for all tables if omitted.
 .TP
 .B .checkpoint
-Flush all dirty buffer pool pages to disk and checkpoint/truncate the WAL.
+Flush all dirty buffer pool pages to disk and checkpoint/truncate the WAL
+(requires admin privileges).
 .TP
 .B .stats
 Display storage and buffer pool statistics (\fBdb_path\fR, \fBpages\fR,
@@ -96,7 +107,15 @@ Clear the terminal screen.
 .TP
 .BI /connect " path"
 Open or switch to another database file mid-session (checkpoints the
-current database first).
+current database first). If logged in as a database-specific user,
+prompts for the \fBtdb\fR password on the new database.
+.TP
+.BI /savedb " name"
+Save the temporary
+.I tinydb.db
+database as
+.IR name .db
+(or prompt \fBrename (y/n)\fR when renaming any other database).
 .TP
 .BR /desc " \fItable\fR, " /describe " \fItable\fR"
 Display columns, data types, nullability, primary keys, and indexes for
@@ -120,7 +139,8 @@ Export
 and
 .B INSERT INTO
 statements to standard output or to
-.IR file.sql .
+.IR file.sql
+(requires admin privileges).
 .TP
 .BR /format " <" table | csv | json >
 Set the query result output format to Unicode
@@ -149,6 +169,28 @@ Execute SQL statements and meta-commands from
 Execute a
 .B SELECT
 query and write the results to an RFC-4180 CSV file.
+.TP
+.BR /create-user " \fIuser\fR \fIpass\fR <" admin | editor | viewer "> [{\fIt1\fR, \fIt2\fR, ...}]"
+Create or update a database-specific user account stored inside the
+database file (requires admin privileges). Optional \fB{\fIt1\fR, ...}\fR
+scoping restricts \fBeditor\fR or \fBviewer\fR accounts to existing tables.
+.TP
+.BR /alter-user " \fIuser\fR \fIpass\fR <" username | role | password "> \fInew_value\fR"
+Alter an existing user's username, role (including optional
+\fB{\fIt1\fR, ...}\fR table scope), or password after verifying
+\fIpass\fR (requires admin privileges). Shorthand
+\fB/alter-user \fIuser\fB \fIpass\fB <admin|editor|viewer> [{\fIt1\fR, ...}]\fR
+is also accepted.
+.TP
+.B /user
+List database-specific users, roles, and allowed table scopes
+(requires admin privileges).
+.TP
+.BI /switch-user " user pass"
+Authenticate and switch the current session to another user account.
+.TP
+.B /whoami
+Display the current authenticated username, role, and table scope.
 .TP
 .BR /help ", " /?
 Show the slash-command summary.
@@ -209,6 +251,32 @@ and
 Nested
 .B BEGIN
 blocks are not supported.
+.SH AUTHENTICATION AND ROLES
+TinyDB uses a two-tier authentication model with PBKDF2-HMAC-SHA256
+(100,000 iterations, 16-byte random salt):
+.TP
+.B Parent Superuser (\fBtdb\fR)
+Stored outside any database file in
+.IR "$TINYDB_AUTH_DIR/master.auth"
+(default
+.IR "~/.tinydb/master.auth" ).
+On first launch, \fBtinydb\fR prompts to set a password for \fBtdb\fR.
+.TP
+.B Database Users
+Stored inside each database file in the hidden system table
+.BR __tinydb_users .
+Supported roles are \fBadmin\fR (full DDL, DML, TCL, \fBVACUUM\fR, and
+user management), \fBeditor\fR (DML, \fBSELECT\fR, \fBEXPLAIN SELECT\fR,
+and TCL, optionally scoped to specific tables), and \fBviewer\fR
+(read-only \fBSELECT\fR, \fBEXPLAIN SELECT\fR, and read-only TCL,
+optionally scoped to specific tables).
+.SH ENVIRONMENT
+.TP
+.B TINYDB_AUTH_DIR
+Directory containing
+.IR master.auth .
+Defaults to
+.IR ~/.tinydb .
 .SH FILES
 .TP
 .I tinydb.db
@@ -219,6 +287,10 @@ is omitted.
 .I <db_path>.wal
 Write-Ahead Log companion file created alongside the database file for
 durability and crash recovery.
+.TP
+.I ~/.tinydb/master.auth
+Credentials file for the global parent superuser \fBtdb\fR (permissions
+\fB0600\fR inside a \fB0700\fR directory).
 .SH EXIT STATUS
 .TP
 .B 0

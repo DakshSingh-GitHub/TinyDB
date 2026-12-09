@@ -197,6 +197,13 @@ TEST(AuthIntegration, UsersPersistAcrossReopenAndCrashRecovery)
         auto db_res = Database::open(env.db_path());
         ASSERT_TRUE(db_res.has_value()) << db_res.error().message;
         auto& db = *db_res;
+        auto tdb_sess = db->create_session();
+        ASSERT_TRUE(tdb_sess->authenticate("tdb", "tdbpass").has_value());
+        auto users = db->list_users(*tdb_sess);
+        ASSERT_TRUE(users.has_value());
+        ASSERT_EQ(users->size(), 1u);
+        EXPECT_EQ((*users)[0].username, "daksh");
+
         auto sess = db->create_session();
         ASSERT_TRUE(sess->authenticate("daksh", "daksh123").has_value());
         EXPECT_EQ(sess->principal().role, UserRole::Editor);
@@ -289,6 +296,28 @@ TEST(AuthIntegration, CliFirstTimeSetupAndUserCommandsEndToEnd)
     const std::string denied_cmd = "\"" + cli.string() + "\" --db \"" + env.db_path().string() +
                                    "\" --user daksh2 --password daksh_new --exec \"DROP TABLE t2;\" > /dev/null 2>&1";
     EXPECT_NE(std::system(denied_cmd.c_str()), 0);
+
+    // Second CLI session on the same DB file sees persisted users via /user
+    const std::filesystem::path script_in2 = env.root() / "second_session.txt";
+    const std::filesystem::path out_log2 = env.root() / "cli_out2.txt";
+    {
+        std::ofstream fout(script_in2);
+        fout << "tdb\n";
+        fout << "master123\n";
+        fout << "/user\n";
+        fout << ".exit\n";
+    }
+    const std::string cmd2 = "\"" + cli.string() + "\" --db \"" + env.db_path().string() +
+                             "\" < \"" + script_in2.string() + "\" > \"" + out_log2.string() +
+                             "\" 2>&1";
+    EXPECT_EQ(std::system(cmd2.c_str()), 0);
+
+    std::ifstream fin2(out_log2);
+    std::ostringstream buf2;
+    buf2 << fin2.rdbuf();
+    const std::string output2 = buf2.str();
+    EXPECT_NE(output2.find("daksh2"), std::string::npos);
+    EXPECT_NE(output2.find("editor"), std::string::npos);
 }
 
 TEST(AuthIntegration, SaveDbCommandSavesTempAndPromptsRenameForOtherDb)
