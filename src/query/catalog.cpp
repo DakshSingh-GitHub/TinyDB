@@ -1,5 +1,7 @@
 #include "tinydb/query/catalog.hpp"
 
+#include "tinydb/common/auth.hpp"
+
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -493,9 +495,24 @@ std::vector<std::string> Catalog::list_tables() const
     names.reserve(tables_.size());
     for (const auto& [k, info] : tables_) {
         (void)k;
-        names.push_back(info->name);
+        if (!auth::is_internal_table(info->name)) {
+            names.push_back(info->name);
+        }
     }
     return names;
+}
+
+std::size_t Catalog::table_count() const noexcept
+{
+    std::lock_guard lock(mutex_);
+    std::size_t count = 0;
+    for (const auto& [k, info] : tables_) {
+        (void)k;
+        if (!auth::is_internal_table(info->name)) {
+            ++count;
+        }
+    }
+    return count;
 }
 
 bool Catalog::index_exists(std::string_view index_name) const noexcept

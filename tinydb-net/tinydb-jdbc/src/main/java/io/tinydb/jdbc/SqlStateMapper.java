@@ -27,6 +27,7 @@ final class SqlStateMapper {
             case ErrorCodes.DEADLOCK -> "40P01";
             case ErrorCodes.SERIALIZATION_FAILURE -> "40001";
             case ErrorCodes.INVALID_ARGUMENT -> "22023";
+            case ErrorCodes.PERMISSION_DENIED -> "42501";
             default -> "HY000";
         };
     }

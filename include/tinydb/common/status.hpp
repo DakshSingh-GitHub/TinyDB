@@ -21,6 +21,7 @@ enum class ErrorCode : uint8_t {
     Deadlock,
     SerializationFailure,
     InvalidArgument,
+    PermissionDenied,
 };
 
 struct Error {
@@ -63,6 +64,8 @@ using Result = std::expected<T, Error>;
         return "SerializationFailure";
     case ErrorCode::InvalidArgument:
         return "InvalidArgument";
+    case ErrorCode::PermissionDenied:
+        return "PermissionDenied";
     }
     return "UnknownError";
 }

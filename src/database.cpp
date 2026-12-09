@@ -1,7 +1,11 @@
 #include "tinydb/database.hpp"
 
+#include <algorithm>
+#include <cctype>
 #include <chrono>
+#include <memory>
 
+#include "tinydb/common/crypto.hpp"
 #include "tinydb/query/parser.hpp"
 
 namespace tinydb {
@@ -16,10 +20,29 @@ Session::~Session()
     }
 }
 
+Result<void> Session::authenticate(std::string_view username, std::string_view password)
+{
+    return db_->authenticate_session(*this, username, password);
+}
+
 Result<QueryResult> Session::execute(std::string_view sql)
 {
     std::lock_guard<std::mutex> lock(db_->mutex_);
     return db_->execute_on_session(*this, sql);
+}
+
+Result<std::string> Session::explain(std::string_view sql) const
+{
+    std::lock_guard<std::mutex> lock(db_->mutex_);
+    return db_->explain_on_session(*this, sql);
+}
+
+Result<void> Session::checkpoint()
+{
+    if (!principal_.is_privileged()) {
+        return make_error(ErrorCode::PermissionDenied, "CHECKPOINT requires admin privileges");
+    }
+    return db_->checkpoint();
 }
 
 Database::~Database()
@@ -115,6 +138,10 @@ Result<QueryResult> Database::execute_on_session(Session& session, std::string_v
 
     QueryResult last_result{};
     for (const auto& stmt : *stmts) {
+        if (auto auth_res = auth::authorize_statement(session.principal(), stmt); !auth_res) {
+            return std::unexpected(auth_res.error());
+        }
+
         if (const auto* begin_stmt = std::get_if<query::BeginStmt>(&stmt)) {
             if (session.active_txn_ != nullptr) {
                 return make_error(ErrorCode::InvalidArgument,
@@ -309,6 +336,11 @@ Result<QueryResult> Database::execute(std::string_view sql)
 Result<std::string> Database::explain(std::string_view sql) const
 {
     std::lock_guard<std::mutex> lock(mutex_);
+    return explain_on_session(default_session_, sql);
+}
+
+Result<std::string> Database::explain_on_session(const Session& session, std::string_view sql) const
+{
     auto stmts = query::Parser::parse_sql(sql);
     if (!stmts) {
         return std::unexpected(stmts.error());
@@ -318,6 +350,10 @@ Result<std::string> Database::explain(std::string_view sql) const
     }
     std::string out;
     for (std::size_t i = 0; i < stmts->size(); ++i) {
+        if (auto auth_res = auth::authorize_explain(session.principal(), (*stmts)[i]);
+            !auth_res) {
+            return std::unexpected(auth_res.error());
+        }
         auto plan = query_engine_->explain_statement((*stmts)[i]);
         if (!plan) {
             return std::unexpected(plan.error());
@@ -363,12 +399,451 @@ std::vector<std::string> Database::list_tables() const
 
 std::optional<TableInfo> Database::table_schema(std::string_view table_name) const
 {
+    if (auth::is_internal_table(table_name)) {
+        return std::nullopt;
+    }
     std::lock_guard<std::mutex> lock(mutex_);
     auto t = catalog_->get_table(table_name);
     if (t == nullptr) {
         return std::nullopt;
     }
     return *t;
+}
+
+Result<QueryResult> Database::execute_internal_locked(const query::Statement& stmt)
+{
+    if (std::holds_alternative<query::SelectStmt>(stmt)) {
+        return query_engine_->execute_statement(stmt, nullptr);
+    }
+
+    auto implicit_txn = txn_manager_->begin(transaction::IsolationLevel::READ_COMMITTED);
+    if (!implicit_txn) {
+        return std::unexpected(implicit_txn.error());
+    }
+    auto res = query_engine_->execute_statement(stmt, *implicit_txn);
+    if (!res) {
+        const bool need_reload = (*implicit_txn)->touched_catalog;
+        (void)txn_manager_->abort(**implicit_txn);
+        if (need_reload) {
+            (void)catalog_->reload();
+        }
+        return std::unexpected(res.error());
+    }
+    if (auto c = txn_manager_->commit(**implicit_txn); !c) {
+        return std::unexpected(c.error());
+    }
+    return res;
+}
+
+Result<void> Database::ensure_users_table_locked()
+{
+    if (catalog_->get_table(auth::kUsersTableName) != nullptr) {
+        return {};
+    }
+
+    query::CreateTableStmt create_stmt;
+    create_stmt.table_name = std::string(auth::kUsersTableName);
+    create_stmt.if_not_exists = true;
+    create_stmt.columns = {
+        query::ColumnDef{"username", DataType::VARCHAR, false, true},
+        query::ColumnDef{"password_hash", DataType::VARCHAR, false, false},
+        query::ColumnDef{"role", DataType::VARCHAR, false, false},
+        query::ColumnDef{"allowed_tables", DataType::VARCHAR, true, false},
+    };
+    auto res = execute_internal_locked(query::Statement{std::move(create_stmt)});
+    if (!res) {
+        return std::unexpected(res.error());
+    }
+    return {};
+}
+
+Result<void> Database::authenticate_session(Session& session, std::string_view username,
+                                            std::string_view password)
+{
+    if (username.empty() || password.empty()) {
+        return make_error(ErrorCode::PermissionDenied, "Invalid username or password");
+    }
+
+    if (username == auth::kMasterUsername) {
+        auto ok = auth::verify_master_user(username, password);
+        if (!ok) {
+            return std::unexpected(ok.error());
+        }
+        if (!*ok) {
+            return make_error(ErrorCode::PermissionDenied, "Invalid username or password");
+        }
+        session.principal_ =
+            AuthPrincipal{std::string(auth::kMasterUsername), UserRole::ParentSuperuser, {}};
+        return {};
+    }
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (catalog_->get_table(auth::kUsersTableName) == nullptr) {
+        return make_error(ErrorCode::PermissionDenied, "Invalid username or password");
+    }
+
+    query::SelectStmt select_stmt;
+    select_stmt.table_name = std::string(auth::kUsersTableName);
+    select_stmt.select_list.push_back(query::SelectItem{true, nullptr, std::nullopt});
+
+    auto lhs = std::make_unique<query::Expr>(
+        query::Expr{query::ColumnRefExpr{"", "username"}});
+    auto rhs = std::make_unique<query::Expr>(
+        query::Expr{query::LiteralExpr{Value{std::string(username)}}});
+    select_stmt.where_clause = std::make_unique<query::Expr>(
+        query::Expr{query::BinaryExpr{query::BinaryOp::EQ, std::move(lhs), std::move(rhs)}});
+
+    auto res =
+        query_engine_->execute_statement(query::Statement{std::move(select_stmt)}, nullptr);
+    if (!res) {
+        return std::unexpected(res.error());
+    }
+    if (res->rows.empty()) {
+        return make_error(ErrorCode::PermissionDenied, "Invalid username or password");
+    }
+
+    const auto& row = res->rows.front();
+    if (row.size() < 4 || !std::holds_alternative<std::string>(row[1]) ||
+        !std::holds_alternative<std::string>(row[2])) {
+        return make_error(ErrorCode::CorruptPage, "Corrupt user record in __tinydb_users");
+    }
+
+    const std::string& stored_hash = std::get<std::string>(row[1]);
+    if (!crypto::verify_password(password, stored_hash)) {
+        return make_error(ErrorCode::PermissionDenied, "Invalid username or password");
+    }
+
+    const auto role_opt = auth::parse_user_role(std::get<std::string>(row[2]));
+    if (!role_opt.has_value()) {
+        return make_error(ErrorCode::CorruptPage, "Invalid user role in __tinydb_users");
+    }
+
+    std::unordered_set<std::string> allowed_set;
+    if (const auto* allowed_str = std::get_if<std::string>(&row[3])) {
+        for (auto& tbl : auth::parse_allowed_tables(*allowed_str)) {
+            allowed_set.insert(std::move(tbl));
+        }
+    }
+
+    session.principal_ = AuthPrincipal{std::string(username), *role_opt, std::move(allowed_set)};
+    return {};
+}
+
+Result<void> Database::upsert_user(const Session& actor, std::string_view username,
+                                   std::string_view password, UserRole role,
+                                   std::vector<std::string> allowed_tables)
+{
+    if (!actor.principal().is_privileged()) {
+        return make_error(ErrorCode::PermissionDenied,
+                          "User management requires admin privileges");
+    }
+    if (username.empty()) {
+        return make_error(ErrorCode::InvalidArgument, "Username cannot be empty");
+    }
+    for (const char c : username) {
+        if (std::isspace(static_cast<unsigned char>(c)) || c == ':') {
+            return make_error(ErrorCode::InvalidArgument,
+                              "Username cannot contain whitespace or ':'");
+        }
+    }
+    if (username == auth::kMasterUsername) {
+        if (actor.principal().role == UserRole::Admin) {
+            return make_error(ErrorCode::PermissionDenied,
+                              "Non-tdb admins cannot create or overwrite user 'tdb'");
+        }
+        return make_error(ErrorCode::InvalidArgument,
+                          "Cannot create database user named 'tdb'");
+    }
+    if (password.empty()) {
+        return make_error(ErrorCode::InvalidArgument, "Password cannot be empty");
+    }
+    if (role != UserRole::Admin && role != UserRole::Editor && role != UserRole::Viewer) {
+        return make_error(ErrorCode::InvalidArgument,
+                          "User role must be admin, editor, or viewer");
+    }
+    if (role == UserRole::Admin && !allowed_tables.empty()) {
+        return make_error(ErrorCode::InvalidArgument,
+                          "Admin role cannot be restricted to specific tables");
+    }
+
+    auto hashed = crypto::hash_password(password);
+    if (!hashed) {
+        return std::unexpected(hashed.error());
+    }
+    const std::string encoded_tables = auth::serialize_allowed_tables(allowed_tables);
+    const std::string role_str(auth::role_to_string(role));
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (const auto& tbl : allowed_tables) {
+        if (auth::is_internal_table(tbl) || catalog_->get_table(tbl) == nullptr) {
+            return make_error(ErrorCode::SemanticError, "Table does not exist: " + tbl);
+        }
+    }
+    if (auto ensure = ensure_users_table_locked(); !ensure) {
+        return ensure;
+    }
+
+    query::SelectStmt check_stmt;
+    check_stmt.table_name = std::string(auth::kUsersTableName);
+    check_stmt.select_list.push_back(query::SelectItem{true, nullptr, std::nullopt});
+    check_stmt.where_clause = std::make_unique<query::Expr>(query::Expr{query::BinaryExpr{
+        query::BinaryOp::EQ,
+        std::make_unique<query::Expr>(query::Expr{query::ColumnRefExpr{"", "username"}}),
+        std::make_unique<query::Expr>(
+            query::Expr{query::LiteralExpr{Value{std::string(username)}}})}});
+
+    auto existing =
+        query_engine_->execute_statement(query::Statement{std::move(check_stmt)}, nullptr);
+    if (!existing) {
+        return std::unexpected(existing.error());
+    }
+
+    if (existing->rows.empty()) {
+        query::InsertStmt ins;
+        ins.table_name = std::string(auth::kUsersTableName);
+        std::vector<query::ExprPtr> row;
+        row.push_back(std::make_unique<query::Expr>(
+            query::Expr{query::LiteralExpr{Value{std::string(username)}}}));
+        row.push_back(
+            std::make_unique<query::Expr>(query::Expr{query::LiteralExpr{Value{*hashed}}}));
+        row.push_back(
+            std::make_unique<query::Expr>(query::Expr{query::LiteralExpr{Value{role_str}}}));
+        row.push_back(std::make_unique<query::Expr>(
+            query::Expr{query::LiteralExpr{Value{encoded_tables}}}));
+        ins.rows.push_back(std::move(row));
+        auto ins_res = execute_internal_locked(query::Statement{std::move(ins)});
+        if (!ins_res) {
+            return std::unexpected(ins_res.error());
+        }
+    } else {
+        query::UpdateStmt upd;
+        upd.table_name = std::string(auth::kUsersTableName);
+        upd.assignments.push_back(query::Assignment{
+            "password_hash",
+            std::make_unique<query::Expr>(query::Expr{query::LiteralExpr{Value{*hashed}}})});
+        upd.assignments.push_back(query::Assignment{
+            "role",
+            std::make_unique<query::Expr>(query::Expr{query::LiteralExpr{Value{role_str}}})});
+        upd.assignments.push_back(query::Assignment{
+            "allowed_tables",
+            std::make_unique<query::Expr>(
+                query::Expr{query::LiteralExpr{Value{encoded_tables}}})});
+        upd.where_clause = std::make_unique<query::Expr>(query::Expr{query::BinaryExpr{
+            query::BinaryOp::EQ,
+            std::make_unique<query::Expr>(query::Expr{query::ColumnRefExpr{"", "username"}}),
+            std::make_unique<query::Expr>(
+                query::Expr{query::LiteralExpr{Value{std::string(username)}}})}});
+        auto upd_res = execute_internal_locked(query::Statement{std::move(upd)});
+        if (!upd_res) {
+            return std::unexpected(upd_res.error());
+        }
+    }
+    return {};
+}
+
+Result<void> Database::alter_user(const Session& actor, std::string_view username,
+                                  std::string_view current_password, std::string_view attribute,
+                                  std::string_view new_value,
+                                  std::vector<std::string> new_allowed_tables)
+{
+    if (!actor.principal().is_privileged()) {
+        return make_error(ErrorCode::PermissionDenied,
+                          "User management requires admin privileges");
+    }
+    if (username.empty() || current_password.empty() || attribute.empty() || new_value.empty()) {
+        return make_error(ErrorCode::InvalidArgument,
+                          "Username, password, attribute, and new value cannot be empty");
+    }
+
+    const std::string attr = auth::to_lower_ascii(attribute);
+    if (attr != "username" && attr != "role" && attr != "password") {
+        return make_error(ErrorCode::InvalidArgument,
+                          "Attribute must be username, role, or password");
+    }
+
+    if (username == auth::kMasterUsername) {
+        if (actor.principal().role == UserRole::Admin) {
+            return make_error(ErrorCode::PermissionDenied,
+                              "Non-tdb admins cannot alter user 'tdb'");
+        }
+        auto verified = auth::verify_master_user(username, current_password);
+        if (!verified) {
+            return std::unexpected(verified.error());
+        }
+        if (!*verified) {
+            return make_error(ErrorCode::PermissionDenied, "Invalid password for user 'tdb'");
+        }
+        if (attr != "password") {
+            return make_error(ErrorCode::InvalidArgument,
+                              "Cannot change username or role of parent superuser 'tdb'");
+        }
+        return auth::create_master_user(new_value);
+    }
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (attr == "role") {
+        for (const auto& tbl : new_allowed_tables) {
+            if (auth::is_internal_table(tbl) || catalog_->get_table(tbl) == nullptr) {
+                return make_error(ErrorCode::SemanticError, "Table does not exist: " + tbl);
+            }
+        }
+    }
+    if (catalog_->get_table(auth::kUsersTableName) == nullptr) {
+        return make_error(ErrorCode::KeyNotFound,
+                          "User '" + std::string(username) + "' not found");
+    }
+
+    query::SelectStmt check_stmt;
+    check_stmt.table_name = std::string(auth::kUsersTableName);
+    check_stmt.select_list.push_back(query::SelectItem{true, nullptr, std::nullopt});
+    check_stmt.where_clause = std::make_unique<query::Expr>(query::Expr{query::BinaryExpr{
+        query::BinaryOp::EQ,
+        std::make_unique<query::Expr>(query::Expr{query::ColumnRefExpr{"", "username"}}),
+        std::make_unique<query::Expr>(
+            query::Expr{query::LiteralExpr{Value{std::string(username)}}})}});
+
+    auto existing =
+        query_engine_->execute_statement(query::Statement{std::move(check_stmt)}, nullptr);
+    if (!existing) {
+        return std::unexpected(existing.error());
+    }
+    if (existing->rows.empty()) {
+        return make_error(ErrorCode::KeyNotFound,
+                          "User '" + std::string(username) + "' not found");
+    }
+
+    const auto& row = existing->rows.front();
+    if (row.size() < 4 || !std::holds_alternative<std::string>(row[1])) {
+        return make_error(ErrorCode::CorruptPage, "Corrupt user record in __tinydb_users");
+    }
+    if (!crypto::verify_password(current_password, std::get<std::string>(row[1]))) {
+        return make_error(ErrorCode::PermissionDenied,
+                          "Invalid password for user '" + std::string(username) + "'");
+    }
+
+    query::UpdateStmt upd;
+    upd.table_name = std::string(auth::kUsersTableName);
+    upd.where_clause = std::make_unique<query::Expr>(query::Expr{query::BinaryExpr{
+        query::BinaryOp::EQ,
+        std::make_unique<query::Expr>(query::Expr{query::ColumnRefExpr{"", "username"}}),
+        std::make_unique<query::Expr>(
+            query::Expr{query::LiteralExpr{Value{std::string(username)}}})}});
+
+    if (attr == "username") {
+        for (const char c : new_value) {
+            if (std::isspace(static_cast<unsigned char>(c)) || c == ':') {
+                return make_error(ErrorCode::InvalidArgument,
+                                  "Username cannot contain whitespace or ':'");
+            }
+        }
+        if (new_value == auth::kMasterUsername) {
+            return make_error(ErrorCode::InvalidArgument,
+                              "Cannot rename a database user to 'tdb'");
+        }
+        if (new_value != username) {
+            query::SelectStmt dup_stmt;
+            dup_stmt.table_name = std::string(auth::kUsersTableName);
+            dup_stmt.select_list.push_back(query::SelectItem{true, nullptr, std::nullopt});
+            dup_stmt.where_clause = std::make_unique<query::Expr>(query::Expr{query::BinaryExpr{
+                query::BinaryOp::EQ,
+                std::make_unique<query::Expr>(query::Expr{query::ColumnRefExpr{"", "username"}}),
+                std::make_unique<query::Expr>(
+                    query::Expr{query::LiteralExpr{Value{std::string(new_value)}}})}});
+            auto dup =
+                query_engine_->execute_statement(query::Statement{std::move(dup_stmt)}, nullptr);
+            if (!dup) {
+                return std::unexpected(dup.error());
+            }
+            if (!dup->rows.empty()) {
+                return make_error(ErrorCode::DuplicateKey,
+                                  "User '" + std::string(new_value) + "' already exists");
+            }
+        }
+        upd.assignments.push_back(query::Assignment{
+            "username",
+            std::make_unique<query::Expr>(
+                query::Expr{query::LiteralExpr{Value{std::string(new_value)}}})});
+    } else if (attr == "password") {
+        auto hashed = crypto::hash_password(new_value);
+        if (!hashed) {
+            return std::unexpected(hashed.error());
+        }
+        upd.assignments.push_back(query::Assignment{
+            "password_hash",
+            std::make_unique<query::Expr>(query::Expr{query::LiteralExpr{Value{*hashed}}})});
+    } else {
+        const auto role_opt = auth::parse_user_role(new_value);
+        if (!role_opt.has_value()) {
+            return make_error(ErrorCode::InvalidArgument,
+                              "User role must be admin, editor, or viewer");
+        }
+        if (*role_opt == UserRole::Admin && !new_allowed_tables.empty()) {
+            return make_error(ErrorCode::InvalidArgument,
+                              "Admin role cannot be restricted to specific tables");
+        }
+        const std::string role_str(auth::role_to_string(*role_opt));
+        const std::string encoded_tables = auth::serialize_allowed_tables(new_allowed_tables);
+        upd.assignments.push_back(query::Assignment{
+            "role",
+            std::make_unique<query::Expr>(query::Expr{query::LiteralExpr{Value{role_str}}})});
+        upd.assignments.push_back(query::Assignment{
+            "allowed_tables",
+            std::make_unique<query::Expr>(
+                query::Expr{query::LiteralExpr{Value{encoded_tables}}})});
+    }
+
+    auto upd_res = execute_internal_locked(query::Statement{std::move(upd)});
+    if (!upd_res) {
+        return std::unexpected(upd_res.error());
+    }
+    return {};
+}
+
+Result<std::vector<UserSummary>> Database::list_users(const Session& actor) const
+{
+    if (!actor.principal().is_privileged()) {
+        return make_error(ErrorCode::PermissionDenied, "Listing users requires admin privileges");
+    }
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (catalog_->get_table(auth::kUsersTableName) == nullptr) {
+        return std::vector<UserSummary>{};
+    }
+
+    query::SelectStmt select_stmt;
+    select_stmt.table_name = std::string(auth::kUsersTableName);
+    select_stmt.select_list.push_back(query::SelectItem{true, nullptr, std::nullopt});
+
+    auto res =
+        query_engine_->execute_statement(query::Statement{std::move(select_stmt)}, nullptr);
+    if (!res) {
+        return std::unexpected(res.error());
+    }
+
+    std::vector<UserSummary> users;
+    users.reserve(res->rows.size());
+    for (const auto& row : res->rows) {
+        if (row.size() < 4 || !std::holds_alternative<std::string>(row[0]) ||
+            !std::holds_alternative<std::string>(row[2])) {
+            continue;
+        }
+        const auto role_opt = auth::parse_user_role(std::get<std::string>(row[2]));
+        if (!role_opt.has_value()) {
+            continue;
+        }
+        UserSummary summary;
+        summary.username = std::get<std::string>(row[0]);
+        summary.role = *role_opt;
+        if (const auto* allowed_str = std::get_if<std::string>(&row[3])) {
+            summary.allowed_tables = auth::parse_allowed_tables(*allowed_str);
+        }
+        users.push_back(std::move(summary));
+    }
+    std::sort(users.begin(), users.end(),
+              [](const UserSummary& a, const UserSummary& b) {
+                  return a.username < b.username;
+              });
+    return users;
 }
 
 } // namespace tinydb

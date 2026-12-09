@@ -404,5 +404,5 @@ ROLLBACK;
 .exit
 ```
 
-cmake --build build/release --target tinydb
-cmake --install build/release --prefix ~/.local
+`cmake --build build/release --target tinydb
+cmake --install build/release --prefix ~/.local`

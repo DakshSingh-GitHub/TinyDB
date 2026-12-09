@@ -11,9 +11,11 @@ import java.lang.foreign.SymbolLookup;
 import java.lang.foreign.ValueLayout;
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.VarHandle;
+import java.net.URISyntaxException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.CodeSource;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -163,7 +165,28 @@ final class NativeBindings {
         }
 
         String libName = sharedLibraryFileName();
+
+        CodeSource codeSource = NativeBindings.class.getProtectionDomain().getCodeSource();
+        if (codeSource != null && codeSource.getLocation() != null) {
+            try {
+                Path location = Path.of(codeSource.getLocation().toURI()).toAbsolutePath().normalize();
+                Path baseDir = Files.isDirectory(location) ? location : location.getParent();
+                if (baseDir != null) {
+                    for (String rel : List.of(libName, "lib/" + libName)) {
+                        Path candidate = baseDir.resolve(rel);
+                        if (Files.isRegularFile(candidate)) {
+                            return candidate;
+                        }
+                    }
+                }
+            } catch (URISyntaxException | IllegalArgumentException ignored) {
+                // Fall through to working directory search.
+            }
+        }
+
         List<String> candidateRelPaths = List.of(
+                libName,
+                "lib/" + libName,
                 "build/release/" + libName,
                 "build/dev/" + libName,
                 "cmake-build-debug/" + libName,

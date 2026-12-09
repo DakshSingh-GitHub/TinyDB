@@ -68,11 +68,7 @@ public:
     [[nodiscard]] std::shared_ptr<const TableInfo> get_table(
         std::string_view table_name) const noexcept;
     [[nodiscard]] std::vector<std::string> list_tables() const;
-    [[nodiscard]] std::size_t table_count() const noexcept
-    {
-        std::lock_guard lock(mutex_);
-        return tables_.size();
-    }
+    [[nodiscard]] std::size_t table_count() const noexcept;
 
     [[nodiscard]] bool index_exists(std::string_view index_name) const noexcept;
 

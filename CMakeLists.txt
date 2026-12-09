@@ -14,6 +14,8 @@ option(TINYDB_BUILD_BENCHMARKS "Build TinyDB benchmarks" ON)
 option(TINYDB_BUILD_EXAMPLES "Build TinyDB examples" ON)
 
 add_library(tinydb_core STATIC
+    src/common/auth.cpp
+    src/common/crypto.cpp
     src/common/serializer.cpp
     src/common/types.cpp
     src/database.cpp

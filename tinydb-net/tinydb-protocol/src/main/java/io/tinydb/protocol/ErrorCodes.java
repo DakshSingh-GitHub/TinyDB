@@ -17,6 +17,7 @@ public final class ErrorCodes {
     public static final int DEADLOCK = 9;
     public static final int SERIALIZATION_FAILURE = 10;
     public static final int INVALID_ARGUMENT = 11;
+    public static final int PERMISSION_DENIED = 12;
 
     private ErrorCodes() {
     }

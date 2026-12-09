@@ -76,6 +76,8 @@ static_assert(static_cast<int32_t>(tinydb::ErrorCode::SerializationFailure) ==
               TINYDB_ERR_SERIALIZATION_FAILURE);
 static_assert(static_cast<int32_t>(tinydb::ErrorCode::InvalidArgument) ==
               TINYDB_ERR_INVALID_ARGUMENT);
+static_assert(static_cast<int32_t>(tinydb::ErrorCode::PermissionDenied) ==
+              TINYDB_ERR_PERMISSION_DENIED);
 
 char* dup_string(std::string_view sv) noexcept
 {

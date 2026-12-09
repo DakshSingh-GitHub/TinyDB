@@ -283,12 +283,15 @@ void print_cli_help()
 {
     std::cout << "TinyDB " << tinydb::version() << " - Embedded ACID SQL Database Engine\n\n"
               << "Usage:\n"
-              << "  tinydb [--db <path>] [--exec \"<sql>\"] [--version] [--help]\n\n"
+              << "  tinydb [--db <path>] [--user <name>] [--password <pass>] [--exec \"<sql>\"] "
+                 "[--version] [--help]\n\n"
               << "Options:\n"
-              << "  --db <path>      Database file path (default: tinydb.db)\n"
-              << "  --exec \"<sql>\"   Execute SQL statement(s) non-interactively and exit\n"
-              << "  --version        Print version and exit\n"
-              << "  --help, -h       Show this help message\n";
+              << "  --db <path>        Database file path (default: tinydb.db)\n"
+              << "  --user <name>      Username for authentication\n"
+              << "  --password <pass>  Password for authentication\n"
+              << "  --exec \"<sql>\"     Execute SQL statement(s) non-interactively and exit\n"
+              << "  --version          Print version and exit\n"
+              << "  --help, -h         Show this help message\n";
 }
 
 void print_repl_help()
@@ -296,24 +299,30 @@ void print_repl_help()
     std::cout << "Dot-commands:\n"
               << "  .tables                    List all tables in the database\n"
               << "  .schema [table]            Show DDL schema for one table or all tables\n"
-              << "  .checkpoint                Flush dirty pages and checkpoint WAL\n"
+              << "  .checkpoint                Flush dirty pages and checkpoint WAL (admin)\n"
               << "  .stats                     Display storage and buffer pool statistics\n"
               << "  .help                      Show this help message\n"
               << "  .exit / .quit              Exit TinyDB cleanly\n\n"
               << "Slash-commands:\n"
               << "  /clear (/cls)              Clear the terminal screen\n"
               << "  /connect <path>            Connect or switch to another database file\n"
+              << "  /savedb <name>             Save temp tinydb.db as <name>.db (or rename DB)\n"
               << "  /desc <table> (/describe)  Show columns, types, constraints, and indexes\n"
               << "  /indexes [table] (/idx)    List B+ Tree indexes for one or all tables\n"
               << "  /count [table]             Show row counts for one or all tables\n"
               << "  /explain <sql>             Show Volcano execution plan without running SQL\n"
-              << "  /dump [table] [file.sql]   Export DDL + INSERT statements to stdout or file\n"
+              << "  /dump [table] [file.sql]   Export DDL + INSERT statements (admin)\n"
               << "  /format <table|csv|json>   Set query result output format\n"
               << "  /timing [on|off]           Toggle or show execution timing footer\n"
               << "  /wal                       Show WAL LSNs and startup recovery statistics\n"
               << "  /history [clear] (/hist)   Show or clear session SQL history\n"
               << "  /run <file> (/source)      Execute SQL statements/commands from a file\n"
               << "  /export <file.csv> <sql>   Export SELECT query results to CSV\n"
+              << "  /create-user <u> <p> <r> [{}] Create or update a DB user (admin)\n"
+              << "  /alter-user <u> <p> <a> <v> Alter user username, role, or password (admin)\n"
+              << "  /user                      List database users and roles (admin)\n"
+              << "  /switch-user <u> <p>       Switch to another user account\n"
+              << "  /whoami                    Show current authenticated user and role\n"
               << "  /help (/?)                 Show this help message\n"
               << "  /exit / /quit              Exit TinyDB cleanly\n\n"
               << "Terminate SQL statements with ';'. Multi-line SQL is supported.\n";
@@ -357,7 +366,173 @@ bool has_statement_terminator(std::string_view sql)
     return false;
 }
 
-bool handle_dot_command(Database& db, std::string_view raw_line)
+bool is_interactive_tty();
+
+class EchoOffGuard {
+public:
+    EchoOffGuard()
+    {
+#if !defined(_WIN32)
+        if (is_interactive_tty() && ::tcgetattr(STDIN_FILENO, &orig_) == 0) {
+            termios no_echo = orig_;
+            no_echo.c_lflag &= ~static_cast<tcflag_t>(ECHO);
+            if (::tcsetattr(STDIN_FILENO, TCSANOW, &no_echo) == 0) {
+                active_ = true;
+            }
+        }
+#endif
+    }
+
+    ~EchoOffGuard()
+    {
+#if !defined(_WIN32)
+        if (active_) {
+            (void)::tcsetattr(STDIN_FILENO, TCSANOW, &orig_);
+        }
+#endif
+    }
+
+    EchoOffGuard(const EchoOffGuard&) = delete;
+    EchoOffGuard& operator=(const EchoOffGuard&) = delete;
+
+private:
+#if !defined(_WIN32)
+    termios orig_{};
+    bool active_{false};
+#endif
+};
+
+bool read_password_masked(std::string_view prompt, std::string& out_password)
+{
+    std::cout << prompt << std::flush;
+    const bool tty = is_interactive_tty();
+    {
+        EchoOffGuard guard;
+        if (!std::getline(std::cin, out_password)) {
+            if (tty) {
+                std::cout << "\n";
+            }
+            return false;
+        }
+    }
+    if (tty) {
+        std::cout << "\n";
+    }
+    if (!out_password.empty() && out_password.back() == '\r') {
+        out_password.pop_back();
+    }
+    return true;
+}
+
+bool prompt_login_attempts(Session& session)
+{
+    constexpr int kMaxAttempts = 3;
+    for (int attempt = 0; attempt < kMaxAttempts; ++attempt) {
+        std::cout << "username: " << std::flush;
+        std::string uname;
+        if (!std::getline(std::cin, uname)) {
+            return false;
+        }
+        uname = trim(uname);
+
+        std::string pw;
+        if (!read_password_masked("password: ", pw)) {
+            return false;
+        }
+
+        auto res = session.authenticate(uname, pw);
+        if (res) {
+            return true;
+        }
+        std::cerr << "Error [" << error_code_to_string(res.error().code)
+                  << "]: " << res.error().message << "\n";
+    }
+    std::cerr << "Authentication failed.\n";
+    return false;
+}
+
+bool perform_startup_auth(Session& session, const std::optional<std::string>& cli_user,
+                          const std::optional<std::string>& cli_password)
+{
+    if (!auth::master_user_exists()) {
+        while (true) {
+            std::string pw;
+            if (!read_password_masked("tinydb > set a password for tdb: ", pw)) {
+                std::cerr << "Error: Master password setup aborted.\n";
+                return false;
+            }
+            if (pw.empty()) {
+                std::cerr << "Error: Password cannot be empty.\n";
+                continue;
+            }
+            auto created = auth::create_master_user(pw);
+            if (!created) {
+                std::cerr << "Error [" << error_code_to_string(created.error().code)
+                          << "]: " << created.error().message << "\n";
+                return false;
+            }
+            auto auth_res = session.authenticate(auth::kMasterUsername, pw);
+            if (!auth_res) {
+                std::cerr << "Error [" << error_code_to_string(auth_res.error().code)
+                          << "]: " << auth_res.error().message << "\n";
+                return false;
+            }
+            std::cout << "tinydb > password set\n";
+            return true;
+        }
+    }
+
+    if (cli_user.has_value() && cli_password.has_value()) {
+        auto auth_res = session.authenticate(*cli_user, *cli_password);
+        if (!auth_res) {
+            std::cerr << "Error [" << error_code_to_string(auth_res.error().code)
+                      << "]: " << auth_res.error().message << "\n";
+            return false;
+        }
+        return true;
+    }
+
+    if (cli_user.has_value()) {
+        constexpr int kMaxAttempts = 3;
+        for (int attempt = 0; attempt < kMaxAttempts; ++attempt) {
+            std::string pw;
+            if (!read_password_masked("password: ", pw)) {
+                return false;
+            }
+            auto auth_res = session.authenticate(*cli_user, pw);
+            if (auth_res) {
+                return true;
+            }
+            std::cerr << "Error [" << error_code_to_string(auth_res.error().code)
+                      << "]: " << auth_res.error().message << "\n";
+        }
+        std::cerr << "Authentication failed.\n";
+        return false;
+    }
+
+    return prompt_login_attempts(session);
+}
+
+std::vector<std::string> visible_tables_for_session(const Database& db, const Session& session)
+{
+    std::vector<std::string> tables = db.list_tables();
+    std::erase_if(tables, [&](const std::string& name) {
+        return !session.principal().can_access_table(name);
+    });
+    return tables;
+}
+
+bool check_table_scope(const Session& session, std::string_view table_name)
+{
+    if (auth::is_internal_table(table_name) || !session.principal().can_access_table(table_name)) {
+        std::cerr << "Error [PermissionDenied]: Permission denied for table '" << table_name
+                  << "'\n";
+        return false;
+    }
+    return true;
+}
+
+bool handle_dot_command(Database& db, Session& session, std::string_view raw_line)
 {
     std::istringstream iss{std::string(raw_line)};
     std::string cmd;
@@ -371,7 +546,7 @@ bool handle_dot_command(Database& db, std::string_view raw_line)
         return true;
     }
     if (cmd == ".tables") {
-        const auto tables = db.list_tables();
+        const auto tables = visible_tables_for_session(db, session);
         if (tables.empty()) {
             std::cout << "(no tables)\n";
         } else {
@@ -387,6 +562,9 @@ bool handle_dot_command(Database& db, std::string_view raw_line)
         std::string target;
         iss >> target;
         if (!target.empty()) {
+            if (!check_table_scope(session, target)) {
+                return true;
+            }
             auto schema = db.table_schema(target);
             if (!schema) {
                 std::cerr << "Error: Table '" << target << "' not found\n";
@@ -394,7 +572,7 @@ bool handle_dot_command(Database& db, std::string_view raw_line)
                 print_schema(*schema);
             }
         } else {
-            const auto tables = db.list_tables();
+            const auto tables = visible_tables_for_session(db, session);
             if (tables.empty()) {
                 std::cout << "(no tables)\n";
             }
@@ -407,7 +585,7 @@ bool handle_dot_command(Database& db, std::string_view raw_line)
         return true;
     }
     if (cmd == ".checkpoint") {
-        if (auto res = db.checkpoint(); !res) {
+        if (auto res = session.checkpoint(); !res) {
             std::cerr << "Error [" << error_code_to_string(res.error().code)
                       << "]: " << res.error().message << "\n";
         } else {
@@ -449,13 +627,18 @@ bool handle_dot_command(Database& db, std::string_view raw_line)
     return true;
 }
 
-std::string make_repl_prompt(const std::filesystem::path& db_path, bool in_transaction)
+std::string make_repl_prompt(const std::filesystem::path& db_path, std::string_view username,
+                             bool in_transaction)
 {
-    std::string name = db_path.filename().string();
+    std::string name = db_path.stem().string();
+    if (name.empty()) {
+        name = db_path.filename().string();
+    }
     if (name.empty()) {
         name = db_path.string();
     }
-    return "tinydb (" + name + (in_transaction ? ")* > " : ") > ");
+    return "tinydb (" + name + ", " + std::string(username) +
+           (in_transaction ? ")* > " : ") > ");
 }
 
 void remove_db_files(const std::filesystem::path& db_path)
@@ -479,20 +662,23 @@ void close_and_cleanup_if_empty(std::unique_ptr<Database>& db_ptr,
     }
 }
 
-bool handle_slash_command(std::unique_ptr<Database>& db_ptr, std::filesystem::path& db_path,
+bool handle_slash_command(std::unique_ptr<Database>& db_ptr,
+                          std::unique_ptr<Session>& session_ptr, std::filesystem::path& db_path,
                           std::string_view raw_line, std::vector<std::string>& history,
                           ReplOptions& opts, int run_depth = 0);
 
-bool run_sql_stream(std::unique_ptr<Database>& db_ptr, std::filesystem::path& db_path,
-                    std::istream& in, bool show_prompts, std::vector<std::string>& history,
-                    ReplOptions& opts, int run_depth)
+bool run_sql_stream(std::unique_ptr<Database>& db_ptr, std::unique_ptr<Session>& session_ptr,
+                    std::filesystem::path& db_path, std::istream& in, bool show_prompts,
+                    std::vector<std::string>& history, ReplOptions& opts, int run_depth)
 {
     std::string buffer;
     std::string line;
     while (true) {
         if (show_prompts) {
-            std::cout << (buffer.empty() ? make_repl_prompt(db_path, db_ptr->in_transaction())
-                                         : "   ...> ")
+            std::cout << (buffer.empty()
+                              ? make_repl_prompt(db_path, session_ptr->principal().username,
+                                                 session_ptr->in_transaction())
+                              : "   ...> ")
                       << std::flush;
         }
         if (!std::getline(in, line)) {
@@ -508,14 +694,15 @@ bool run_sql_stream(std::unique_ptr<Database>& db_ptr, std::filesystem::path& db
         }
 
         if (buffer.empty() && trimmed[0] == '.') {
-            if (!handle_dot_command(*db_ptr, trimmed)) {
+            if (!handle_dot_command(*db_ptr, *session_ptr, trimmed)) {
                 return false;
             }
             continue;
         }
 
         if (buffer.empty() && trimmed[0] == '/') {
-            if (!handle_slash_command(db_ptr, db_path, trimmed, history, opts, run_depth)) {
+            if (!handle_slash_command(db_ptr, session_ptr, db_path, trimmed, history, opts,
+                                      run_depth)) {
                 return false;
             }
             continue;
@@ -531,7 +718,7 @@ bool run_sql_stream(std::unique_ptr<Database>& db_ptr, std::filesystem::path& db
         }
 
         history.push_back(trim(buffer));
-        auto res = db_ptr->execute(buffer);
+        auto res = session_ptr->execute(buffer);
         buffer.clear();
         if (!res) {
             std::cerr << "Error [" << error_code_to_string(res.error().code)
@@ -543,11 +730,13 @@ bool run_sql_stream(std::unique_ptr<Database>& db_ptr, std::filesystem::path& db
     return true;
 }
 
-bool handle_slash_command(std::unique_ptr<Database>& db_ptr, std::filesystem::path& db_path,
+bool handle_slash_command(std::unique_ptr<Database>& db_ptr,
+                          std::unique_ptr<Session>& session_ptr, std::filesystem::path& db_path,
                           std::string_view raw_line, std::vector<std::string>& history,
                           ReplOptions& opts, int run_depth)
 {
     Database& db = *db_ptr;
+    Session& session = *session_ptr;
     std::istringstream iss{std::string(raw_line)};
     std::string cmd;
     iss >> cmd;
@@ -579,7 +768,7 @@ bool handle_slash_command(std::unique_ptr<Database>& db_ptr, std::filesystem::pa
             std::cerr << "Usage: /connect <path_to_db>\n";
             return true;
         }
-        if (db.in_transaction()) {
+        if (session.in_transaction()) {
             std::cerr << "Error: Active transaction in progress. COMMIT or ROLLBACK before "
                          "switching databases.\n";
             return true;
@@ -597,7 +786,9 @@ bool handle_slash_command(std::unique_ptr<Database>& db_ptr, std::filesystem::pa
         const auto cur_stats = db_ptr->stats();
         const bool cur_was_empty = (cur_stats.table_count == 0 && cur_stats.num_pages <= 1);
         const std::filesystem::path prev_path = db_path;
+        const AuthPrincipal prev_principal = session.principal();
 
+        session_ptr.reset();
         (void)db_ptr->checkpoint();
         db_ptr.reset();
         auto next_db = Database::open(next_path);
@@ -612,14 +803,138 @@ bool handle_slash_command(std::unique_ptr<Database>& db_ptr, std::filesystem::pa
                 return false;
             }
             db_ptr = std::move(*restore);
+            session_ptr = db_ptr->create_session();
+            session_ptr->set_principal(prev_principal);
             return true;
         }
         if (cur_was_empty) {
             remove_db_files(prev_path);
         }
         db_ptr = std::move(*next_db);
+        session_ptr = db_ptr->create_session();
         db_path = next_path;
+        if (prev_principal.role == UserRole::ParentSuperuser) {
+            session_ptr->set_principal(prev_principal);
+        } else {
+            std::cout << "Switched database; authenticate as tdb for '" << db_path.string()
+                      << "'.\n";
+            constexpr int kMaxAttempts = 3;
+            bool authenticated = false;
+            for (int attempt = 0; attempt < kMaxAttempts; ++attempt) {
+                std::string pw;
+                if (!read_password_masked("tdb password: ", pw)) {
+                    return false;
+                }
+                auto auth_res = session_ptr->authenticate(auth::kMasterUsername, pw);
+                if (auth_res) {
+                    authenticated = true;
+                    break;
+                }
+                std::cerr << "Error [" << error_code_to_string(auth_res.error().code)
+                          << "]: " << auth_res.error().message << "\n";
+            }
+            if (!authenticated) {
+                std::cerr << "Authentication failed.\n";
+                return false;
+            }
+        }
         std::cout << "Connected to " << db_path.string() << "\n";
+        return true;
+    }
+    if (cmd == "/savedb") {
+        std::string target;
+        std::getline(iss, target);
+        target = trim(target);
+        if (target.size() >= 2 &&
+            ((target.front() == '"' && target.back() == '"') ||
+             (target.front() == '\'' && target.back() == '\''))) {
+            target = target.substr(1, target.size() - 2);
+        }
+        if (target.empty()) {
+            std::cerr << "Usage: /savedb <name>\n";
+            return true;
+        }
+        if (session.in_transaction()) {
+            std::cerr << "Error: Active transaction in progress. COMMIT or ROLLBACK before "
+                         "saving/renaming the database.\n";
+            return true;
+        }
+
+        const bool is_temp_db = (db_path.filename() == "tinydb.db");
+        if (!is_temp_db) {
+            std::cout << "rename (y/n): " << std::flush;
+            std::string answer;
+            if (!std::getline(std::cin, answer)) {
+                return false;
+            }
+            answer = auth::to_lower_ascii(trim(answer));
+            if (answer != "y" && answer != "yes") {
+                std::cout << "Cancelled.\n";
+                return true;
+            }
+        }
+
+        std::filesystem::path target_path(target);
+        if (target_path.extension() != ".db") {
+            target_path += ".db";
+        }
+        if (!target_path.has_parent_path() && db_path.has_parent_path()) {
+            target_path = db_path.parent_path() / target_path;
+        }
+
+        std::error_code ec;
+        const auto cur_norm = std::filesystem::weakly_canonical(db_path, ec);
+        const auto next_norm = std::filesystem::weakly_canonical(target_path, ec);
+        if (!ec && cur_norm == next_norm) {
+            std::cout << "Database is already named '" << db_path.string() << "'.\n";
+            return true;
+        }
+        if (std::filesystem::exists(target_path, ec)) {
+            std::cerr << "Error: Target database '" << target_path.string()
+                      << "' already exists\n";
+            return true;
+        }
+
+        const AuthPrincipal prev_principal = session.principal();
+        const std::filesystem::path prev_path = db_path;
+        const std::filesystem::path prev_wal(prev_path.string() + ".wal");
+        const std::filesystem::path next_wal(target_path.string() + ".wal");
+
+        session_ptr.reset();
+        (void)db_ptr->checkpoint();
+        db_ptr.reset();
+
+        std::filesystem::rename(prev_path, target_path, ec);
+        if (ec) {
+            std::cerr << "Error: Failed to rename '" << prev_path.string() << "' to '"
+                      << target_path.string() << "': " << ec.message() << "\n";
+            auto restore = Database::open(prev_path);
+            if (!restore) {
+                std::cerr << "Fatal: Could not reopen '" << prev_path.string() << "'\n";
+                return false;
+            }
+            db_ptr = std::move(*restore);
+            session_ptr = db_ptr->create_session();
+            session_ptr->set_principal(prev_principal);
+            return true;
+        }
+
+        if (std::filesystem::exists(prev_wal, ec)) {
+            std::filesystem::rename(prev_wal, next_wal, ec);
+        }
+
+        auto reopened = Database::open(target_path);
+        if (!reopened) {
+            std::cerr << "Error [" << error_code_to_string(reopened.error().code)
+                      << "]: " << reopened.error().message << "\n";
+            return false;
+        }
+        db_ptr = std::move(*reopened);
+        session_ptr = db_ptr->create_session();
+        session_ptr->set_principal(prev_principal);
+        db_path = target_path;
+        std::cout << (is_temp_db ? "Saved database as '" : "Renamed database to '")
+                  << db_path.string() << "'.\n";
         return true;
     }
     if (cmd == "/history" || cmd == "/hist") {
@@ -647,6 +962,9 @@ bool handle_slash_command(std::unique_ptr<Database>& db_ptr, std::filesystem::pa
         iss >> target;
         if (target.empty()) {
             std::cerr << "Usage: /desc <table>\n";
+            return true;
+        }
+        if (!check_table_scope(session, target)) {
             return true;
         }
         auto schema = db.table_schema(target);
@@ -677,13 +995,16 @@ bool handle_slash_command(std::unique_ptr<Database>& db_ptr, std::filesystem::pa
         iss >> target;
         std::vector<std::string> tables;
         if (!target.empty()) {
+            if (!check_table_scope(session, target)) {
+                return true;
+            }
             if (!db.table_schema(target)) {
                 std::cerr << "Error: Table '" << target << "' not found\n";
                 return true;
             }
             tables.push_back(target);
         } else {
-            tables = db.list_tables();
+            tables = visible_tables_for_session(db, session);
         }
         std::vector<std::vector<std::string>> rows;
         for (const auto& tname : tables) {
@@ -720,7 +1041,8 @@ bool handle_slash_command(std::unique_ptr<Database>& db_ptr, std::filesystem::pa
             std::cerr << "Error: Could not open script file '" << file_path << "'\n";
             return true;
         }
-        return run_sql_stream(db_ptr, db_path, fin, false, history, opts, run_depth + 1);
+        return run_sql_stream(db_ptr, session_ptr, db_path, fin, false, history, opts,
+                              run_depth + 1);
     }
     if (cmd == "/explain") {
         std::string sql;
@@ -730,7 +1052,7 @@ bool handle_slash_command(std::unique_ptr<Database>& db_ptr, std::filesystem::pa
             std::cerr << "Usage: /explain <sql>\n";
             return true;
         }
-        auto plan = db.explain(sql);
+        auto plan = session.explain(sql);
         if (!plan) {
             std::cerr << "Error [" << error_code_to_string(plan.error().code)
                       << "]: " << plan.error().message << "\n";
@@ -744,13 +1066,16 @@ bool handle_slash_command(std::unique_ptr<Database>& db_ptr, std::filesystem::pa
         iss >> target;
         std::vector<std::string> tables;
         if (!target.empty()) {
+            if (!check_table_scope(session, target)) {
+                return true;
+            }
             if (!db.table_schema(target)) {
                 std::cerr << "Error: Table '" << target << "' not found\n";
                 return true;
             }
             tables.push_back(target);
         } else {
-            tables = db.list_tables();
+            tables = visible_tables_for_session(db, session);
         }
         if (tables.empty()) {
             std::cout << "(no tables)\n";
@@ -759,7 +1084,7 @@ bool handle_slash_command(std::unique_ptr<Database>& db_ptr, std::filesystem::pa
         std::vector<std::vector<std::string>> rows;
         rows.reserve(tables.size());
         for (const auto& tname : tables) {
-            auto res = db.execute("SELECT * FROM " + tname + ";");
+            auto res = session.execute("SELECT * FROM " + tname + ";");
             if (!res) {
                 std::cerr << "Error [" << error_code_to_string(res.error().code)
                           << "]: " << res.error().message << "\n";
@@ -838,6 +1163,10 @@ bool handle_slash_command(std::unique_ptr<Database>& db_ptr, std::filesystem::pa
         return true;
     }
     if (cmd == "/dump") {
+        if (!session.principal().is_privileged()) {
+            std::cerr << "Error [PermissionDenied]: /dump requires admin privileges\n";
+            return true;
+        }
         std::string arg1;
         std::string arg2;
         iss >> arg1 >> arg2;
@@ -891,7 +1220,7 @@ bool handle_slash_command(std::unique_ptr<Database>& db_ptr, std::filesystem::pa
                 dump_sql << "CREATE " << (idx.is_unique ? "UNIQUE " : "") << "INDEX " << idx.name
                          << " ON " << idx.table_name << " (" << idx.column_name << ");\n";
             }
-            auto res = db.execute("SELECT * FROM " + tname + ";");
+            auto res = session.execute("SELECT * FROM " + tname + ";");
             if (!res) {
                 std::cerr << "Error [" << error_code_to_string(res.error().code)
                           << "]: " << res.error().message << "\n";
@@ -931,7 +1260,7 @@ bool handle_slash_command(std::unique_ptr<Database>& db_ptr, std::filesystem::pa
             std::cerr << "Usage: /export <output.csv> <SELECT ...;>\n";
             return true;
         }
-        auto res = db.execute(sql);
+        auto res = session.execute(sql);
         if (!res) {
             std::cerr << "Error [" << error_code_to_string(res.error().code)
                       << "]: " << res.error().message << "\n";
@@ -959,6 +1288,230 @@ bool handle_slash_command(std::unique_ptr<Database>& db_ptr, std::filesystem::pa
             fout << '\n';
         }
         std::cout << "Exported " << res->rows.size() << " row(s) to " << out_path << "\n";
+        return true;
+    }
+    if (cmd == "/create-user") {
+        std::string username;
+        std::string password;
+        std::string role_str;
+        iss >> username >> password >> role_str;
+        std::string rest;
+        std::getline(iss, rest);
+        rest = trim(rest);
+
+        if (username.empty() || password.empty() || role_str.empty()) {
+            std::cerr << "Usage: /create-user <username> <password> <admin|editor|viewer> "
+                         "[{table1, table2, ...}]\n";
+            return true;
+        }
+
+        const auto role_opt = auth::parse_user_role(role_str);
+        if (!role_opt.has_value()) {
+            std::cerr << "Error [InvalidArgument]: Invalid role '" << role_str
+                      << "'. Must be admin, editor, or viewer.\n";
+            return true;
+        }
+
+        std::vector<std::string> allowed_tables;
+        if (!rest.empty()) {
+            if (*role_opt == UserRole::Admin) {
+                std::cerr << "Error [InvalidArgument]: Admin role cannot be restricted to "
+                             "specific tables\n";
+                return true;
+            }
+            if (rest.size() < 2 || rest.front() != '{' || rest.back() != '}') {
+                std::cerr << "Error [InvalidArgument]: Invalid table scope syntax. Expected "
+                             "{table1, table2, ...}\n";
+                return true;
+            }
+            const std::string inner = rest.substr(1, rest.size() - 2);
+            if (trim(inner).empty()) {
+                std::cerr << "Error [InvalidArgument]: Table scope list '{}' cannot be empty\n";
+                return true;
+            }
+            std::stringstream tss(inner);
+            std::string item;
+            while (std::getline(tss, item, ',')) {
+                std::string tbl = trim(item);
+                if (tbl.empty()) {
+                    std::cerr << "Error [InvalidArgument]: Empty table name in scope list\n";
+                    return true;
+                }
+                allowed_tables.push_back(std::move(tbl));
+            }
+        }
+
+        auto res = db.upsert_user(session, username, password, *role_opt, allowed_tables);
+        if (!res) {
+            std::cerr << "Error [" << error_code_to_string(res.error().code)
+                      << "]: " << res.error().message << "\n";
+            return true;
+        }
+        std::cout << "User '" << username << "' saved with role "
+                  << auth::role_to_string(*role_opt);
+        if (!allowed_tables.empty()) {
+            std::cout << " on {" << auth::serialize_allowed_tables(allowed_tables) << "}";
+        }
+        std::cout << ".\n";
+        return true;
+    }
+    if (cmd == "/user" || cmd == "/users") {
+        auto res = db.list_users(session);
+        if (!res) {
+            std::cerr << "Error [" << error_code_to_string(res.error().code)
+                      << "]: " << res.error().message << "\n";
+            return true;
+        }
+        if (res->empty()) {
+            std::cout << "(no database users)\n";
+            return true;
+        }
+        std::vector<std::vector<std::string>> rows;
+        rows.reserve(res->size());
+        for (const auto& u : *res) {
+            std::string tables_str = "(all)";
+            if (!u.allowed_tables.empty()) {
+                tables_str.clear();
+                for (std::size_t i = 0; i < u.allowed_tables.size(); ++i) {
+                    if (i > 0) tables_str += ", ";
+                    tables_str += u.allowed_tables[i];
+                }
+            }
+            rows.push_back(
+                {u.username, std::string(auth::role_to_string(u.role)), tables_str});
+        }
+        print_table({"username", "role", "allowed_tables"}, rows, {false, false, false});
+        return true;
+    }
+    if (cmd == "/switch-user") {
+        if (session.in_transaction()) {
+            std::cerr << "Error: Active transaction in progress. COMMIT or ROLLBACK before "
+                         "switching users.\n";
+            return true;
+        }
+        std::string username;
+        std::string password;
+        iss >> username >> password;
+        if (username.empty() || password.empty()) {
+            std::cerr << "Usage: /switch-user <username> <password>\n";
+            return true;
+        }
+        auto auth_res = session.authenticate(username, password);
+        if (!auth_res) {
+            std::cerr << "Error [" << error_code_to_string(auth_res.error().code)
+                      << "]: " << auth_res.error().message << "\n";
+            return true;
+        }
+        std::cout << "Switched to user '" << session.principal().username << "' ("
+                  << auth::role_to_string(session.principal().role) << ").\n";
+        return true;
+    }
+    if (cmd == "/alter-user") {
+        std::string username;
+        std::string password;
+        std::string attribute;
+        iss >> username >> password >> attribute;
+        std::string rest;
+        std::getline(iss, rest);
+        rest = trim(rest);
+
+        if (username.empty() || password.empty() || attribute.empty()) {
+            std::cerr << "Usage: /alter-user <user> <password> <username|role|password> "
+                         "<new_value>\n";
+            return true;
+        }
+
+        std::string attr_lower = auth::to_lower_ascii(attribute);
+        std::string new_value = rest;
+        std::string scope_rest;
+        std::vector<std::string> new_allowed_tables;
+
+        if (auth::parse_user_role(attr_lower).has_value()) {
+            new_value = attr_lower;
+            scope_rest = rest;
+            attr_lower = "role";
+        } else if (attr_lower == "role") {
+            if (rest.empty()) {
+                std::cerr << "Usage: /alter-user <user> <password> role "
+                             "<admin|editor|viewer> [{table1, ...}]\n";
+                return true;
+            }
+            std::istringstream rss(rest);
+            rss >> new_value;
+            std::getline(rss, scope_rest);
+            scope_rest = trim(scope_rest);
+        } else if (rest.empty()) {
+            std::cerr << "Usage: /alter-user <user> <password> <username|role|password> "
+                         "<new_value>\n";
+            return true;
+        }
+
+        if (attr_lower == "role" && !scope_rest.empty()) {
+            const auto role_opt = auth::parse_user_role(new_value);
+            if (!role_opt.has_value()) {
+                std::cerr << "Error [InvalidArgument]: Invalid role '" << new_value
+                          << "'. Must be admin, editor, or viewer.\n";
+                return true;
+            }
+            if (*role_opt == UserRole::Admin) {
+                std::cerr << "Error [InvalidArgument]: Admin role cannot be restricted to "
+                             "specific tables\n";
+                return true;
+            }
+            if (scope_rest.size() < 2 || scope_rest.front() != '{' ||
+                scope_rest.back() != '}') {
+                std::cerr << "Error [InvalidArgument]: Invalid table scope syntax. Expected "
+                             "{table1, table2, ...}\n";
+                return true;
+            }
+            const std::string inner = scope_rest.substr(1, scope_rest.size() - 2);
+            if (trim(inner).empty()) {
+                std::cerr << "Error [InvalidArgument]: Table scope list '{}' cannot be "
+                             "empty\n";
+                return true;
+            }
+            std::stringstream tss(inner);
+            std::string item;
+            while (std::getline(tss, item, ',')) {
+                std::string tbl = trim(item);
+                if (tbl.empty()) {
+                    std::cerr << "Error [InvalidArgument]: Empty table name in scope list\n";
+                    return true;
+                }
+                new_allowed_tables.push_back(std::move(tbl));
+            }
+        }
+
+        auto res = db.alter_user(session, username, password, attr_lower, new_value,
+                                 new_allowed_tables);
+        if (!res) {
+            std::cerr << "Error [" << error_code_to_string(res.error().code)
+                      << "]: " << res.error().message << "\n";
+            return true;
+        }
+        if (session.principal().username == username && attr_lower == "username") {
+            AuthPrincipal updated = session.principal();
+            updated.username = new_value;
+            session.set_principal(std::move(updated));
+        }
+        std::cout << "Updated " << attr_lower << " for user '" << username << "'.\n";
+        return true;
+    }
+    if (cmd == "/whoami") {
+        const auto& p = session.principal();
+        std::string tables_str = "(all)";
+        if (!p.allowed_tables.empty()) {
+            std::vector<std::string> sorted(p.allowed_tables.begin(), p.allowed_tables.end());
+            std::sort(sorted.begin(), sorted.end());
+            tables_str.clear();
+            for (std::size_t i = 0; i < sorted.size(); ++i) {
+                if (i > 0) tables_str += ", ";
+                tables_str += sorted[i];
+            }
+        }
+        std::cout << "username: " << p.username << "\n"
+                  << "role:     " << auth::role_to_string(p.role) << "\n"
+                  << "tables:   " << tables_str << "\n";
         return true;
     }
 
@@ -1264,6 +1817,8 @@ int main(int argc, char* argv[])
 {
     std::filesystem::path db_path = "tinydb.db";
     std::optional<std::string> exec_sql;
+    std::optional<std::string> cli_user;
+    std::optional<std::string> cli_password;
 
     for (int i = 1; i < argc; ++i) {
         const std::string_view arg = argv[i];
@@ -1281,6 +1836,22 @@ int main(int argc, char* argv[])
                 return 1;
             }
             db_path = argv[++i];
+            continue;
+        }
+        if (arg == "--user") {
+            if (i + 1 >= argc) {
+                std::cerr << "Error: --user requires a username argument\n";
+                return 1;
+            }
+            cli_user = argv[++i];
+            continue;
+        }
+        if (arg == "--password") {
+            if (i + 1 >= argc) {
+                std::cerr << "Error: --password requires a password argument\n";
+                return 1;
+            }
+            cli_password = argv[++i];
             continue;
         }
         if (arg == "--exec") {
@@ -1303,16 +1874,26 @@ int main(int argc, char* argv[])
         return 1;
     }
     std::unique_ptr<Database> db_ptr = std::move(*db_res);
+    std::unique_ptr<Session> session_ptr = db_ptr->create_session();
+
+    if (!perform_startup_auth(*session_ptr, cli_user, cli_password)) {
+        session_ptr.reset();
+        close_and_cleanup_if_empty(db_ptr, db_path);
+        return 1;
+    }
 
     // One-shot execution mode
     if (exec_sql.has_value()) {
-        auto res = db_ptr->execute(*exec_sql);
+        auto res = session_ptr->execute(*exec_sql);
         if (!res) {
             std::cerr << "Error [" << error_code_to_string(res.error().code)
                       << "]: " << res.error().message << "\n";
+            session_ptr.reset();
+            close_and_cleanup_if_empty(db_ptr, db_path);
             return 1;
         }
         print_query_result(*res);
+        session_ptr.reset();
         close_and_cleanup_if_empty(db_ptr, db_path);
         return 0;
     }
@@ -1327,7 +1908,9 @@ int main(int argc, char* argv[])
     if (is_interactive_tty()) {
 #if !defined(_WIN32)
         while (true) {
-            const std::string prompt = make_repl_prompt(db_path, db_ptr->in_transaction());
+            const std::string prompt =
+                make_repl_prompt(db_path, session_ptr->principal().username,
+                                 session_ptr->in_transaction());
             auto input = read_interactive_statement(prompt);
             if (!input.has_value()) {
                 break;
@@ -1337,19 +1920,19 @@ int main(int argc, char* argv[])
                 continue;
             }
             if (trimmed[0] == '.') {
-                if (!handle_dot_command(*db_ptr, trimmed)) {
+                if (!handle_dot_command(*db_ptr, *session_ptr, trimmed)) {
                     break;
                 }
                 continue;
             }
             if (trimmed[0] == '/') {
-                if (!handle_slash_command(db_ptr, db_path, trimmed, history, opts)) {
+                if (!handle_slash_command(db_ptr, session_ptr, db_path, trimmed, history, opts)) {
                     break;
                 }
                 continue;
             }
             history.push_back(trimmed);
-            auto res = db_ptr->execute(*input);
+            auto res = session_ptr->execute(*input);
             if (!res) {
                 std::cerr << "Error [" << error_code_to_string(res.error().code)
                           << "]: " << res.error().message << "\n";
@@ -1357,12 +1940,14 @@ int main(int argc, char* argv[])
                 print_query_result(*res, opts);
             }
         }
+        session_ptr.reset();
         close_and_cleanup_if_empty(db_ptr, db_path);
         return 0;
 #endif
     }
 
-    run_sql_stream(db_ptr, db_path, std::cin, true, history, opts, 0);
+    run_sql_stream(db_ptr, session_ptr, db_path, std::cin, true, history, opts, 0);
+    session_ptr.reset();
     close_and_cleanup_if_empty(db_ptr, db_path);
 
     return 0;

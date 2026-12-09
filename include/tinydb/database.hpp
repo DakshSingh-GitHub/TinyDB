@@ -10,6 +10,7 @@
 #include <string_view>
 #include <vector>
 
+#include "tinydb/common/auth.hpp"
 #include "tinydb/common/config.hpp"
 #include "tinydb/common/status.hpp"
 #include "tinydb/common/types.hpp"
@@ -39,7 +40,12 @@ public:
     Session(const Session&) = delete;
     Session& operator=(const Session&) = delete;
 
+    [[nodiscard]] Result<void> authenticate(std::string_view username, std::string_view password);
     [[nodiscard]] Result<QueryResult> execute(std::string_view sql);
+    [[nodiscard]] Result<std::string> explain(std::string_view sql) const;
+    [[nodiscard]] Result<void> checkpoint();
+    [[nodiscard]] const AuthPrincipal& principal() const noexcept { return principal_; }
+    void set_principal(AuthPrincipal principal) { principal_ = std::move(principal); }
     [[nodiscard]] bool in_transaction() const noexcept { return active_txn_ != nullptr; }
     [[nodiscard]] transaction::IsolationLevel isolation_level() const noexcept
     {
@@ -53,6 +59,7 @@ private:
     Database* db_{nullptr};
     transaction::Transaction* active_txn_{nullptr};
     transaction::IsolationLevel isolation_level_{transaction::IsolationLevel::READ_COMMITTED};
+    AuthPrincipal principal_{};
 };
 
 struct DatabaseStats {
@@ -97,6 +104,15 @@ public:
     [[nodiscard]] std::optional<TableInfo> table_schema(std::string_view table_name) const;
     [[nodiscard]] bool in_transaction() const noexcept { return active_txn_ != nullptr; }
 
+    [[nodiscard]] Result<void> upsert_user(const Session& actor, std::string_view username,
+                                           std::string_view password, UserRole role,
+                                           std::vector<std::string> allowed_tables = {});
+    [[nodiscard]] Result<void> alter_user(const Session& actor, std::string_view username,
+                                          std::string_view current_password,
+                                          std::string_view attribute, std::string_view new_value,
+                                          std::vector<std::string> new_allowed_tables = {});
+    [[nodiscard]] Result<std::vector<UserSummary>> list_users(const Session& actor) const;
+
     // Internal accessors for advanced diagnostics / crash-recovery testing.
     [[nodiscard]] storage::DiskManager* disk_manager() noexcept { return disk_manager_.get(); }
     [[nodiscard]] storage::BufferPool* buffer_pool() noexcept { return buffer_pool_.get(); }
@@ -114,6 +130,12 @@ private:
     Database() = default;
 
     [[nodiscard]] Result<QueryResult> execute_on_session(Session& session, std::string_view sql);
+    [[nodiscard]] Result<std::string> explain_on_session(const Session& session,
+                                                         std::string_view sql) const;
+    [[nodiscard]] Result<void> authenticate_session(Session& session, std::string_view username,
+                                                    std::string_view password);
+    [[nodiscard]] Result<void> ensure_users_table_locked();
+    [[nodiscard]] Result<QueryResult> execute_internal_locked(const query::Statement& stmt);
 
     std::unique_ptr<storage::DiskManager> disk_manager_;
     std::unique_ptr<transaction::WALManager> wal_manager_;

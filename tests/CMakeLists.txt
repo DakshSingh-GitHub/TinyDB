@@ -1,6 +1,7 @@
 include(GoogleTest)
 
 add_executable(tinydb_unit_tests
+    unit/auth_test.cpp
     unit/bplus_tree_test.cpp
     unit/buffer_pool_test.cpp
     unit/concurrency_mvcc_test.cpp
@@ -22,8 +23,14 @@ tinydb_enable_sanitizers(tinydb_unit_tests)
 gtest_discover_tests(tinydb_unit_tests)
 
 add_executable(tinydb_integration_tests
+    integration/auth_integration_test.cpp
     integration/mvcc_integration_test.cpp
     integration/sql_integration_test.cpp
+)
+
+target_compile_definitions(tinydb_integration_tests
+    PRIVATE
+        TINYDB_CLI_PATH="$<TARGET_FILE:tinydb>"
 )
 
 target_link_libraries(tinydb_integration_tests

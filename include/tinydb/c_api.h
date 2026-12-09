@@ -42,7 +42,8 @@ enum tinydb_error_code {
     TINYDB_ERR_TX_ABORTED = 8,
     TINYDB_ERR_DEADLOCK = 9,
     TINYDB_ERR_SERIALIZATION_FAILURE = 10,
-    TINYDB_ERR_INVALID_ARGUMENT = 11
+    TINYDB_ERR_INVALID_ARGUMENT = 11,
+    TINYDB_ERR_PERMISSION_DENIED = 12
 };
 
 typedef struct tinydb_handle tinydb_handle_t;
