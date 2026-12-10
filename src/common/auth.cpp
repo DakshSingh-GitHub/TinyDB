@@ -132,7 +132,33 @@ Result<void> create_master_user(std::string_view password)
 #endif
 
     const std::filesystem::path file_path = dir / "master.auth";
-    const std::string payload = std::string(kMasterUsername) + ":" + *hashed + "\n";
+    std::vector<std::string> preserved_lines;
+    {
+        std::ifstream in(file_path);
+        std::string existing_line;
+        while (std::getline(in, existing_line)) {
+            while (!existing_line.empty() &&
+                   (existing_line.back() == '\r' || existing_line.back() == '\n' ||
+                    existing_line.back() == ' ')) {
+                existing_line.pop_back();
+            }
+            if (existing_line.empty()) {
+                continue;
+            }
+            const std::size_t colon = existing_line.find(':');
+            if (colon != std::string::npos) {
+                const std::string_view uname(existing_line.data(), colon);
+                if (uname != kMasterUsername) {
+                    preserved_lines.push_back(std::move(existing_line));
+                }
+            }
+        }
+    }
+
+    std::string payload = std::string(kMasterUsername) + ":" + *hashed + "\n";
+    for (const auto& l : preserved_lines) {
+        payload += l + "\n";
+    }
 
 #if !defined(_WIN32)
     const int fd = ::open(file_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, S_IRUSR | S_IWUSR);
@@ -172,26 +198,185 @@ Result<bool> verify_master_user(std::string_view username, std::string_view pass
     if (username != kMasterUsername) {
         return false;
     }
+    auto auth_res = authenticate_parent_user(username, password);
+    if (!auth_res) {
+        return std::unexpected(auth_res.error());
+    }
+    return auth_res->has_value();
+}
+
+Result<void> upsert_parent_user(std::string_view username, std::string_view password, UserRole role)
+{
+    if (username.empty()) {
+        return make_error(ErrorCode::InvalidArgument, "Username cannot be empty");
+    }
+    for (const char c : username) {
+        if (std::isspace(static_cast<unsigned char>(c)) || c == ':') {
+            return make_error(ErrorCode::InvalidArgument,
+                              "Username cannot contain whitespace or ':'");
+        }
+    }
+    if (username == kMasterUsername) {
+        return make_error(ErrorCode::InvalidArgument,
+                          "Cannot overwrite parent superuser 'tdb' via .tdb-user");
+    }
+    if (password.empty()) {
+        return make_error(ErrorCode::InvalidArgument, "Password cannot be empty");
+    }
+    if (role != UserRole::Admin && role != UserRole::Editor && role != UserRole::Viewer) {
+        return make_error(ErrorCode::InvalidArgument,
+                          "Parent user role must be admin, editor, or viewer");
+    }
+    if (!master_user_exists()) {
+        return make_error(ErrorCode::IOError, "Master auth file does not exist");
+    }
+
+    auto hashed = crypto::hash_password(password);
+    if (!hashed) {
+        return std::unexpected(hashed.error());
+    }
+
+    const std::filesystem::path file_path = master_auth_path();
+    std::vector<std::string> lines;
+    bool replaced = false;
+    {
+        std::ifstream in(file_path);
+        if (!in) {
+            return make_error(ErrorCode::IOError,
+                              "Failed to read master auth file '" + file_path.string() + "'");
+        }
+        std::string line;
+        while (std::getline(in, line)) {
+            while (!line.empty() &&
+                   (line.back() == '\r' || line.back() == '\n' || line.back() == ' ')) {
+                line.pop_back();
+            }
+            if (line.empty()) {
+                continue;
+            }
+            const std::size_t colon = line.find(':');
+            const std::string_view uname =
+                (colon != std::string::npos) ? std::string_view(line.data(), colon)
+                                             : kMasterUsername;
+            if (uname == username) {
+                lines.push_back(std::string(username) + ":" + *hashed + ":" +
+                                std::string(role_to_string(role)));
+                replaced = true;
+            } else {
+                lines.push_back(std::move(line));
+            }
+        }
+    }
+    if (!replaced) {
+        lines.push_back(std::string(username) + ":" + *hashed + ":" +
+                        std::string(role_to_string(role)));
+    }
+
+    std::string payload;
+    for (const auto& l : lines) {
+        payload += l + "\n";
+    }
+
+#if !defined(_WIN32)
+    const int fd = ::open(file_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, S_IRUSR | S_IWUSR);
+    if (fd < 0) {
+        return make_error(ErrorCode::IOError,
+                          "Failed to open master auth file '" + file_path.string() + "'");
+    }
+    ::fchmod(fd, S_IRUSR | S_IWUSR);
+    std::size_t written = 0;
+    while (written < payload.size()) {
+        const ssize_t n = ::write(fd, payload.data() + written, payload.size() - written);
+        if (n <= 0) {
+            ::close(fd);
+            return make_error(ErrorCode::IOError,
+                              "Failed to write master auth file '" + file_path.string() + "'");
+        }
+        written += static_cast<std::size_t>(n);
+    }
+    ::close(fd);
+#else
+    std::ofstream out(file_path, std::ios::binary | std::ios::trunc);
+    if (!out) {
+        return make_error(ErrorCode::IOError,
+                          "Failed to open master auth file '" + file_path.string() + "'");
+    }
+    out.write(payload.data(), static_cast<std::streamsize>(payload.size()));
+    if (!out) {
+        return make_error(ErrorCode::IOError,
+                          "Failed to write master auth file '" + file_path.string() + "'");
+    }
+#endif
+    return {};
+}
+
+Result<std::optional<AuthPrincipal>> authenticate_parent_user(std::string_view username,
+                                                              std::string_view password)
+{
+    if (!master_user_exists()) {
+        return std::optional<AuthPrincipal>{};
+    }
+
     const std::filesystem::path file_path = master_auth_path();
     std::ifstream in(file_path);
     if (!in) {
         return make_error(ErrorCode::IOError,
                           "Failed to read master auth file '" + file_path.string() + "'");
     }
+
     std::string line;
-    if (!std::getline(in, line)) {
-        return make_error(ErrorCode::IOError, "Master auth file is empty");
-    }
-    while (!line.empty() && (line.back() == '\r' || line.back() == '\n' || line.back() == ' ')) {
-        line.pop_back();
+    bool any_line = false;
+    while (std::getline(in, line)) {
+        while (!line.empty() &&
+               (line.back() == '\r' || line.back() == '\n' || line.back() == ' ')) {
+            line.pop_back();
+        }
+        if (line.empty()) {
+            continue;
+        }
+        any_line = true;
+
+        std::string_view sv(line);
+        std::string_view entry_user = kMasterUsername;
+        std::string_view hash_sv = sv;
+        UserRole entry_role = UserRole::ParentSuperuser;
+
+        const std::size_t c1 = sv.find(':');
+        if (c1 != std::string_view::npos) {
+            entry_user = sv.substr(0, c1);
+            const std::string_view rest = sv.substr(c1 + 1);
+            const std::size_t c2 = rest.find(':');
+            if (c2 == std::string_view::npos) {
+                hash_sv = rest;
+                if (entry_user != kMasterUsername) {
+                    continue;
+                }
+            } else {
+                hash_sv = rest.substr(0, c2);
+                const auto parsed_role = parse_user_role(rest.substr(c2 + 1));
+                if (!parsed_role.has_value()) {
+                    continue;
+                }
+                entry_role = *parsed_role;
+            }
+        } else if (username != kMasterUsername) {
+            continue;
+        }
+
+        if (entry_user != username) {
+            continue;
+        }
+        if (!crypto::verify_password(password, hash_sv)) {
+            return std::optional<AuthPrincipal>{};
+        }
+        return std::optional<AuthPrincipal>{
+            AuthPrincipal{std::string(entry_user), entry_role, {}, true}};
     }
 
-    const std::string prefix = std::string(kMasterUsername) + ":";
-    std::string_view hash_sv = line;
-    if (hash_sv.rfind(prefix, 0) == 0) {
-        hash_sv.remove_prefix(prefix.size());
+    if (!any_line) {
+        return make_error(ErrorCode::IOError, "Master auth file is empty");
     }
-    return crypto::verify_password(password, hash_sv);
+    return std::optional<AuthPrincipal>{};
 }
 
 Result<void> authorize_statement(const AuthPrincipal& principal, const query::Statement& stmt)

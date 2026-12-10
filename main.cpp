@@ -301,6 +301,8 @@ void print_repl_help()
               << "  .schema [table]            Show DDL schema for one table or all tables\n"
               << "  .checkpoint                Flush dirty pages and checkpoint WAL (admin)\n"
               << "  .stats                     Display storage and buffer pool statistics\n"
+              << "  .tdb-user <u> <p> <role>   Create or update a global parent user (tdb only)\n"
+              << "  .tdb-switch <u> <p>        Switch to a global parent user\n"
               << "  .help                      Show this help message\n"
               << "  .exit / .quit              Exit TinyDB cleanly\n\n"
               << "Slash-commands:\n"
@@ -622,6 +624,74 @@ bool handle_dot_command(Database& db, Session& session, std::string_view raw_lin
             {false, true});
         return true;
     }
+    if (cmd == ".tdb-user") {
+        if (session.principal().role != UserRole::ParentSuperuser &&
+            session.principal().role != UserRole::System) {
+            std::cerr << "Error [PermissionDenied]: .tdb-user requires parent superuser (tdb) "
+                         "privileges\n";
+            return true;
+        }
+        std::string username;
+        std::string password;
+        std::string role_str;
+        iss >> username >> password >> role_str;
+        std::string extra;
+        std::getline(iss, extra);
+        extra = trim(extra);
+
+        if (username.empty() || password.empty() || role_str.empty()) {
+            std::cerr << "Usage: .tdb-user <username> <password> <admin|editor|viewer>\n";
+            return true;
+        }
+        if (!extra.empty()) {
+            std::cerr << "Error [InvalidArgument]: .tdb-user does not accept table scope "
+                         "parameters\n";
+            return true;
+        }
+        const auto role_opt = auth::parse_user_role(role_str);
+        if (!role_opt.has_value()) {
+            std::cerr << "Error [InvalidArgument]: Invalid role '" << role_str
+                      << "'. Must be admin, editor, or viewer.\n";
+            return true;
+        }
+        auto res = auth::upsert_parent_user(username, password, *role_opt);
+        if (!res) {
+            std::cerr << "Error [" << error_code_to_string(res.error().code)
+                      << "]: " << res.error().message << "\n";
+            return true;
+        }
+        std::cout << "Parent user '" << username << "' saved with role "
+                  << auth::role_to_string(*role_opt) << " (applies to all databases).\n";
+        return true;
+    }
+    if (cmd == ".tdb-switch") {
+        if (session.in_transaction()) {
+            std::cerr << "Error: Active transaction in progress. COMMIT or ROLLBACK before "
+                         "switching users.\n";
+            return true;
+        }
+        std::string username;
+        std::string password;
+        iss >> username >> password;
+        if (username.empty() || password.empty()) {
+            std::cerr << "Usage: .tdb-switch <username> <password>\n";
+            return true;
+        }
+        auto res = auth::authenticate_parent_user(username, password);
+        if (!res) {
+            std::cerr << "Error [" << error_code_to_string(res.error().code)
+                      << "]: " << res.error().message << "\n";
+            return true;
+        }
+        if (!res->has_value()) {
+            std::cerr << "Error [PermissionDenied]: Invalid parent username or password\n";
+            return true;
+        }
+        session.set_principal(std::move(**res));
+        std::cout << "Switched to parent user '" << session.principal().display_name() << "' ("
+                  << auth::role_to_string(session.principal().role) << ").\n";
+        return true;
+    }
 
     std::cerr << "Unknown dot-command: " << cmd << " (try .help)\n";
     return true;
@@ -676,7 +746,7 @@ bool run_sql_stream(std::unique_ptr<Database>& db_ptr, std::unique_ptr<Session>&
     while (true) {
         if (show_prompts) {
             std::cout << (buffer.empty()
-                              ? make_repl_prompt(db_path, session_ptr->principal().username,
+                              ? make_repl_prompt(db_path, session_ptr->principal().display_name(),
                                                  session_ptr->in_transaction())
                               : "   ...> ")
                       << std::flush;
@@ -813,25 +883,37 @@ bool handle_slash_command(std::unique_ptr<Database>& db_ptr,
         db_ptr = std::move(*next_db);
         session_ptr = db_ptr->create_session();
         db_path = next_path;
-        if (prev_principal.role == UserRole::ParentSuperuser) {
+        if (prev_principal.is_parent) {
             session_ptr->set_principal(prev_principal);
         } else {
-            std::cout << "Switched database; authenticate as tdb for '" << db_path.string()
-                      << "'.\n";
+            std::cout << "Switched database; authenticate as a parent user for '"
+                      << db_path.string() << "'.\n";
             constexpr int kMaxAttempts = 3;
             bool authenticated = false;
             for (int attempt = 0; attempt < kMaxAttempts; ++attempt) {
-                std::string pw;
-                if (!read_password_masked("tdb password: ", pw)) {
+                std::cout << "parent username: " << std::flush;
+                std::string uname;
+                if (!std::getline(std::cin, uname)) {
                     return false;
                 }
-                auto auth_res = session_ptr->authenticate(auth::kMasterUsername, pw);
-                if (auth_res) {
+                uname = trim(uname);
+
+                std::string pw;
+                if (!read_password_masked("password: ", pw)) {
+                    return false;
+                }
+                auto auth_res = auth::authenticate_parent_user(uname, pw);
+                if (!auth_res) {
+                    std::cerr << "Error [" << error_code_to_string(auth_res.error().code)
+                              << "]: " << auth_res.error().message << "\n";
+                    continue;
+                }
+                if (auth_res->has_value()) {
+                    session_ptr->set_principal(std::move(**auth_res));
                     authenticated = true;
                     break;
                 }
-                std::cerr << "Error [" << error_code_to_string(auth_res.error().code)
-                          << "]: " << auth_res.error().message << "\n";
+                std::cerr << "Error [PermissionDenied]: Invalid parent username or password\n";
             }
             if (!authenticated) {
                 std::cerr << "Authentication failed.\n";
@@ -1511,7 +1593,7 @@ bool handle_slash_command(std::unique_ptr<Database>& db_ptr,
         }
         print_table(
             {"username", "role", "allowed_tables"},
-            {{p.username, std::string(auth::role_to_string(p.role)), tables_str}},
+            {{p.display_name(), std::string(auth::role_to_string(p.role)), tables_str}},
             {false, false, false});
         return true;
     }
@@ -1910,7 +1992,7 @@ int main(int argc, char* argv[])
 #if !defined(_WIN32)
         while (true) {
             const std::string prompt =
-                make_repl_prompt(db_path, session_ptr->principal().username,
+                make_repl_prompt(db_path, session_ptr->principal().display_name(),
                                  session_ptr->in_transaction());
             auto input = read_interactive_statement(prompt);
             if (!input.has_value()) {

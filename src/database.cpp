@@ -465,16 +465,26 @@ Result<void> Database::authenticate_session(Session& session, std::string_view u
     }
 
     if (username == auth::kMasterUsername) {
-        auto ok = auth::verify_master_user(username, password);
-        if (!ok) {
-            return std::unexpected(ok.error());
+        auto parent_res = auth::authenticate_parent_user(username, password);
+        if (!parent_res) {
+            return std::unexpected(parent_res.error());
         }
-        if (!*ok) {
+        if (!parent_res->has_value()) {
             return make_error(ErrorCode::PermissionDenied, "Invalid username or password");
         }
-        session.principal_ =
-            AuthPrincipal{std::string(auth::kMasterUsername), UserRole::ParentSuperuser, {}};
+        session.principal_ = std::move(**parent_res);
         return {};
+    }
+
+    {
+        auto parent_res = auth::authenticate_parent_user(username, password);
+        if (!parent_res) {
+            return std::unexpected(parent_res.error());
+        }
+        if (parent_res->has_value()) {
+            session.principal_ = std::move(**parent_res);
+            return {};
+        }
     }
 
     std::lock_guard<std::mutex> lock(mutex_);

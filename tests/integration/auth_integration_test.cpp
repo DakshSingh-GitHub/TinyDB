@@ -250,6 +250,7 @@ TEST(AuthIntegration, CliFirstTimeSetupAndUserCommandsEndToEnd)
         fout << "/create-user ghost gpass viewer {missing_tbl}\n";
         fout << "/switch-user daksh2 daksh_new\n";
         fout << "/connect " << (env.root() / "other.db").string() << "\n";
+        fout << "tdb\n";
         fout << "master123\n";
         fout << "/whoami\n";
         fout << ".exit\n";
@@ -268,7 +269,7 @@ TEST(AuthIntegration, CliFirstTimeSetupAndUserCommandsEndToEnd)
 
     EXPECT_NE(output.find("set a password for tdb:"), std::string::npos);
     EXPECT_NE(output.find("tinydb > password set"), std::string::npos);
-    EXPECT_NE(output.find("tinydb (test, tdb) >"), std::string::npos);
+    EXPECT_NE(output.find("tinydb (test, tdb@tdb) >"), std::string::npos);
     EXPECT_NE(output.find("User 'daksh' saved with role viewer on {t1}."), std::string::npos);
     EXPECT_NE(output.find("Switched to user 'daksh' (viewer)."), std::string::npos);
     EXPECT_NE(output.find("tinydb (test, daksh) >"), std::string::npos);
@@ -283,7 +284,7 @@ TEST(AuthIntegration, CliFirstTimeSetupAndUserCommandsEndToEnd)
     EXPECT_NE(output.find("Switched to user 'daksh2' (editor)."), std::string::npos);
     EXPECT_NE(output.find("tinydb (test, daksh2) >"), std::string::npos);
     EXPECT_NE(output.find("Table does not exist: missing_tbl"), std::string::npos);
-    EXPECT_NE(output.find("tinydb (other, tdb) >"), std::string::npos);
+    EXPECT_NE(output.find("tinydb (other, tdb@tdb) >"), std::string::npos);
     EXPECT_NE(output.find("daksh"), std::string::npos);
     EXPECT_NE(output.find("parent_superuser"), std::string::npos);
     EXPECT_TRUE(auth::master_user_exists());
@@ -355,14 +356,90 @@ TEST(AuthIntegration, SaveDbCommandSavesTempAndPromptsRenameForOtherDb)
     const std::string output = buf.str();
 
     EXPECT_NE(output.find("Saved database as '"), std::string::npos);
-    EXPECT_NE(output.find("tinydb (mywork, tdb) >"), std::string::npos);
+    EXPECT_NE(output.find("tinydb (mywork, tdb@tdb) >"), std::string::npos);
     EXPECT_NE(output.find("rename (y/n): Cancelled."), std::string::npos);
     EXPECT_NE(output.find("Renamed database to '"), std::string::npos);
-    EXPECT_NE(output.find("tinydb (finalwork, tdb) >"), std::string::npos);
+    EXPECT_NE(output.find("tinydb (finalwork, tdb@tdb) >"), std::string::npos);
     EXPECT_NE(output.find("hello"), std::string::npos);
     EXPECT_FALSE(std::filesystem::exists(temp_db));
     EXPECT_FALSE(std::filesystem::exists(saved_db));
     EXPECT_TRUE(std::filesystem::exists(renamed_db));
+}
+
+TEST(AuthIntegration, ParentTdbUserAppliesAcrossAllDatabases)
+{
+    ScopedAuthAndDbDir env("tinydb_tdb_user_test");
+    const std::filesystem::path cli(TINYDB_CLI_PATH);
+    ASSERT_TRUE(std::filesystem::exists(cli));
+
+    const std::filesystem::path db1 = env.root() / "db1.db";
+    const std::filesystem::path db2 = env.root() / "db2.db";
+    const std::filesystem::path setup_script = env.root() / "tdb_user_setup.txt";
+    const std::filesystem::path setup_log = env.root() / "tdb_user_setup.log";
+    {
+        std::ofstream fout(setup_script);
+        fout << "master123\n";
+        fout << "CREATE TABLE items (id INT PRIMARY KEY, name VARCHAR);\n";
+        fout << "INSERT INTO items VALUES (1, 'alpha');\n";
+        fout << ".tdb-user gview gv123 viewer {items}\n";
+        fout << ".tdb-user gview gv123 viewer\n";
+        fout << ".tdb-user gedit ge123 editor\n";
+        fout << "/create-user dbadmin dapass admin\n";
+        fout << "/switch-user dbadmin dapass\n";
+        fout << ".tdb-user hacker hpass admin\n";
+        fout << ".tdb-switch gview gv123\n";
+        fout << "/connect " << db2.string() << "\n";
+        fout << "SELECT * FROM orders;\n";
+        fout << ".exit\n";
+    }
+    const std::string cmd1 = "\"" + cli.string() + "\" --db \"" + db1.string() + "\" < \"" +
+                             setup_script.string() + "\" > \"" + setup_log.string() + "\" 2>&1";
+    EXPECT_EQ(std::system(cmd1.c_str()), 0);
+
+    std::ifstream fin1(setup_log);
+    std::ostringstream buf1;
+    buf1 << fin1.rdbuf();
+    const std::string out1 = buf1.str();
+    EXPECT_NE(out1.find(".tdb-user does not accept table scope parameters"), std::string::npos);
+    EXPECT_NE(out1.find("Parent user 'gview' saved with role viewer (applies to all databases)."),
+              std::string::npos);
+    EXPECT_NE(out1.find("Parent user 'gedit' saved with role editor (applies to all databases)."),
+              std::string::npos);
+    EXPECT_NE(out1.find(".tdb-user requires parent superuser (tdb) privileges"), std::string::npos);
+    EXPECT_NE(out1.find("Switched to parent user 'gview@tdb' (viewer)."), std::string::npos);
+    EXPECT_NE(out1.find("tinydb (db1, gview@tdb) >"), std::string::npos);
+    EXPECT_NE(out1.find("tinydb (db2, gview@tdb) >"), std::string::npos);
+
+    // Initialize db2 with tdb
+    const std::string init_db2 = "\"" + cli.string() + "\" --db \"" + db2.string() +
+                                 "\" --user tdb --password master123 --exec "
+                                 "\"CREATE TABLE orders (id INT PRIMARY KEY, item VARCHAR); "
+                                 "INSERT INTO orders VALUES (1, 'book');\" > /dev/null 2>&1";
+    EXPECT_EQ(std::system(init_db2.c_str()), 0);
+
+    // gview can SELECT on both db1 and db2, but cannot INSERT
+    EXPECT_EQ(std::system(("\"" + cli.string() + "\" --db \"" + db1.string() +
+                           "\" --user gview --password gv123 --exec \"SELECT * FROM items;\" > /dev/null 2>&1")
+                              .c_str()),
+              0);
+    EXPECT_EQ(std::system(("\"" + cli.string() + "\" --db \"" + db2.string() +
+                           "\" --user gview --password gv123 --exec \"SELECT * FROM orders;\" > /dev/null 2>&1")
+                              .c_str()),
+              0);
+    EXPECT_NE(std::system(("\"" + cli.string() + "\" --db \"" + db2.string() +
+                           "\" --user gview --password gv123 --exec \"INSERT INTO orders VALUES (2, 'pen');\" > /dev/null 2>&1")
+                              .c_str()),
+              0);
+
+    // gedit can INSERT on db2, but cannot DROP TABLE
+    EXPECT_EQ(std::system(("\"" + cli.string() + "\" --db \"" + db2.string() +
+                           "\" --user gedit --password ge123 --exec \"INSERT INTO orders VALUES (2, 'pen');\" > /dev/null 2>&1")
+                              .c_str()),
+              0);
+    EXPECT_NE(std::system(("\"" + cli.string() + "\" --db \"" + db2.string() +
+                           "\" --user gedit --password ge123 --exec \"DROP TABLE orders;\" > /dev/null 2>&1")
+                              .c_str()),
+              0);
 }
 #endif
 

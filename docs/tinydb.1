@@ -93,6 +93,15 @@ Display storage and buffer pool statistics (\fBdb_path\fR, \fBpages\fR,
 \fBbuffer_evictions\fR, \fBdisk_pages_read\fR, \fBdisk_pages_written\fR,
 and \fBactive_transaction\fR).
 .TP
+.BR .tdb-user " \fIuser\fR \fIpass\fR <" admin | editor | viewer >
+Create or update a global parent-tier user in \fImaster.auth\fR that
+applies across all databases (requires \fBtdb\fR privileges; does not
+accept \fB{...}\fR table scoping).
+.TP
+.BI .tdb-switch " user pass"
+Switch the current session to a global parent-tier user (shown as
+\fIuser\fB@tdb\fR in the prompt).
+.TP
 .B .help
 Show the REPL dot-command summary.
 .TP

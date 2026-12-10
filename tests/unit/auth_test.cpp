@@ -112,6 +112,26 @@ TEST(CryptoAuthTest, MasterUserCreationPersistenceAndPermissions)
     ASSERT_TRUE(bad_user.has_value());
     EXPECT_FALSE(*bad_user);
 
+    // Upsert global parent-tier viewer and editor
+    ASSERT_TRUE(auth::upsert_parent_user("global_viewer", "gvpass", UserRole::Viewer).has_value());
+    ASSERT_TRUE(auth::upsert_parent_user("global_editor", "gepass", UserRole::Editor).has_value());
+    EXPECT_FALSE(auth::upsert_parent_user("tdb", "hacked", UserRole::Viewer).has_value());
+
+    auto gv = auth::authenticate_parent_user("global_viewer", "gvpass");
+    ASSERT_TRUE(gv.has_value() && gv->has_value());
+    EXPECT_EQ((*gv)->role, UserRole::Viewer);
+    EXPECT_TRUE((*gv)->allowed_tables.empty());
+
+    auto ge = auth::authenticate_parent_user("global_editor", "gepass");
+    ASSERT_TRUE(ge.has_value() && ge->has_value());
+    EXPECT_EQ((*ge)->role, UserRole::Editor);
+    EXPECT_TRUE((*ge)->allowed_tables.empty());
+
+    // Master tdb still authenticates after adding parent users
+    auto tdb_still_ok = auth::verify_master_user("tdb", "masterpass123");
+    ASSERT_TRUE(tdb_still_ok.has_value());
+    EXPECT_TRUE(*tdb_still_ok);
+
     ::unsetenv("TINYDB_AUTH_DIR");
 }
 

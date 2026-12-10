@@ -25,6 +25,12 @@ struct AuthPrincipal {
     std::string username{"system"};
     UserRole role{UserRole::System};
     std::unordered_set<std::string> allowed_tables; // Lowercase; empty means all tables.
+    bool is_parent{false};
+
+    [[nodiscard]] std::string display_name() const
+    {
+        return is_parent ? (username + "@tdb") : username;
+    }
 
     [[nodiscard]] bool is_privileged() const noexcept
     {
@@ -59,6 +65,10 @@ inline constexpr std::string_view kInternalTablePrefix = "__tinydb_";
 [[nodiscard]] Result<void> create_master_user(std::string_view password);
 [[nodiscard]] Result<bool> verify_master_user(std::string_view username,
                                               std::string_view password);
+[[nodiscard]] Result<void> upsert_parent_user(std::string_view username,
+                                              std::string_view password, UserRole role);
+[[nodiscard]] Result<std::optional<AuthPrincipal>> authenticate_parent_user(
+    std::string_view username, std::string_view password);
 
 [[nodiscard]] Result<void> authorize_statement(const AuthPrincipal& principal,
                                                const query::Statement& stmt);
