@@ -3,6 +3,7 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PREFIX="${TINYDB_PREFIX:-${REPO_ROOT}/dist}"
+BIN_DIR="${TINYDB_BIN_DIR:-${HOME}/.local/bin}"
 BUILD_DIR="${REPO_ROOT}/build"
 PURGE_AUTH=0
 ASSUME_YES=0
@@ -56,6 +57,8 @@ AUTH_DIR="${TINYDB_AUTH_DIR:-${HOME}/.tinydb}"
 
 echo "The following TinyDB installation artifacts will be removed:"
 echo "  - ${PREFIX}"
+echo "  - ${BIN_DIR}/tinydb (if linked)"
+echo "  - ${BIN_DIR}/tinydb-server (if linked)"
 echo "  - ${BUILD_DIR}"
 echo "  - ${REPO_ROOT}/tinydb-net/*/target"
 if [[ "${PURGE_AUTH}" -eq 1 ]]; then
@@ -78,6 +81,13 @@ if [[ -d "${PREFIX}" ]]; then
     rm -rf "${PREFIX}"
     echo "Removed ${PREFIX}"
 fi
+
+for cmd in tinydb tinydb-server; do
+    if [[ -L "${BIN_DIR}/${cmd}" ]]; then
+        rm -f "${BIN_DIR}/${cmd}"
+        echo "Removed symlink ${BIN_DIR}/${cmd}"
+    fi
+done
 
 if [[ -d "${BUILD_DIR}" ]]; then
     rm -rf "${BUILD_DIR}"

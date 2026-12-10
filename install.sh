@@ -3,6 +3,7 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PREFIX="${TINYDB_PREFIX:-${REPO_ROOT}/dist}"
+BIN_DIR="${TINYDB_BIN_DIR:-${HOME}/.local/bin}"
 BUILD_DIR="${REPO_ROOT}/build"
 RUN_TESTS=0
 
@@ -132,9 +133,9 @@ if [[ ! -f "${SERVER_JAR}" ]]; then
 fi
 
 echo "==> Installing standalone distribution to ${PREFIX}..."
+cmake --install "${BUILD_DIR}" --prefix "${PREFIX}" >/dev/null
 mkdir -p "${PREFIX}/bin" "${PREFIX}/lib"
 cp "${LIB_PATH}" "${PREFIX}/lib/${LIB_NAME}"
-cp "${BUILD_DIR}/tinydb" "${PREFIX}/bin/tinydb"
 chmod +x "${PREFIX}/bin/tinydb"
 cp "${SERVER_JAR}" "${PREFIX}/tinydb-server.jar"
 if [[ -f "${JDBC_JAR}" ]]; then
@@ -145,12 +146,32 @@ cat > "${PREFIX}/bin/tinydb-server" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 
-BIN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SOURCE="${BASH_SOURCE[0]}"
+while [[ -L "${SOURCE}" ]]; do
+    DIR="$(cd -P "$(dirname "${SOURCE}")" && pwd)"
+    SOURCE="$(readlink "${SOURCE}")"
+    [[ "${SOURCE}" != /* ]] && SOURCE="${DIR}/${SOURCE}"
+done
+BIN_DIR="$(cd -P "$(dirname "${SOURCE}")" && pwd)"
 DIST_DIR="$(cd "${BIN_DIR}/.." && pwd)"
 
 exec java --enable-native-access=ALL-UNNAMED -jar "${DIST_DIR}/tinydb-server.jar" "$@"
 EOF
 chmod +x "${PREFIX}/bin/tinydb-server"
+
+mkdir -p "${BIN_DIR}"
+ln -sf "${PREFIX}/bin/tinydb" "${BIN_DIR}/tinydb"
+ln -sf "${PREFIX}/bin/tinydb-server" "${BIN_DIR}/tinydb-server"
+
+PATH_HINT=""
+case ":${PATH}:" in
+    *":${BIN_DIR}:"*) ;;
+    *)
+        PATH_HINT="Note: ${BIN_DIR} is not in your PATH. Add this to ~/.zshrc (or ~/.bashrc) and restart your shell:
+  export PATH=\"${BIN_DIR}:\$PATH\"
+"
+        ;;
+esac
 
 cat <<EOF
 
@@ -161,10 +182,13 @@ Installed files in ${PREFIX}:
   ${PREFIX}/lib/${LIB_NAME}
   ${PREFIX}/bin/tinydb-server
   ${PREFIX}/bin/tinydb
+Linked commands in ${BIN_DIR}:
+  ${BIN_DIR}/tinydb
+  ${BIN_DIR}/tinydb-server
 
-Start the TinyDB TCP server:
-  ${PREFIX}/bin/tinydb-server --db mydb.db --host 0.0.0.0 --port 9090
+${PATH_HINT}Start the TinyDB TCP server:
+  tinydb-server --db mydb.db --host 0.0.0.0 --port 9090
 
 Start the TinyDB CLI:
-  ${PREFIX}/bin/tinydb --db mydb.db
+  tinydb --db mydb.db
 EOF
