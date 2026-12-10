@@ -2,11 +2,16 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+BUNDLE_JAR="${SCRIPT_DIR}/../tinydb-server.jar"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
-JAR_PATH="${REPO_ROOT}/tinydb-net/tinydb-server/target/tinydb-server-0.1.0-SNAPSHOT.jar"
+TARGET_JAR="${REPO_ROOT}/tinydb-net/tinydb-server/target/tinydb-server-0.1.0-SNAPSHOT.jar"
 
-if [[ ! -f "${JAR_PATH}" ]]; then
-  echo "Server JAR not found at ${JAR_PATH}. Run: mvn -f tinydb-net/pom.xml package" >&2
+if [[ -f "${BUNDLE_JAR}" ]]; then
+  JAR_PATH="${BUNDLE_JAR}"
+elif [[ -f "${TARGET_JAR}" ]]; then
+  JAR_PATH="${TARGET_JAR}"
+else
+  echo "Server JAR not found. Run ./install.sh from the repository root first." >&2
   exit 1
 fi
 

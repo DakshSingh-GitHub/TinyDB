@@ -1,0 +1,170 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PREFIX="${TINYDB_PREFIX:-${REPO_ROOT}/dist}"
+BUILD_DIR="${REPO_ROOT}/build"
+RUN_TESTS=0
+
+usage() {
+    cat <<EOF
+TinyDB + TinyDB-Net Installer
+
+Usage:
+  ./install.sh [options]
+
+Options:
+  --prefix <dir>   Install directory (default: ./dist)
+  --with-tests     Run CTest and Maven test suites after building
+  --help, -h       Show this help message
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --prefix)
+            if [[ $# -lt 2 ]]; then
+                echo "Error: --prefix requires a directory path" >&2
+                exit 1
+            fi
+            PREFIX="$2"
+            shift 2
+            ;;
+        --with-tests)
+            RUN_TESTS=1
+            shift
+            ;;
+        --help|-h)
+            usage
+            exit 0
+            ;;
+        *)
+            echo "Error: Unknown option '$1'" >&2
+            usage
+            exit 1
+            ;;
+    esac
+done
+
+require_cmd() {
+    local cmd="$1"
+    local hint="$2"
+    if ! command -v "${cmd}" >/dev/null 2>&1; then
+        echo "Error: '${cmd}' is required but was not found. ${hint}" >&2
+        exit 1
+    fi
+}
+
+echo "==> Checking prerequisites..."
+require_cmd cmake "Install CMake 3.24+."
+require_cmd java "Install Java 25+ (JDK)."
+require_cmd mvn "Install Apache Maven 3.9+."
+
+if ! command -v c++ >/dev/null 2>&1 && ! command -v g++ >/dev/null 2>&1 && ! command -v clang++ >/dev/null 2>&1; then
+    echo "Error: A C++23 compiler (c++, g++, or clang++) is required." >&2
+    exit 1
+fi
+
+JAVA_VER="$(java -version 2>&1 | head -n 1 | sed -E 's/.*"([0-9]+).*/\1/' || true)"
+if [[ -z "${JAVA_VER}" || ! "${JAVA_VER}" =~ ^[0-9]+$ || "${JAVA_VER}" -lt 25 ]]; then
+    echo "Error: Java 25 or newer is required (detected: ${JAVA_VER:-unknown})." >&2
+    exit 1
+fi
+
+CPU_COUNT=4
+if command -v nproc >/dev/null 2>&1; then
+    CPU_COUNT="$(nproc)"
+elif command -v sysctl >/dev/null 2>&1; then
+    CPU_COUNT="$(sysctl -n hw.ncpu 2>/dev/null || echo 4)"
+fi
+
+CMAKE_GENERATOR_ARGS=()
+if command -v ninja >/dev/null 2>&1; then
+    CMAKE_GENERATOR_ARGS=(-G Ninja)
+fi
+
+TESTING_FLAG="OFF"
+if [[ "${RUN_TESTS}" -eq 1 ]]; then
+    TESTING_FLAG="ON"
+fi
+
+echo "==> Building TinyDB native engine and CLI..."
+cmake -S "${REPO_ROOT}" -B "${BUILD_DIR}" \
+    ${CMAKE_GENERATOR_ARGS[@]+"${CMAKE_GENERATOR_ARGS[@]}"} \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DBUILD_TESTING="${TESTING_FLAG}" \
+    -DTINYDB_BUILD_BENCHMARKS=OFF \
+    -DTINYDB_BUILD_EXAMPLES=OFF
+
+if [[ "${RUN_TESTS}" -eq 1 ]]; then
+    cmake --build "${BUILD_DIR}" -j "${CPU_COUNT}"
+    echo "==> Running C++ tests..."
+    ctest --test-dir "${BUILD_DIR}" --output-on-failure
+else
+    cmake --build "${BUILD_DIR}" --target tinydb_shared tinydb -j "${CPU_COUNT}"
+fi
+
+OS_NAME="$(uname -s)"
+case "${OS_NAME}" in
+    Darwin) LIB_NAME="libtinydb.dylib" ;;
+    Linux)  LIB_NAME="libtinydb.so" ;;
+    *)      LIB_NAME="libtinydb.so" ;;
+esac
+
+LIB_PATH="${BUILD_DIR}/${LIB_NAME}"
+if [[ ! -f "${LIB_PATH}" ]]; then
+    echo "Error: Expected native library not found at ${LIB_PATH}" >&2
+    exit 1
+fi
+
+echo "==> Building tinydb-net Java service..."
+if [[ "${RUN_TESTS}" -eq 1 ]]; then
+    mvn -B -f "${REPO_ROOT}/tinydb-net/pom.xml" package
+else
+    mvn -B -f "${REPO_ROOT}/tinydb-net/pom.xml" -DskipTests package
+fi
+
+SERVER_JAR="${REPO_ROOT}/tinydb-net/tinydb-server/target/tinydb-server-0.1.0-SNAPSHOT.jar"
+JDBC_JAR="${REPO_ROOT}/tinydb-net/tinydb-jdbc/target/tinydb-jdbc-0.1.0-SNAPSHOT.jar"
+if [[ ! -f "${SERVER_JAR}" ]]; then
+    echo "Error: Shaded server JAR not found at ${SERVER_JAR}" >&2
+    exit 1
+fi
+
+echo "==> Installing standalone distribution to ${PREFIX}..."
+mkdir -p "${PREFIX}/bin" "${PREFIX}/lib"
+cp "${LIB_PATH}" "${PREFIX}/lib/${LIB_NAME}"
+cp "${BUILD_DIR}/tinydb" "${PREFIX}/bin/tinydb"
+chmod +x "${PREFIX}/bin/tinydb"
+cp "${SERVER_JAR}" "${PREFIX}/tinydb-server.jar"
+if [[ -f "${JDBC_JAR}" ]]; then
+    cp "${JDBC_JAR}" "${PREFIX}/tinydb-jdbc.jar"
+fi
+
+cat > "${PREFIX}/bin/tinydb-server" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+
+BIN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+DIST_DIR="$(cd "${BIN_DIR}/.." && pwd)"
+
+exec java --enable-native-access=ALL-UNNAMED -jar "${DIST_DIR}/tinydb-server.jar" "$@"
+EOF
+chmod +x "${PREFIX}/bin/tinydb-server"
+
+cat <<EOF
+
+Installation complete!
+
+Installed files in ${PREFIX}:
+  ${PREFIX}/tinydb-server.jar
+  ${PREFIX}/lib/${LIB_NAME}
+  ${PREFIX}/bin/tinydb-server
+  ${PREFIX}/bin/tinydb
+
+Start the TinyDB TCP server:
+  ${PREFIX}/bin/tinydb-server --db mydb.db --host 0.0.0.0 --port 9090
+
+Start the TinyDB CLI:
+  ${PREFIX}/bin/tinydb --db mydb.db
+EOF
