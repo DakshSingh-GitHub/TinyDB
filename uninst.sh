@@ -87,6 +87,10 @@ for cmd in tinydb tinydb-server; do
         rm -f "${BIN_DIR}/${cmd}"
         echo "Removed symlink ${BIN_DIR}/${cmd}"
     fi
+    if [[ -L "/usr/local/bin/${cmd}" && -w "/usr/local/bin" ]]; then
+        rm -f "/usr/local/bin/${cmd}"
+        echo "Removed symlink /usr/local/bin/${cmd}"
+    fi
 done
 
 if [[ -d "${BUILD_DIR}" ]]; then

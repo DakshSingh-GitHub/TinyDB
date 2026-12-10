@@ -163,15 +163,42 @@ mkdir -p "${BIN_DIR}"
 ln -sf "${PREFIX}/bin/tinydb" "${BIN_DIR}/tinydb"
 ln -sf "${PREFIX}/bin/tinydb-server" "${BIN_DIR}/tinydb-server"
 
+if [[ -d "/usr/local/bin" && -w "/usr/local/bin" && "${BIN_DIR}" != "/usr/local/bin" ]]; then
+    ln -sf "${PREFIX}/bin/tinydb" "/usr/local/bin/tinydb"
+    ln -sf "${PREFIX}/bin/tinydb-server" "/usr/local/bin/tinydb-server"
+fi
+
 PATH_HINT=""
-case ":${PATH}:" in
-    *":${BIN_DIR}:"*) ;;
-    *)
-        PATH_HINT="Note: ${BIN_DIR} is not in your PATH. Add this to ~/.zshrc (or ~/.bashrc) and restart your shell:
+if ! command -v tinydb >/dev/null 2>&1; then
+    SHELL_RC=""
+    case "${SHELL:-}" in
+        */zsh)  SHELL_RC="${HOME}/.zshrc" ;;
+        */bash) SHELL_RC="${HOME}/.bashrc" ;;
+        *)
+            if [[ -f "${HOME}/.zshrc" ]]; then
+                SHELL_RC="${HOME}/.zshrc"
+            elif [[ -f "${HOME}/.bashrc" ]]; then
+                SHELL_RC="${HOME}/.bashrc"
+            fi
+            ;;
+    esac
+    if [[ -n "${SHELL_RC}" ]]; then
+        if ! grep -qs "${BIN_DIR}" "${SHELL_RC}" 2>/dev/null; then
+            {
+                echo ""
+                echo "# Added by TinyDB installer"
+                echo "export PATH=\"${BIN_DIR}:\$PATH\""
+            } >> "${SHELL_RC}"
+        fi
+        PATH_HINT="Added ${BIN_DIR} to PATH in ${SHELL_RC}.
+Run 'source ${SHELL_RC}' (or open a new terminal) before running 'tinydb'.
+"
+    else
+        PATH_HINT="Note: ${BIN_DIR} is not in your PATH. Add this to your shell profile:
   export PATH=\"${BIN_DIR}:\$PATH\"
 "
-        ;;
-esac
+    fi
+fi
 
 cat <<EOF
 
