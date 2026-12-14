@@ -63,8 +63,12 @@ while [[ $# -gt 0 ]]; do
 done
 
 AUTH_DIR="${TINYDB_AUTH_DIR:-${HOME}/.tinydb}"
+PLIST_PATH="${HOME}/Library/LaunchAgents/io.tinydb.server.plist"
+SYSTEMD_UNIT="${HOME}/.config/systemd/user/tinydb-server.service"
+PID_FILE="${AUTH_DIR}/tinydb-server.pid"
 
 echo "The following TinyDB installation artifacts will be removed:"
+echo "  - Running TinyDBServer background service (if active)"
 echo "  - ${PREFIX}"
 echo "  - ${BIN_DIR}/tinydb (if linked)"
 echo "  - ${BIN_DIR}/tinydb-server (if linked)"
@@ -89,6 +93,34 @@ if [[ "${ASSUME_YES}" -ne 1 ]]; then
             exit 0
             ;;
     esac
+fi
+
+if [[ -f "${PLIST_PATH}" ]]; then
+    if command -v launchctl >/dev/null 2>&1; then
+        launchctl bootout "gui/$(id -u)/io.tinydb.server" >/dev/null 2>&1 || true
+    fi
+    rm -f "${PLIST_PATH}"
+    echo "Stopped and removed LaunchAgent ${PLIST_PATH}"
+fi
+
+if [[ -f "${SYSTEMD_UNIT}" ]]; then
+    if command -v systemctl >/dev/null 2>&1; then
+        systemctl --user disable --now tinydb-server.service >/dev/null 2>&1 || true
+    fi
+    rm -f "${SYSTEMD_UNIT}"
+    if command -v systemctl >/dev/null 2>&1; then
+        systemctl --user daemon-reload >/dev/null 2>&1 || true
+    fi
+    echo "Stopped and removed systemd user service ${SYSTEMD_UNIT}"
+fi
+
+if [[ -f "${PID_FILE}" ]]; then
+    OLD_PID="$(cat "${PID_FILE}" 2>/dev/null || true)"
+    if [[ -n "${OLD_PID}" && "${OLD_PID}" =~ ^[0-9]+$ ]] && kill -0 "${OLD_PID}" 2>/dev/null; then
+        kill "${OLD_PID}" 2>/dev/null || true
+        echo "Stopped TinyDBServer (PID ${OLD_PID})"
+    fi
+    rm -f "${PID_FILE}"
 fi
 
 if [[ -d "${PREFIX}" ]]; then
