@@ -16,6 +16,7 @@ Usage:
 
 Options:
   --prefix <dir>   Install directory (default: ./dist)
+  --bin-dir <dir>  Symlink directory (default: ~/.local/bin)
   --with-tests     Run CTest and Maven test suites after building
   --help, -h       Show this help message
 EOF
@@ -29,6 +30,14 @@ while [[ $# -gt 0 ]]; do
                 exit 1
             fi
             PREFIX="$2"
+            shift 2
+            ;;
+        --bin-dir)
+            if [[ $# -lt 2 ]]; then
+                echo "Error: --bin-dir requires a directory path" >&2
+                exit 1
+            fi
+            BIN_DIR="$2"
             shift 2
             ;;
         --with-tests)
@@ -132,10 +141,17 @@ if [[ ! -f "${SERVER_JAR}" ]]; then
     exit 1
 fi
 
+mkdir -p "${PREFIX}"
+PREFIX="$(cd "${PREFIX}" && pwd)"
+
 echo "==> Installing standalone distribution to ${PREFIX}..."
 cmake --install "${BUILD_DIR}" --prefix "${PREFIX}" >/dev/null
 mkdir -p "${PREFIX}/bin" "${PREFIX}/lib"
 cp "${LIB_PATH}" "${PREFIX}/lib/${LIB_NAME}"
+if [[ ! -f "${PREFIX}/bin/tinydb" ]]; then
+    echo "Error: Expected tinydb binary not found at ${PREFIX}/bin/tinydb" >&2
+    exit 1
+fi
 chmod +x "${PREFIX}/bin/tinydb"
 cp "${SERVER_JAR}" "${PREFIX}/tinydb-server.jar"
 if [[ -f "${JDBC_JAR}" ]]; then
@@ -159,46 +175,86 @@ exec java --enable-native-access=ALL-UNNAMED -jar "${DIST_DIR}/tinydb-server.jar
 EOF
 chmod +x "${PREFIX}/bin/tinydb-server"
 
-mkdir -p "${BIN_DIR}"
-ln -sf "${PREFIX}/bin/tinydb" "${BIN_DIR}/tinydb"
-ln -sf "${PREFIX}/bin/tinydb-server" "${BIN_DIR}/tinydb-server"
+LINKED_PATHS=()
+link_commands() {
+    local target_dir="$1"
+    ln -sf "${PREFIX}/bin/tinydb" "${target_dir}/tinydb"
+    ln -sf "${PREFIX}/bin/tinydb-server" "${target_dir}/tinydb-server"
+    LINKED_PATHS+=("${target_dir}/tinydb" "${target_dir}/tinydb-server")
+}
 
-if [[ -d "/usr/local/bin" && -w "/usr/local/bin" && "${BIN_DIR}" != "/usr/local/bin" ]]; then
-    ln -sf "${PREFIX}/bin/tinydb" "/usr/local/bin/tinydb"
-    ln -sf "${PREFIX}/bin/tinydb-server" "/usr/local/bin/tinydb-server"
-fi
+mkdir -p "${BIN_DIR}"
+BIN_DIR="$(cd "${BIN_DIR}" && pwd)"
+link_commands "${BIN_DIR}"
+
+for sys_bin in "/opt/homebrew/bin" "/usr/local/bin"; do
+    if [[ -d "${sys_bin}" && -w "${sys_bin}" && "${BIN_DIR}" != "${sys_bin}" ]]; then
+        link_commands "${sys_bin}"
+    fi
+done
+
+hash -r 2>/dev/null || true
 
 PATH_HINT=""
-if ! command -v tinydb >/dev/null 2>&1; then
+RESOLVED_TINYDB="$(command -v tinydb 2>/dev/null || true)"
+if [[ -z "${RESOLVED_TINYDB}" ]]; then
     SHELL_RC=""
     case "${SHELL:-}" in
-        */zsh)  SHELL_RC="${HOME}/.zshrc" ;;
-        */bash) SHELL_RC="${HOME}/.bashrc" ;;
+        */zsh)
+            SHELL_RC="${HOME}/.zshrc"
+            ;;
+        */bash)
+            if [[ "${OS_NAME}" == "Darwin" ]]; then
+                SHELL_RC="${HOME}/.bash_profile"
+            else
+                SHELL_RC="${HOME}/.bashrc"
+            fi
+            ;;
         *)
             if [[ -f "${HOME}/.zshrc" ]]; then
                 SHELL_RC="${HOME}/.zshrc"
+            elif [[ "${OS_NAME}" == "Darwin" && -f "${HOME}/.bash_profile" ]]; then
+                SHELL_RC="${HOME}/.bash_profile"
             elif [[ -f "${HOME}/.bashrc" ]]; then
                 SHELL_RC="${HOME}/.bashrc"
             fi
             ;;
     esac
     if [[ -n "${SHELL_RC}" ]]; then
-        if ! grep -qs "${BIN_DIR}" "${SHELL_RC}" 2>/dev/null; then
+        ALREADY_IN_RC=0
+        if [[ -f "${SHELL_RC}" ]]; then
+            if grep -v '^[[:space:]]*#' "${SHELL_RC}" 2>/dev/null | grep -Fq "${BIN_DIR}"; then
+                ALREADY_IN_RC=1
+            elif [[ "${BIN_DIR}" == "${HOME}/.local/bin" ]] && grep -v '^[[:space:]]*#' "${SHELL_RC}" 2>/dev/null | grep -Fq '$HOME/.local/bin'; then
+                ALREADY_IN_RC=1
+            fi
+        fi
+        if [[ "${ALREADY_IN_RC}" -eq 0 ]]; then
             {
                 echo ""
                 echo "# Added by TinyDB installer"
                 echo "export PATH=\"${BIN_DIR}:\$PATH\""
             } >> "${SHELL_RC}"
-        fi
-        PATH_HINT="Added ${BIN_DIR} to PATH in ${SHELL_RC}.
+            PATH_HINT="Added ${BIN_DIR} to PATH in ${SHELL_RC}.
 Run 'source ${SHELL_RC}' (or open a new terminal) before running 'tinydb'.
 "
+        else
+            PATH_HINT="${BIN_DIR} is configured in ${SHELL_RC}, but not in your current shell PATH.
+Run 'source ${SHELL_RC}' (or open a new terminal) before running 'tinydb'.
+"
+        fi
     else
         PATH_HINT="Note: ${BIN_DIR} is not in your PATH. Add this to your shell profile:
   export PATH=\"${BIN_DIR}:\$PATH\"
 "
     fi
 fi
+
+LINKED_SUMMARY=""
+for linked_path in "${LINKED_PATHS[@]}"; do
+    LINKED_SUMMARY="${LINKED_SUMMARY}  ${linked_path}
+"
+done
 
 cat <<EOF
 
@@ -209,10 +265,8 @@ Installed files in ${PREFIX}:
   ${PREFIX}/lib/${LIB_NAME}
   ${PREFIX}/bin/tinydb-server
   ${PREFIX}/bin/tinydb
-Linked commands in ${BIN_DIR}:
-  ${BIN_DIR}/tinydb
-  ${BIN_DIR}/tinydb-server
-
+Linked commands:
+${LINKED_SUMMARY}
 ${PATH_HINT}Start the TinyDB TCP server:
   tinydb-server --db mydb.db --host 0.0.0.0 --port 9090
 

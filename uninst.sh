@@ -17,6 +17,7 @@ Usage:
 
 Options:
   --prefix <dir>   Install directory to remove (default: ./dist)
+  --bin-dir <dir>  Symlink directory to clean (default: ~/.local/bin)
   --purge-auth     Also remove master auth directory (\$TINYDB_AUTH_DIR or ~/.tinydb)
   --yes, -y        Skip confirmation prompt
   --help, -h       Show this help message
@@ -31,6 +32,14 @@ while [[ $# -gt 0 ]]; do
                 exit 1
             fi
             PREFIX="$2"
+            shift 2
+            ;;
+        --bin-dir)
+            if [[ $# -lt 2 ]]; then
+                echo "Error: --bin-dir requires a directory path" >&2
+                exit 1
+            fi
+            BIN_DIR="$2"
             shift 2
             ;;
         --purge-auth)
@@ -59,6 +68,11 @@ echo "The following TinyDB installation artifacts will be removed:"
 echo "  - ${PREFIX}"
 echo "  - ${BIN_DIR}/tinydb (if linked)"
 echo "  - ${BIN_DIR}/tinydb-server (if linked)"
+for sys_bin in "/opt/homebrew/bin" "/usr/local/bin"; do
+    if [[ "${BIN_DIR}" != "${sys_bin}" && ( -L "${sys_bin}/tinydb" || -L "${sys_bin}/tinydb-server" ) ]]; then
+        echo "  - ${sys_bin}/tinydb{,-server} (if linked)"
+    fi
+done
 echo "  - ${BUILD_DIR}"
 echo "  - ${REPO_ROOT}/tinydb-net/*/target"
 if [[ "${PURGE_AUTH}" -eq 1 ]]; then
@@ -87,10 +101,12 @@ for cmd in tinydb tinydb-server; do
         rm -f "${BIN_DIR}/${cmd}"
         echo "Removed symlink ${BIN_DIR}/${cmd}"
     fi
-    if [[ -L "/usr/local/bin/${cmd}" && -w "/usr/local/bin" ]]; then
-        rm -f "/usr/local/bin/${cmd}"
-        echo "Removed symlink /usr/local/bin/${cmd}"
-    fi
+    for sys_bin in "/opt/homebrew/bin" "/usr/local/bin"; do
+        if [[ "${BIN_DIR}" != "${sys_bin}" && -L "${sys_bin}/${cmd}" && -w "${sys_bin}" ]]; then
+            rm -f "${sys_bin}/${cmd}"
+            echo "Removed symlink ${sys_bin}/${cmd}"
+        fi
+    done
 done
 
 if [[ -d "${BUILD_DIR}" ]]; then
