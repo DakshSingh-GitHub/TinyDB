@@ -1,0 +1,254 @@
+"use client";
+
+import React, { useEffect, useState } from "react";
+import Link from "next/link";
+import { ArrowLeft, Check, Copy, Database, RefreshCw, AlertCircle, CheckCircle2 } from "lucide-react";
+import { ThemeToggleButton } from "@/components/ThemeProvider";
+import {
+  buildApiHeaders,
+  loadSavedTarget,
+  parseTargetString,
+  saveTarget,
+} from "@/lib/client-api";
+
+function CommandBlock({ label, command }: { label: string; command: string }) {
+  const [copied, setCopied] = useState(false);
+
+  const handleCopy = async () => {
+    try {
+      await navigator.clipboard.writeText(command);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1500);
+    } catch {
+      // Clipboard not available.
+    }
+  };
+
+  return (
+    <div
+      style={{
+        border: "1px solid var(--border)",
+        borderRadius: "2px",
+        backgroundColor: "var(--bg-surface)",
+      }}
+    >
+      <div
+        className="flex items-center justify-between px-3 py-1.5"
+        style={{
+          backgroundColor: "var(--bg-menubar)",
+          borderBottom: "1px solid var(--border)",
+        }}
+      >
+        <span className="text-[12px] font-semibold">{label}</span>
+        <button type="button" onClick={() => void handleCopy()} className="tdb-btn h-[22px] px-2">
+          {copied ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
+          {copied ? "Copied" : "Copy"}
+        </button>
+      </div>
+      <pre className="m-0 overflow-x-auto p-3 font-mono text-[12px] leading-relaxed">
+        <code>{command}</code>
+      </pre>
+    </div>
+  );
+}
+
+export default function InstallPage() {
+  const [target, setTarget] = useState("127.0.0.1:9090");
+  const [testing, setTesting] = useState(false);
+  const [result, setResult] = useState<{
+    ok: boolean;
+    message: string;
+    elapsedMs?: number;
+  } | null>(null);
+
+  useEffect(() => {
+    setTarget(loadSavedTarget());
+  }, []);
+
+  const testConnection = async () => {
+    const parsed = parseTargetString(target);
+    if (!parsed) {
+      setResult({ ok: false, message: "Enter a valid host:port target (e.g. 127.0.0.1:9090)." });
+      return;
+    }
+    saveTarget(target);
+    setTesting(true);
+    setResult(null);
+    try {
+      const res = await fetch("/api/health", {
+        method: "GET",
+        headers: buildApiHeaders({ host: parsed.host, port: parsed.port }),
+        cache: "no-store",
+      });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        elapsedMs?: number;
+        error?: string;
+      };
+      if (data.ok) {
+        setResult({
+          ok: true,
+          message: `CONNECTED to ${parsed.host}:${parsed.port} (PONG received)`,
+          elapsedMs: data.elapsedMs,
+        });
+      } else {
+        setResult({
+          ok: false,
+          message: data.error || `OFFLINE — unable to reach ${parsed.host}:${parsed.port}`,
+          elapsedMs: data.elapsedMs,
+        });
+      }
+    } catch (err) {
+      setResult({
+        ok: false,
+        message: err instanceof Error ? err.message : "Connection test failed",
+      });
+    } finally {
+      setTesting(false);
+    }
+  };
+
+  return (
+    <div
+      className="flex h-full flex-col"
+      style={{ backgroundColor: "var(--bg-frame)", color: "var(--text-primary)" }}
+    >
+      {/* Top Header */}
+      <header
+        className="flex h-9 shrink-0 items-center justify-between px-3"
+        style={{
+          backgroundColor: "var(--bg-menubar)",
+          borderBottom: "1px solid var(--border)",
+        }}
+      >
+        <div className="flex items-center gap-2">
+          <Database className="h-4 w-4" />
+          <span className="text-[13px] font-semibold">Tdb Net</span>
+          <span className="font-mono text-[11px]" style={{ color: "var(--text-secondary)" }}>
+            /install — Server &amp; Port 9090 Tunnel Guide
+          </span>
+        </div>
+        <div className="flex items-center gap-2">
+          <Link href="/" className="tdb-btn no-underline">
+            <ArrowLeft className="h-3.5 w-3.5" />
+            Back to Login
+          </Link>
+          <ThemeToggleButton />
+        </div>
+      </header>
+
+      {/* Main Content */}
+      <main className="min-h-0 flex-1 overflow-auto p-5">
+        <div className="mx-auto max-w-[820px] space-y-5">
+          {/* Live Port 9090 Connection Tester */}
+          <section
+            className="p-4"
+            style={{
+              backgroundColor: "var(--bg-surface)",
+              border: "1px solid var(--border)",
+              borderRadius: "2px",
+            }}
+          >
+            <h1 className="m-0 text-[15px] font-semibold">Test :9090 Connection</h1>
+            <p className="mt-1 text-[12px]" style={{ color: "var(--text-secondary)" }}>
+              Verify that <code>tinydb-server</code> is reachable from this Tdb Net deployment
+              (either <code>127.0.0.1:9090</code> locally or your public TCP tunnel on Vercel).
+            </p>
+            <div className="mt-3 flex flex-wrap items-center gap-2">
+              <input
+                type="text"
+                value={target}
+                onChange={(e) => setTarget(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") void testConnection();
+                }}
+                placeholder="127.0.0.1:9090"
+                className="tdb-input min-w-[260px] flex-1 font-mono"
+              />
+              <button
+                type="button"
+                disabled={testing}
+                onClick={() => void testConnection()}
+                className="tdb-btn tdb-btn-primary h-[28px] px-3"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${testing ? "animate-spin" : ""}`} />
+                Test :9090 Connection
+              </button>
+            </div>
+            {result && (
+              <div
+                className="mt-3 flex items-center gap-2 p-2.5 font-mono text-[12px]"
+                style={{
+                  backgroundColor: result.ok ? "var(--status-ok-bg)" : "var(--status-err-bg)",
+                  border: `1px solid ${result.ok ? "var(--status-ok)" : "var(--status-err)"}`,
+                  color: result.ok ? "var(--status-ok-text)" : "var(--status-err-text)",
+                  borderRadius: "2px",
+                }}
+              >
+                {result.ok ? (
+                  <CheckCircle2 className="h-4 w-4 shrink-0" />
+                ) : (
+                  <AlertCircle className="h-4 w-4 shrink-0" />
+                )}
+                <span>
+                  {result.message}
+                  {result.elapsedMs !== undefined ? ` (${result.elapsedMs} ms)` : ""}
+                </span>
+              </div>
+            )}
+          </section>
+
+          {/* Step 1 */}
+          <section className="space-y-2">
+            <h2 className="m-0 text-[13px] font-semibold">
+              Step 1 — Build the Native TinyDB Engine (libtinydb)
+            </h2>
+            <CommandBlock
+              label="Build libtinydb shared library"
+              command={`cd /Users/dakshdts/Documents/Learning/TinyDB
+cmake --build cmake-build-debug -j`}
+            />
+          </section>
+
+          {/* Step 2 */}
+          <section className="space-y-2">
+            <h2 className="m-0 text-[13px] font-semibold">
+              Step 2 — Build &amp; Start tinydb-server on Port 9090
+            </h2>
+            <CommandBlock
+              label="Package and launch tinydb-server"
+              command={`mvn -f /Users/dakshdts/Documents/Learning/TinyDB/tinydb-net/pom.xml package -DskipTests
+/Users/dakshdts/Documents/Learning/TinyDB/tinydb-net/bin/tinydb-server.sh \\
+  --db ~/.tinydb/default.db \\
+  --host 127.0.0.1 \\
+  --port 9090`}
+            />
+          </section>
+
+          {/* Step 3 */}
+          <section className="space-y-2">
+            <h2 className="m-0 text-[13px] font-semibold">
+              Step 3 — Expose Port 9090 for a Vercel Deployment (TCP Tunnel)
+            </h2>
+            <p className="m-0 text-[12px]" style={{ color: "var(--text-secondary)" }}>
+              When Tdb Net is hosted on Vercel, its Node.js API routes connect to your local
+              TinyDB server over a public TCP tunnel. Start either <code>ngrok</code> or{" "}
+              <code>bore</code>, then paste the assigned <code>host:port</code> into the{" "}
+              <strong>Server Target</strong> field on the Login screen:
+            </p>
+            <CommandBlock
+              label="Option A — ngrok TCP tunnel"
+              command={`ngrok tcp 9090
+# Copy forwarding target, e.g.: 0.tcp.ngrok.io:14321`}
+            />
+            <CommandBlock
+              label="Option B — bore (open-source Rust TCP tunnel)"
+              command={`bore local 9090 --to bore.pub
+# Copy forwarding target, e.g.: bore.pub:41234`}
+            />
+          </section>
+        </div>
+      </main>
+    </div>
+  );
+}

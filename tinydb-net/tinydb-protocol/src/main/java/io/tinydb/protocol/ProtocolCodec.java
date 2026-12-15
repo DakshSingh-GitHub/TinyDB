@@ -30,9 +30,18 @@ public final class ProtocolCodec {
             }
             case ProtocolMessage.CheckpointRequest _ -> new Frame(OpCode.CHECKPOINT, EMPTY);
             case ProtocolMessage.CloseRequest _ -> new Frame(OpCode.CLOSE, EMPTY);
+            case ProtocolMessage.AuthRequest req -> encodeAuth(req);
+            case ProtocolMessage.ListFolderRequest req -> encodeSingleString(OpCode.LIST_FOLDER, req.folderPath());
+            case ProtocolMessage.OpenDbRequest req -> encodeOpenDb(req);
+            case ProtocolMessage.SaveAsRequest req -> encodeSingleString(OpCode.SAVE_AS, req.targetDbPath());
+            case ProtocolMessage.SchemaInfoRequest _ -> new Frame(OpCode.SCHEMA_INFO, EMPTY);
             case ProtocolMessage.PongResponse _ -> new Frame(OpCode.PONG, EMPTY);
             case ProtocolMessage.ResultSetResponse rs -> encodeResultSet(rs);
             case ProtocolMessage.UpdateOkResponse upd -> encodeUpdateOk(upd);
+            case ProtocolMessage.AuthOkResponse ok -> encodeSingleString(OpCode.AUTH_OK, ok.role());
+            case ProtocolMessage.FolderListResponse fl -> encodeFolderList(fl);
+            case ProtocolMessage.DbOpenedResponse opened -> encodeDbOpened(opened);
+            case ProtocolMessage.SchemaInfoResponse schema -> encodeSchemaInfo(schema);
             case ProtocolMessage.ErrorResponse err -> encodeError(err);
         };
     }
@@ -54,6 +63,14 @@ public final class ProtocolCodec {
                 requireEmptyPayload(payload, "CLOSE");
                 yield ProtocolMessage.CloseRequest.INSTANCE;
             }
+            case OpCode.AUTH -> decodeAuth(payload);
+            case OpCode.LIST_FOLDER -> new ProtocolMessage.ListFolderRequest(decodeSingleString(payload, "LIST_FOLDER"));
+            case OpCode.OPEN_DB -> decodeOpenDb(payload);
+            case OpCode.SAVE_AS -> new ProtocolMessage.SaveAsRequest(decodeSingleString(payload, "SAVE_AS"));
+            case OpCode.SCHEMA_INFO -> {
+                requireEmptyPayload(payload, "SCHEMA_INFO");
+                yield ProtocolMessage.SchemaInfoRequest.INSTANCE;
+            }
             default -> throw new ProtocolException(
                     "Unexpected request OpCode: 0x" + Integer.toHexString(Byte.toUnsignedInt(frame.opCode())));
         };
@@ -69,6 +86,10 @@ public final class ProtocolCodec {
             }
             case OpCode.RESULT_SET -> decodeResultSet(payload);
             case OpCode.UPDATE_OK -> decodeUpdateOk(payload);
+            case OpCode.AUTH_OK -> new ProtocolMessage.AuthOkResponse(decodeSingleString(payload, "AUTH_OK"));
+            case OpCode.FOLDER_LIST -> decodeFolderList(payload);
+            case OpCode.DB_OPENED -> decodeDbOpened(payload);
+            case OpCode.SCHEMA_INFO_RESPONSE -> decodeSchemaInfo(payload);
             case OpCode.ERROR -> decodeError(payload);
             default -> throw new ProtocolException(
                     "Unexpected response OpCode: 0x" + Integer.toHexString(Byte.toUnsignedInt(frame.opCode())));
@@ -190,6 +211,245 @@ public final class ProtocolCodec {
         String message = readString(buf);
         ensureFullyConsumed(buf, "ERROR");
         return new ProtocolMessage.ErrorResponse(errorCode, message);
+    }
+
+    private static Frame encodeSingleString(byte opCode, String value) throws ProtocolException {
+        byte[] bytes = value.getBytes(StandardCharsets.UTF_8);
+        int totalSize = 4 + bytes.length;
+        checkPayloadSize(totalSize);
+        ByteBuffer buf = ByteBuffer.allocate(totalSize);
+        buf.putInt(bytes.length);
+        buf.put(bytes);
+        return new Frame(opCode, buf.array());
+    }
+
+    private static String decodeSingleString(byte[] payload, String opName) throws ProtocolException {
+        ByteBuffer buf = ByteBuffer.wrap(payload);
+        String value = readString(buf);
+        ensureFullyConsumed(buf, opName);
+        return value;
+    }
+
+    private static Frame encodeAuth(ProtocolMessage.AuthRequest req) throws ProtocolException {
+        try {
+            ByteArrayOutputStream baos = new ByteArrayOutputStream(64);
+            DataOutputStream dos = new DataOutputStream(baos);
+            writeString(dos, req.username());
+            writeString(dos, req.password());
+            dos.flush();
+            byte[] bytes = baos.toByteArray();
+            checkPayloadSize(bytes.length);
+            return new Frame(OpCode.AUTH, bytes);
+        } catch (ProtocolException e) {
+            throw e;
+        } catch (IOException e) {
+            throw new ProtocolException("Failed to encode AUTH", e);
+        }
+    }
+
+    private static ProtocolMessage.AuthRequest decodeAuth(byte[] payload) throws ProtocolException {
+        ByteBuffer buf = ByteBuffer.wrap(payload);
+        String username = readString(buf);
+        String password = readString(buf);
+        ensureFullyConsumed(buf, "AUTH");
+        return new ProtocolMessage.AuthRequest(username, password);
+    }
+
+    private static Frame encodeOpenDb(ProtocolMessage.OpenDbRequest req) throws ProtocolException {
+        try {
+            ByteArrayOutputStream baos = new ByteArrayOutputStream(64);
+            DataOutputStream dos = new DataOutputStream(baos);
+            writeString(dos, req.dbPath());
+            dos.writeByte(req.createIfMissing() ? 1 : 0);
+            dos.flush();
+            byte[] bytes = baos.toByteArray();
+            checkPayloadSize(bytes.length);
+            return new Frame(OpCode.OPEN_DB, bytes);
+        } catch (ProtocolException e) {
+            throw e;
+        } catch (IOException e) {
+            throw new ProtocolException("Failed to encode OPEN_DB", e);
+        }
+    }
+
+    private static ProtocolMessage.OpenDbRequest decodeOpenDb(byte[] payload) throws ProtocolException {
+        ByteBuffer buf = ByteBuffer.wrap(payload);
+        String dbPath = readString(buf);
+        boolean createIfMissing = readByte(buf) != 0;
+        ensureFullyConsumed(buf, "OPEN_DB");
+        return new ProtocolMessage.OpenDbRequest(dbPath, createIfMissing);
+    }
+
+    private static Frame encodeFolderList(ProtocolMessage.FolderListResponse fl) throws ProtocolException {
+        try {
+            ByteArrayOutputStream baos = new ByteArrayOutputStream(256);
+            DataOutputStream dos = new DataOutputStream(baos);
+            writeString(dos, fl.resolvedFolder());
+            dos.writeInt(fl.files().size());
+            for (ProtocolMessage.DbFileEntry entry : fl.files()) {
+                writeString(dos, entry.name());
+                writeString(dos, entry.fullPath());
+                dos.writeLong(entry.sizeBytes());
+                dos.writeLong(entry.lastModifiedMs());
+            }
+            dos.flush();
+            byte[] bytes = baos.toByteArray();
+            checkPayloadSize(bytes.length);
+            return new Frame(OpCode.FOLDER_LIST, bytes);
+        } catch (ProtocolException e) {
+            throw e;
+        } catch (IOException e) {
+            throw new ProtocolException("Failed to encode FOLDER_LIST", e);
+        }
+    }
+
+    private static ProtocolMessage.FolderListResponse decodeFolderList(byte[] payload) throws ProtocolException {
+        ByteBuffer buf = ByteBuffer.wrap(payload);
+        String resolvedFolder = readString(buf);
+        int count = readNonNegativeInt(buf, "fileCount");
+        if (count > buf.remaining() / 24) {
+            throw new ProtocolException("Declared file count exceeds remaining payload: " + count);
+        }
+        List<ProtocolMessage.DbFileEntry> files = new ArrayList<>(count);
+        for (int i = 0; i < count; i++) {
+            String name = readString(buf);
+            String fullPath = readString(buf);
+            long sizeBytes = readLong(buf);
+            long lastModifiedMs = readLong(buf);
+            files.add(new ProtocolMessage.DbFileEntry(name, fullPath, sizeBytes, lastModifiedMs));
+        }
+        ensureFullyConsumed(buf, "FOLDER_LIST");
+        return new ProtocolMessage.FolderListResponse(resolvedFolder, files);
+    }
+
+    private static Frame encodeDbOpened(ProtocolMessage.DbOpenedResponse opened) throws ProtocolException {
+        try {
+            ByteArrayOutputStream baos = new ByteArrayOutputStream(64);
+            DataOutputStream dos = new DataOutputStream(baos);
+            writeString(dos, opened.activePath());
+            dos.writeByte(opened.isTemporary() ? 1 : 0);
+            dos.flush();
+            byte[] bytes = baos.toByteArray();
+            checkPayloadSize(bytes.length);
+            return new Frame(OpCode.DB_OPENED, bytes);
+        } catch (ProtocolException e) {
+            throw e;
+        } catch (IOException e) {
+            throw new ProtocolException("Failed to encode DB_OPENED", e);
+        }
+    }
+
+    private static ProtocolMessage.DbOpenedResponse decodeDbOpened(byte[] payload) throws ProtocolException {
+        ByteBuffer buf = ByteBuffer.wrap(payload);
+        String activePath = readString(buf);
+        boolean isTemporary = readByte(buf) != 0;
+        ensureFullyConsumed(buf, "DB_OPENED");
+        return new ProtocolMessage.DbOpenedResponse(activePath, isTemporary);
+    }
+
+    private static Frame encodeSchemaInfo(ProtocolMessage.SchemaInfoResponse schema) throws ProtocolException {
+        try {
+            ByteArrayOutputStream baos = new ByteArrayOutputStream(256);
+            DataOutputStream dos = new DataOutputStream(baos);
+            writeString(dos, schema.activePath());
+            dos.writeByte(schema.isTemporary() ? 1 : 0);
+            dos.writeLong(schema.sizeBytes());
+
+            dos.writeInt(schema.tables().size());
+            for (ProtocolMessage.TableSchema table : schema.tables()) {
+                writeString(dos, table.name());
+                dos.writeInt(table.columns().size());
+                for (ProtocolMessage.ColumnSchema col : table.columns()) {
+                    writeString(dos, col.name());
+                    dos.writeByte(col.type().tag());
+                    dos.writeByte(col.nullable() ? 1 : 0);
+                    dos.writeByte(col.primaryKey() ? 1 : 0);
+                    dos.writeByte(col.indexed() ? 1 : 0);
+                }
+            }
+
+            dos.writeInt(schema.indexes().size());
+            for (ProtocolMessage.IndexSchema idx : schema.indexes()) {
+                writeString(dos, idx.name());
+                writeString(dos, idx.tableName());
+                writeString(dos, idx.columnName());
+                dos.writeByte(idx.keyType().tag());
+                dos.writeByte(idx.unique() ? 1 : 0);
+            }
+
+            dos.writeInt(schema.views().size());
+            for (ProtocolMessage.ViewSchema view : schema.views()) {
+                writeString(dos, view.name());
+                writeString(dos, view.definition());
+            }
+
+            dos.flush();
+            byte[] bytes = baos.toByteArray();
+            checkPayloadSize(bytes.length);
+            return new Frame(OpCode.SCHEMA_INFO_RESPONSE, bytes);
+        } catch (ProtocolException e) {
+            throw e;
+        } catch (IOException e) {
+            throw new ProtocolException("Failed to encode SCHEMA_INFO_RESPONSE", e);
+        }
+    }
+
+    private static ProtocolMessage.SchemaInfoResponse decodeSchemaInfo(byte[] payload) throws ProtocolException {
+        ByteBuffer buf = ByteBuffer.wrap(payload);
+        String activePath = readString(buf);
+        boolean isTemporary = readByte(buf) != 0;
+        long sizeBytes = readLong(buf);
+
+        int tableCount = readNonNegativeInt(buf, "tableCount");
+        if (tableCount > buf.remaining() / 8) {
+            throw new ProtocolException("Declared table count exceeds remaining payload: " + tableCount);
+        }
+        List<ProtocolMessage.TableSchema> tables = new ArrayList<>(tableCount);
+        for (int t = 0; t < tableCount; t++) {
+            String tName = readString(buf);
+            int colCount = readNonNegativeInt(buf, "colCount");
+            if (colCount > buf.remaining() / 8) {
+                throw new ProtocolException("Declared column count exceeds remaining payload: " + colCount);
+            }
+            List<ProtocolMessage.ColumnSchema> cols = new ArrayList<>(colCount);
+            for (int c = 0; c < colCount; c++) {
+                String cName = readString(buf);
+                DataType type = DataType.fromTag(readByte(buf));
+                boolean nullable = readByte(buf) != 0;
+                boolean primaryKey = readByte(buf) != 0;
+                boolean indexed = readByte(buf) != 0;
+                cols.add(new ProtocolMessage.ColumnSchema(cName, type, nullable, primaryKey, indexed));
+            }
+            tables.add(new ProtocolMessage.TableSchema(tName, cols));
+        }
+
+        int indexCount = readNonNegativeInt(buf, "indexCount");
+        if (indexCount > buf.remaining() / 14) {
+            throw new ProtocolException("Declared index count exceeds remaining payload: " + indexCount);
+        }
+        List<ProtocolMessage.IndexSchema> indexes = new ArrayList<>(indexCount);
+        for (int i = 0; i < indexCount; i++) {
+            String iName = readString(buf);
+            String tName = readString(buf);
+            String cName = readString(buf);
+            DataType keyType = DataType.fromTag(readByte(buf));
+            boolean unique = readByte(buf) != 0;
+            indexes.add(new ProtocolMessage.IndexSchema(iName, tName, cName, keyType, unique));
+        }
+
+        int viewCount = readNonNegativeInt(buf, "viewCount");
+        if (viewCount > buf.remaining() / 8) {
+            throw new ProtocolException("Declared view count exceeds remaining payload: " + viewCount);
+        }
+        List<ProtocolMessage.ViewSchema> views = new ArrayList<>(viewCount);
+        for (int v = 0; v < viewCount; v++) {
+            String vName = readString(buf);
+            String def = readString(buf);
+            views.add(new ProtocolMessage.ViewSchema(vName, def));
+        }
+
+        ensureFullyConsumed(buf, "SCHEMA_INFO_RESPONSE");
+        return new ProtocolMessage.SchemaInfoResponse(activePath, isTemporary, sizeBytes, tables, indexes, views);
     }
 
     private static void writeString(DataOutputStream dos, String value) throws IOException {

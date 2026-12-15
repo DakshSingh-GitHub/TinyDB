@@ -10,11 +10,13 @@ public sealed interface ProtocolMessage permits
         ProtocolMessage.Request, ProtocolMessage.Response {
 
     sealed interface Request extends ProtocolMessage permits
-            PingRequest, QueryRequest, CheckpointRequest, CloseRequest {
+            PingRequest, QueryRequest, CheckpointRequest, CloseRequest,
+            AuthRequest, ListFolderRequest, OpenDbRequest, SaveAsRequest, SchemaInfoRequest {
     }
 
     sealed interface Response extends ProtocolMessage permits
-            PongResponse, ResultSetResponse, UpdateOkResponse, ErrorResponse {
+            PongResponse, ResultSetResponse, UpdateOkResponse, ErrorResponse,
+            AuthOkResponse, FolderListResponse, DbOpenedResponse, SchemaInfoResponse {
     }
 
     record PingRequest() implements Request {
@@ -67,6 +69,136 @@ public sealed interface ProtocolMessage permits
     ) implements Response {
         public ErrorResponse {
             message = Objects.requireNonNullElse(message, "");
+        }
+    }
+
+    record AuthRequest(String username, String password) implements Request {
+        public AuthRequest {
+            Objects.requireNonNull(username, "username must not be null");
+            Objects.requireNonNull(password, "password must not be null");
+        }
+    }
+
+    record ListFolderRequest(String folderPath) implements Request {
+        public ListFolderRequest {
+            folderPath = Objects.requireNonNullElse(folderPath, "");
+        }
+    }
+
+    record OpenDbRequest(String dbPath, boolean createIfMissing) implements Request {
+        public OpenDbRequest {
+            dbPath = Objects.requireNonNullElse(dbPath, "");
+        }
+    }
+
+    record SaveAsRequest(String targetDbPath) implements Request {
+        public SaveAsRequest {
+            Objects.requireNonNull(targetDbPath, "targetDbPath must not be null");
+        }
+    }
+
+    record SchemaInfoRequest() implements Request {
+        public static final SchemaInfoRequest INSTANCE = new SchemaInfoRequest();
+    }
+
+    record AuthOkResponse(String role) implements Response {
+        public AuthOkResponse {
+            role = Objects.requireNonNullElse(role, "");
+        }
+    }
+
+    record DbFileEntry(
+            String name,
+            String fullPath,
+            long sizeBytes,
+            long lastModifiedMs
+    ) {
+        public DbFileEntry {
+            Objects.requireNonNull(name, "name must not be null");
+            Objects.requireNonNull(fullPath, "fullPath must not be null");
+        }
+    }
+
+    record FolderListResponse(
+            String resolvedFolder,
+            List<DbFileEntry> files
+    ) implements Response {
+        public FolderListResponse {
+            resolvedFolder = Objects.requireNonNullElse(resolvedFolder, "");
+            files = List.copyOf(files);
+        }
+    }
+
+    record DbOpenedResponse(
+            String activePath,
+            boolean isTemporary
+    ) implements Response {
+        public DbOpenedResponse {
+            activePath = Objects.requireNonNullElse(activePath, "");
+        }
+    }
+
+    record ColumnSchema(
+            String name,
+            DataType type,
+            boolean nullable,
+            boolean primaryKey,
+            boolean indexed
+    ) {
+        public ColumnSchema {
+            Objects.requireNonNull(name, "name must not be null");
+            Objects.requireNonNull(type, "type must not be null");
+        }
+    }
+
+    record TableSchema(
+            String name,
+            List<ColumnSchema> columns
+    ) {
+        public TableSchema {
+            Objects.requireNonNull(name, "name must not be null");
+            columns = List.copyOf(columns);
+        }
+    }
+
+    record IndexSchema(
+            String name,
+            String tableName,
+            String columnName,
+            DataType keyType,
+            boolean unique
+    ) {
+        public IndexSchema {
+            Objects.requireNonNull(name, "name must not be null");
+            Objects.requireNonNull(tableName, "tableName must not be null");
+            Objects.requireNonNull(columnName, "columnName must not be null");
+            Objects.requireNonNull(keyType, "keyType must not be null");
+        }
+    }
+
+    record ViewSchema(
+            String name,
+            String definition
+    ) {
+        public ViewSchema {
+            Objects.requireNonNull(name, "name must not be null");
+            definition = Objects.requireNonNullElse(definition, "");
+        }
+    }
+
+    record SchemaInfoResponse(
+            String activePath,
+            boolean isTemporary,
+            long sizeBytes,
+            List<TableSchema> tables,
+            List<IndexSchema> indexes,
+            List<ViewSchema> views
+    ) implements Response {
+        public SchemaInfoResponse {
+            activePath = Objects.requireNonNullElse(activePath, "");
+            tables = List.copyOf(tables);
+            indexes = List.copyOf(indexes);
+            views = List.copyOf(views);
         }
     }
 }

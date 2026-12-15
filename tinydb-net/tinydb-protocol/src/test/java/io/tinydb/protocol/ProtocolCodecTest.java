@@ -21,7 +21,12 @@ class ProtocolCodecTest {
                 ProtocolMessage.PingRequest.INSTANCE,
                 new ProtocolMessage.QueryRequest("SELECT * FROM users WHERE name = '日本語'"),
                 ProtocolMessage.CheckpointRequest.INSTANCE,
-                ProtocolMessage.CloseRequest.INSTANCE
+                ProtocolMessage.CloseRequest.INSTANCE,
+                new ProtocolMessage.AuthRequest("tdb", "secret123"),
+                new ProtocolMessage.ListFolderRequest("/tmp/dbs"),
+                new ProtocolMessage.OpenDbRequest("/tmp/dbs/app.db", true),
+                new ProtocolMessage.SaveAsRequest("/tmp/dbs/saved.db"),
+                ProtocolMessage.SchemaInfoRequest.INSTANCE
         );
 
         for (ProtocolMessage.Request req : requests) {
@@ -56,6 +61,26 @@ class ProtocolCodecTest {
                 ProtocolMessage.PongResponse.INSTANCE,
                 rs,
                 new ProtocolMessage.UpdateOkResponse(7L, "Inserted 7 row(s)", 0.42),
+                new ProtocolMessage.AuthOkResponse("parent_superuser"),
+                new ProtocolMessage.FolderListResponse(
+                        "/tmp/dbs",
+                        List.of(new ProtocolMessage.DbFileEntry("app.db", "/tmp/dbs/app.db", 4096L, 1700000000000L))
+                ),
+                new ProtocolMessage.DbOpenedResponse("/tmp/dbs/app.db", false),
+                new ProtocolMessage.SchemaInfoResponse(
+                        "/tmp/dbs/app.db",
+                        true,
+                        8192L,
+                        List.of(new ProtocolMessage.TableSchema(
+                                "users",
+                                List.of(
+                                        new ProtocolMessage.ColumnSchema("id", DataType.INT64, false, true, true),
+                                        new ProtocolMessage.ColumnSchema("name", DataType.VARCHAR, true, false, false)
+                                )
+                        )),
+                        List.of(new ProtocolMessage.IndexSchema("idx_users_id", "users", "id", DataType.INT64, true)),
+                        List.of(new ProtocolMessage.ViewSchema("active_users", "SELECT * FROM users"))
+                ),
                 new ProtocolMessage.ErrorResponse(ErrorCodes.DUPLICATE_KEY, "Duplicate key on pk")
         );
 

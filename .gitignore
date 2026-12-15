@@ -25,3 +25,5 @@ tinydb-net/**/build/
 tinydb-studio/node_modules/
 tinydb-studio/.next/
 tinydb-studio/out/
+
+tdb-net/node_modules

@@ -145,6 +145,15 @@ TINYDB_API uint8_t tinydb_session_in_transaction(tinydb_session_t* session);
  */
 TINYDB_API void tinydb_session_close(tinydb_session_t* session);
 
+/*
+ * Serializes the database catalog schema (tables, columns, indexes, views) as a JSON string.
+ * Returns 0 on success and allocates a UTF-8 JSON string in *out_json (caller frees with
+ * tinydb_free_string). Returns non-zero on failure with optional *out_err.
+ */
+TINYDB_API int32_t tinydb_schema_json(tinydb_handle_t* handle,
+                                      char** out_json,
+                                      char** out_err);
+
 #ifdef __cplusplus
 }
 #endif

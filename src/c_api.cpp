@@ -475,4 +475,150 @@ void tinydb_session_close(tinydb_session_t* session)
     }
 }
 
+namespace {
+
+void append_json_string(std::string& out, std::string_view sv)
+{
+    out.push_back('"');
+    for (const char c : sv) {
+        switch (c) {
+        case '"':
+            out += "\\\"";
+            break;
+        case '\\':
+            out += "\\\\";
+            break;
+        case '\b':
+            out += "\\b";
+            break;
+        case '\f':
+            out += "\\f";
+            break;
+        case '\n':
+            out += "\\n";
+            break;
+        case '\r':
+            out += "\\r";
+            break;
+        case '\t':
+            out += "\\t";
+            break;
+        default:
+            if (static_cast<unsigned char>(c) < 0x20u) {
+                static constexpr char kHex[] = "0123456789abcdef";
+                out += "\\u00";
+                out.push_back(kHex[(static_cast<unsigned char>(c) >> 4) & 0x0fu]);
+                out.push_back(kHex[static_cast<unsigned char>(c) & 0x0fu]);
+            } else {
+                out.push_back(c);
+            }
+            break;
+        }
+    }
+    out.push_back('"');
+}
+
+} // namespace
+
+int32_t tinydb_schema_json(tinydb_handle_t* handle, char** out_json, char** out_err)
+{
+    try {
+        if (out_err != nullptr) {
+            *out_err = nullptr;
+        }
+        if (out_json == nullptr) {
+            write_out_err(out_err, "out_json must not be NULL");
+            return encode_status_error(tinydb::ErrorCode::InvalidArgument);
+        }
+        *out_json = nullptr;
+        if (handle == nullptr || handle->db == nullptr) {
+            write_out_err(out_err, "handle must not be NULL");
+            return encode_status_error(tinydb::ErrorCode::InvalidArgument);
+        }
+
+        const auto table_names = handle->db->list_tables();
+        std::vector<tinydb::TableInfo> tables;
+        tables.reserve(table_names.size());
+        for (const auto& name : table_names) {
+            if (tinydb::auth::is_internal_table(name)) {
+                continue;
+            }
+            if (auto info = handle->db->table_schema(name); info.has_value()) {
+                tables.push_back(std::move(*info));
+            }
+        }
+
+        std::string json;
+        json.reserve(512);
+        json += "{\"tables\":[";
+        for (std::size_t ti = 0; ti < tables.size(); ++ti) {
+            if (ti > 0) {
+                json.push_back(',');
+            }
+            const auto& t = tables[ti];
+            json += "{\"name\":";
+            append_json_string(json, t.name);
+            json += ",\"columns\":[";
+            for (std::size_t ci = 0; ci < t.columns.size(); ++ci) {
+                if (ci > 0) {
+                    json.push_back(',');
+                }
+                const auto& col = t.columns[ci];
+                const bool indexed = (t.find_index_for_column(ci) != nullptr);
+                json += "{\"name\":";
+                append_json_string(json, col.name);
+                json += ",\"typeTag\":";
+                json += std::to_string(static_cast<unsigned>(static_cast<uint8_t>(col.type)));
+                json += ",\"nullable\":";
+                json += col.nullable ? "true" : "false";
+                json += ",\"primaryKey\":";
+                json += col.primary_key ? "true" : "false";
+                json += ",\"indexed\":";
+                json += indexed ? "true" : "false";
+                json.push_back('}');
+            }
+            json += "]}";
+        }
+        json += "],\"indexes\":[";
+        bool first_idx = true;
+        for (const auto& t : tables) {
+            for (const auto& idx : t.indexes) {
+                if (!first_idx) {
+                    json.push_back(',');
+                }
+                first_idx = false;
+                json += "{\"name\":";
+                append_json_string(json, idx.name);
+                json += ",\"tableName\":";
+                append_json_string(json, idx.table_name);
+                json += ",\"columnName\":";
+                append_json_string(json, idx.column_name);
+                json += ",\"keyTypeTag\":";
+                json += std::to_string(static_cast<unsigned>(static_cast<uint8_t>(idx.key_type)));
+                json += ",\"unique\":";
+                json += idx.is_unique ? "true" : "false";
+                json.push_back('}');
+            }
+        }
+        json += "],\"views\":[]}";
+
+        char* dup = dup_string(json);
+        if (dup == nullptr) {
+            write_out_err(out_err, "Out of memory allocating schema JSON");
+            return encode_status_error(tinydb::ErrorCode::OutOfMemory);
+        }
+        *out_json = dup;
+        return 0;
+    } catch (const std::bad_alloc&) {
+        write_out_err(out_err, "Out of memory building schema JSON");
+        return encode_status_error(tinydb::ErrorCode::OutOfMemory);
+    } catch (const std::exception& e) {
+        write_out_err(out_err, e.what());
+        return encode_status_error(tinydb::ErrorCode::IOError);
+    } catch (...) {
+        write_out_err(out_err, "Unknown native exception in tinydb_schema_json");
+        return encode_status_error(tinydb::ErrorCode::IOError);
+    }
+}
+
 } // extern "C"

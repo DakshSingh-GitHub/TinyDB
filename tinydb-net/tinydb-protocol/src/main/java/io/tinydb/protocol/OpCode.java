@@ -10,11 +10,20 @@ public final class OpCode {
     public static final byte QUERY = 0x02;
     public static final byte CHECKPOINT = 0x03;
     public static final byte CLOSE = 0x04;
+    public static final byte AUTH = 0x05;
+    public static final byte LIST_FOLDER = 0x06;
+    public static final byte OPEN_DB = 0x07;
+    public static final byte SAVE_AS = 0x08;
+    public static final byte SCHEMA_INFO = 0x09;
 
     // Responses
     public static final byte PONG = (byte) 0x81;
     public static final byte RESULT_SET = (byte) 0x82;
     public static final byte UPDATE_OK = (byte) 0x83;
+    public static final byte AUTH_OK = (byte) 0x84;
+    public static final byte FOLDER_LIST = (byte) 0x85;
+    public static final byte DB_OPENED = (byte) 0x86;
+    public static final byte SCHEMA_INFO_RESPONSE = (byte) 0x87;
     public static final byte ERROR = (byte) 0xFF;
 
     private OpCode() {

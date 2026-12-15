@@ -1,5 +1,6 @@
 package io.tinydb.server;
 
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.concurrent.CountDownLatch;
 
@@ -45,8 +46,9 @@ public final class ServerMain {
         }
 
         if (dbPath == null) {
-            printUsage();
-            throw new IllegalArgumentException("Missing required argument: --db <path>");
+            Path defaultDir = MasterAuthStore.resolveAuthDir();
+            Files.createDirectories(defaultDir);
+            dbPath = defaultDir.resolve("default.db");
         }
 
         ServerConfig config = new ServerConfig(host, port, maxConnections, socketTimeoutMs, txnTimeoutMs);

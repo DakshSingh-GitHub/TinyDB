@@ -94,6 +94,7 @@ final class NativeBindings {
     private final MethodHandle sessionExecHandle;
     private final MethodHandle sessionInTransactionHandle;
     private final MethodHandle sessionCloseHandle;
+    private final MethodHandle schemaJsonHandle;
 
     @SuppressWarnings("restricted")
     private NativeBindings(Path libraryPath) {
@@ -129,6 +130,11 @@ final class NativeBindings {
                 FunctionDescriptor.of(ValueLayout.JAVA_BYTE, ValueLayout.ADDRESS));
         this.sessionCloseHandle = downcall(linker, lookup, "tinydb_session_close",
                 FunctionDescriptor.ofVoid(ValueLayout.ADDRESS));
+        this.schemaJsonHandle = lookup.find("tinydb_schema_json")
+                .map(sym -> linker.downcallHandle(sym, FunctionDescriptor.of(
+                        ValueLayout.JAVA_INT,
+                        ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS)))
+                .orElse(null);
 
         int abiVersion = abiVersion();
         if (abiVersion != EXPECTED_ABI_VERSION) {
@@ -326,6 +332,21 @@ final class NativeBindings {
             sessionCloseHandle.invokeExact(session);
         } catch (Throwable t) {
             throw new TinyDBNativeException("Failed to invoke tinydb_session_close", t);
+        }
+    }
+
+    boolean hasSchemaJson() {
+        return schemaJsonHandle != null;
+    }
+
+    int schemaJson(MemorySegment handle, MemorySegment outJson, MemorySegment outErr) {
+        if (schemaJsonHandle == null) {
+            throw new UnsupportedOperationException("tinydb_schema_json symbol not available");
+        }
+        try {
+            return (int) schemaJsonHandle.invokeExact(handle, outJson, outErr);
+        } catch (Throwable t) {
+            throw new TinyDBNativeException("Failed to invoke tinydb_schema_json", t);
         }
     }
 

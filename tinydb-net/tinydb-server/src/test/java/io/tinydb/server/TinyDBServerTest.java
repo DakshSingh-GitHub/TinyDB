@@ -354,6 +354,97 @@ class TinyDBServerTest {
         }
     }
 
+    @Test
+    void extendedWorkbenchProtocolAuthFolderTempDbSaveAsAndSchemaInfo() throws Exception {
+        Path authDir = tempDir.resolve("auth_home");
+        String prevProp = System.getProperty("tinydb.auth.dir");
+        System.setProperty("tinydb.auth.dir", authDir.toString());
+        try {
+            Path dbDir = tempDir.resolve("dbs");
+            java.nio.file.Files.createDirectories(dbDir);
+            Path initialDb = dbDir.resolve("initial.db");
+
+            try (TinyDBServer server = TinyDBServer.open(initialDb, ServerConfig.onPort(0))) {
+                server.start();
+                try (RawClient client = new RawClient("127.0.0.1", server.port())) {
+                    // 1. First-login AUTH initializes master.auth
+                    ProtocolMessage.AuthOkResponse authOk = assertInstanceOf(
+                            ProtocolMessage.AuthOkResponse.class,
+                            client.send(new ProtocolMessage.AuthRequest("tdb", "my-pass-123")));
+                    assertEquals("parent_superuser", authOk.role());
+
+                    // Wrong password rejected
+                    ProtocolMessage.ErrorResponse badAuth = assertInstanceOf(
+                            ProtocolMessage.ErrorResponse.class,
+                            client.send(new ProtocolMessage.AuthRequest("tdb", "wrong-pass")));
+                    assertEquals(io.tinydb.protocol.ErrorCodes.PERMISSION_DENIED, badAuth.errorCode());
+
+                    // Correct password accepted on subsequent login
+                    ProtocolMessage.AuthOkResponse authOk2 = assertInstanceOf(
+                            ProtocolMessage.AuthOkResponse.class,
+                            client.send(new ProtocolMessage.AuthRequest("tdb", "my-pass-123")));
+                    assertEquals("parent_superuser", authOk2.role());
+
+                    // 2. LIST_FOLDER lists initial.db
+                    ProtocolMessage.FolderListResponse fl = assertInstanceOf(
+                            ProtocolMessage.FolderListResponse.class,
+                            client.send(new ProtocolMessage.ListFolderRequest(dbDir.toString())));
+                    assertTrue(fl.files().stream().anyMatch(f -> f.name().equals("initial.db")));
+
+                    // 3. OPEN_DB with empty path + createIfMissing creates temp DB
+                    ProtocolMessage.DbOpenedResponse tempOpened = assertInstanceOf(
+                            ProtocolMessage.DbOpenedResponse.class,
+                            client.send(new ProtocolMessage.OpenDbRequest("", true)));
+                    assertTrue(tempOpened.isTemporary());
+                    assertTrue(tempOpened.activePath().contains("untitled_"));
+
+                    // Create table + index in temp DB
+                    assertInstanceOf(ProtocolMessage.UpdateOkResponse.class,
+                            client.send(new ProtocolMessage.QueryRequest(
+                                    "CREATE TABLE items (id INT PRIMARY KEY, name VARCHAR, price DOUBLE)")));
+                    assertInstanceOf(ProtocolMessage.UpdateOkResponse.class,
+                            client.send(new ProtocolMessage.QueryRequest(
+                                    "CREATE INDEX idx_items_name ON items (name)")));
+                    assertInstanceOf(ProtocolMessage.UpdateOkResponse.class,
+                            client.send(new ProtocolMessage.QueryRequest(
+                                    "INSERT INTO items VALUES (1, 'Bolt', 4.5)")));
+
+                    // 4. SCHEMA_INFO inspects tables & indexes
+                    ProtocolMessage.SchemaInfoResponse schema = assertInstanceOf(
+                            ProtocolMessage.SchemaInfoResponse.class,
+                            client.send(ProtocolMessage.SchemaInfoRequest.INSTANCE));
+                    assertTrue(schema.isTemporary());
+                    assertEquals(1, schema.tables().size());
+                    assertEquals("items", schema.tables().get(0).name());
+                    assertEquals(3, schema.tables().get(0).columns().size());
+                    assertTrue(schema.tables().get(0).columns().get(0).primaryKey());
+                    assertTrue(schema.indexes().stream().anyMatch(i -> i.name().equals("idx_items_name")));
+
+                    // 5. SAVE_AS moves temp DB to permanent path and keeps data
+                    Path savedPath = dbDir.resolve("saved_work.db");
+                    ProtocolMessage.DbOpenedResponse saved = assertInstanceOf(
+                            ProtocolMessage.DbOpenedResponse.class,
+                            client.send(new ProtocolMessage.SaveAsRequest(savedPath.toString())));
+                    assertFalse(saved.isTemporary());
+                    assertEquals(savedPath.toAbsolutePath().normalize().toString(), saved.activePath());
+                    assertTrue(java.nio.file.Files.exists(savedPath));
+
+                    ProtocolMessage.ResultSetResponse rs = assertInstanceOf(
+                            ProtocolMessage.ResultSetResponse.class,
+                            client.send(new ProtocolMessage.QueryRequest("SELECT id, name FROM items")));
+                    assertEquals(1, rs.rows().size());
+                    assertEquals(new WireValue.StringValue("Bolt"), rs.rows().get(0).get(1));
+                }
+            }
+        } finally {
+            if (prevProp == null) {
+                System.clearProperty("tinydb.auth.dir");
+            } else {
+                System.setProperty("tinydb.auth.dir", prevProp);
+            }
+        }
+    }
+
     private static final class RawClient implements AutoCloseable {
         private final Socket socket;
         private final InputStream in;

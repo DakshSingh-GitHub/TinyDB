@@ -176,6 +176,47 @@ public final class TinyDBEngine implements AutoCloseable {
         }
     }
 
+    /**
+     * Returns the catalog schema serialized as JSON (tables, columns, indexes, views).
+     */
+    public String schemaJson() {
+        ensureOpenFastPath();
+        if (!bindings.hasSchemaJson()) {
+            return "{\"tables\":[],\"indexes\":[],\"views\":[]}";
+        }
+
+        lock.lock();
+        try {
+            ensureOpenLocked();
+            try (Arena callArena = Arena.ofConfined()) {
+                MemorySegment outJson = callArena.allocate(ValueLayout.ADDRESS);
+                MemorySegment outErr = callArena.allocate(ValueLayout.ADDRESS);
+                outJson.set(ValueLayout.ADDRESS, 0, MemorySegment.NULL);
+                outErr.set(ValueLayout.ADDRESS, 0, MemorySegment.NULL);
+
+                int rc = bindings.schemaJson(handle, outJson, outErr);
+                MemorySegment jsonPtr = outJson.get(ValueLayout.ADDRESS, 0);
+                MemorySegment errPtr = outErr.get(ValueLayout.ADDRESS, 0);
+                try {
+                    if (rc != 0) {
+                        String errMsg = errPtr.equals(MemorySegment.NULL)
+                                ? "Schema inspection failed (status=" + rc + ")"
+                                : NativeBindings.readCString(errPtr);
+                        throw new TinyDBNativeException(rc - 1, errMsg);
+                    }
+                    return jsonPtr.equals(MemorySegment.NULL)
+                            ? "{\"tables\":[],\"indexes\":[],\"views\":[]}"
+                            : NativeBindings.readCString(jsonPtr);
+                } finally {
+                    bindings.freeString(jsonPtr);
+                    bindings.freeString(errPtr);
+                }
+            }
+        } finally {
+            lock.unlock();
+        }
+    }
+
     public boolean isClosed() {
         return closed.get();
     }

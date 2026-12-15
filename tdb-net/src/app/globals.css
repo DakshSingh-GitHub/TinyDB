@@ -1,0 +1,200 @@
+@import "tailwindcss";
+
+:root,
+[data-theme="light"] {
+  --bg-frame: #f3f4f6;
+  --bg-surface: #ffffff;
+  --bg-menubar: #e5e7eb;
+  --bg-hover: #e5e7eb;
+  --bg-active: #dbeafe;
+  --bg-subtle: #f9fafb;
+  --border: #d1d5db;
+  --border-strong: #9ca3af;
+  --text-primary: #111827;
+  --text-secondary: #4b5563;
+  --text-muted: #6b7280;
+  --accent: #2563eb;
+  --accent-hover: #1d4ed8;
+  --accent-fg: #ffffff;
+  --status-ok: #15803d;
+  --status-ok-text: #15803d;
+  --status-ok-bg: #dcfce7;
+  --status-err: #b91c1c;
+  --status-err-text: #b91c1c;
+  --status-err-bg: #fee2e2;
+  --status-warn: #b45309;
+  --status-warn-bg: #fef3c7;
+  --syn-keyword: #1d4ed8;
+  --syn-type: #0f766e;
+  --syn-string: #15803d;
+  --syn-number: #b45309;
+  --syn-comment: #6b7280;
+  --syn-operator: #4b5563;
+  color-scheme: light;
+}
+
+[data-theme="dark"] {
+  --bg-frame: #14161b;
+  --bg-surface: #1e2127;
+  --bg-menubar: #181a1f;
+  --bg-hover: #262a33;
+  --bg-active: #1e3a5f;
+  --bg-subtle: #191c22;
+  --border: #2c313a;
+  --border-strong: #3e4451;
+  --text-primary: #e5e7eb;
+  --text-secondary: #9ca3af;
+  --text-muted: #6b7280;
+  --accent: #2563eb;
+  --accent-hover: #3b82f6;
+  --accent-fg: #ffffff;
+  --status-ok: #15803d;
+  --status-ok-text: #4ade80;
+  --status-ok-bg: #052e16;
+  --status-err: #b91c1c;
+  --status-err-text: #f87171;
+  --status-err-bg: #450a0a;
+  --status-warn: #d97706;
+  --status-warn-bg: #451a03;
+  --syn-keyword: #60a5fa;
+  --syn-type: #2dd4bf;
+  --syn-string: #4ade80;
+  --syn-number: #fbbf24;
+  --syn-comment: #6b7280;
+  --syn-operator: #9ca3af;
+  color-scheme: dark;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  height: 100%;
+  background-color: var(--bg-frame);
+  color: var(--text-primary);
+  font-family: var(--font-ui), "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  font-size: 13px;
+  line-height: 1.4;
+  -webkit-font-smoothing: antialiased;
+}
+
+code,
+pre,
+.font-mono {
+  font-family: var(--font-mono), "JetBrains Mono", "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+/* Classic flat desktop controls */
+.tdb-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 10px;
+  font-size: 12px;
+  font-weight: 500;
+  border-radius: 2px;
+  border: 1px solid var(--border);
+  background-color: var(--bg-surface);
+  color: var(--text-primary);
+  cursor: pointer;
+  user-select: none;
+  white-space: nowrap;
+}
+
+.tdb-btn:hover:not(:disabled) {
+  background-color: var(--bg-hover);
+  border-color: var(--border-strong);
+}
+
+.tdb-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.tdb-btn-primary {
+  background-color: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-fg);
+}
+
+.tdb-btn-primary:hover:not(:disabled) {
+  background-color: var(--accent-hover);
+  border-color: var(--accent-hover);
+}
+
+.tdb-btn-danger {
+  background-color: var(--status-err);
+  border-color: var(--status-err);
+  color: #ffffff;
+}
+
+.tdb-input {
+  height: 28px;
+  padding: 0 8px;
+  font-size: 12px;
+  border-radius: 2px;
+  border: 1px solid var(--border);
+  background-color: var(--bg-surface);
+  color: var(--text-primary);
+  outline: none;
+}
+
+.tdb-input:focus {
+  border-color: var(--accent);
+}
+
+.tdb-splitter-v {
+  width: 4px;
+  cursor: col-resize;
+  background-color: var(--bg-frame);
+  border-left: 1px solid var(--border);
+  border-right: 1px solid var(--border);
+  flex-shrink: 0;
+}
+
+.tdb-splitter-v:hover,
+.tdb-splitter-v.dragging {
+  background-color: var(--accent);
+  border-color: var(--accent);
+}
+
+.tdb-splitter-h {
+  height: 5px;
+  cursor: ns-resize;
+  background-color: var(--bg-frame);
+  border-top: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+}
+
+.tdb-splitter-h:hover,
+.tdb-splitter-h.dragging {
+  background-color: var(--accent);
+  border-color: var(--accent);
+}
+
+/* Dense desktop scrollbars */
+::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+
+::-webkit-scrollbar-track {
+  background: var(--bg-frame);
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+  border: 2px solid var(--bg-frame);
+  border-radius: 0px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--text-muted);
+}
