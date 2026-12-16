@@ -25,17 +25,11 @@ function CommandBlock({ label, command }: { label: string; command: string }) {
   };
 
   return (
-    <div
-      style={{
-        border: "1px solid var(--border)",
-        borderRadius: "2px",
-        backgroundColor: "var(--bg-surface)",
-      }}
-    >
+    <div className="tdb-panel overflow-hidden">
       <div
-        className="flex items-center justify-between px-3 py-1.5"
+        className="flex items-center justify-between px-3.5 py-2"
         style={{
-          backgroundColor: "var(--bg-menubar)",
+          backgroundColor: "var(--bg-subtle)",
           borderBottom: "1px solid var(--border)",
         }}
       >
@@ -122,16 +116,19 @@ export default function InstallPage() {
         }}
       >
         <div className="flex items-center gap-2">
-          <Database className="h-4 w-4" />
-          <span className="text-[13px] font-semibold">Tdb Net</span>
-          <span className="font-mono text-[11px]" style={{ color: "var(--text-secondary)" }}>
+          <Database className="h-3.5 w-3.5" style={{ color: "var(--accent)" }} />
+          <span className="text-[12.5px] font-semibold">Tdb Net</span>
+          <span className="font-mono text-[11px]" style={{ color: "var(--text-muted)" }}>
             /install — Server &amp; Port 9090 Tunnel Guide
           </span>
         </div>
         <div className="flex items-center gap-2">
-          <Link href="/" className="tdb-btn no-underline">
+          <Link href="/" className="tdb-btn tdb-btn-ghost no-underline">
+            Overview
+          </Link>
+          <Link href="/dashboard" className="tdb-btn no-underline">
             <ArrowLeft className="h-3.5 w-3.5" />
-            Back to Login
+            Back to Dashboard
           </Link>
           <ThemeToggleButton />
         </div>
@@ -141,14 +138,7 @@ export default function InstallPage() {
       <main className="min-h-0 flex-1 overflow-auto p-5">
         <div className="mx-auto max-w-[820px] space-y-5">
           {/* Live Port 9090 Connection Tester */}
-          <section
-            className="p-4"
-            style={{
-              backgroundColor: "var(--bg-surface)",
-              border: "1px solid var(--border)",
-              borderRadius: "2px",
-            }}
-          >
+          <section className="tdb-panel p-4">
             <h1 className="m-0 text-[15px] font-semibold">Test :9090 Connection</h1>
             <p className="mt-1 text-[12px]" style={{ color: "var(--text-secondary)" }}>
               Verify that <code>tinydb-server</code> is reachable from this Tdb Net deployment
@@ -177,12 +167,11 @@ export default function InstallPage() {
             </div>
             {result && (
               <div
-                className="mt-3 flex items-center gap-2 p-2.5 font-mono text-[12px]"
+                className="mt-3 flex items-center gap-2 rounded-[6px] p-2.5 font-mono text-[12px]"
                 style={{
                   backgroundColor: result.ok ? "var(--status-ok-bg)" : "var(--status-err-bg)",
-                  border: `1px solid ${result.ok ? "var(--status-ok)" : "var(--status-err)"}`,
+                  border: `1px solid ${result.ok ? "var(--status-ok-border)" : "var(--status-err-border)"}`,
                   color: result.ok ? "var(--status-ok-text)" : "var(--status-err-text)",
-                  borderRadius: "2px",
                 }}
               >
                 {result.ok ? (

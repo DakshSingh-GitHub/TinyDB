@@ -1,4 +1,4 @@
 {
-  "/api/db/schema/route": "app/api/db/schema/route.js",
-  "/page": "app/page.js"
+  "/page": "app/page.js",
+  "/dashboard/page": "app/dashboard/page.js"
 }

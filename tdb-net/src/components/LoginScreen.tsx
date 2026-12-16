@@ -141,11 +141,11 @@ export function LoginScreen({ onAuthenticated }: LoginScreenProps) {
         }}
       >
         <div className="flex items-center gap-2">
-          <Database className="h-4 w-4" style={{ color: "var(--text-primary)" }} />
-          <span className="text-[13px] font-semibold tracking-tight">Tdb Net</span>
+          <Database className="h-3.5 w-3.5" style={{ color: "var(--accent)" }} />
+          <span className="text-[12.5px] font-semibold tracking-tight">Tdb Net</span>
           <span
             className="font-mono text-[11px]"
-            style={{ color: "var(--text-secondary)" }}
+            style={{ color: "var(--text-muted)" }}
           >
             TinyDB Workbench v1.0
           </span>
@@ -159,26 +159,19 @@ export function LoginScreen({ onAuthenticated }: LoginScreenProps) {
         </div>
       </header>
 
-      {/* Centered Classic Desktop Login Dialog */}
+      {/* Centered Desktop Login Dialog */}
       <main className="flex flex-1 items-center justify-center p-4">
-        <div
-          className="w-full max-w-[440px]"
-          style={{
-            backgroundColor: "var(--bg-surface)",
-            border: "1px solid var(--border)",
-            borderRadius: "2px",
-          }}
-        >
+        <div className="tdb-panel w-full max-w-[440px] overflow-hidden shadow-sm">
           {/* Dialog Title Bar */}
           <div
-            className="flex items-center justify-between px-3 py-2"
+            className="flex items-center justify-between px-4 py-2.5"
             style={{
-              backgroundColor: "var(--bg-menubar)",
+              backgroundColor: "var(--bg-subtle)",
               borderBottom: "1px solid var(--border)",
             }}
           >
             <span className="text-[12px] font-semibold">Connect to TinyDB Server</span>
-            <span className="font-mono text-[11px]" style={{ color: "var(--text-secondary)" }}>
+            <span className="font-mono text-[11px]" style={{ color: "var(--text-muted)" }}>
               TCP Binary Wire v1
             </span>
           </div>
@@ -254,11 +247,10 @@ export function LoginScreen({ onAuthenticated }: LoginScreenProps) {
             {/* Auto-suggested /install notice when PING fails */}
             {ping.status === "offline" && (
               <div
-                className="p-2.5 text-[12px]"
+                className="rounded-[6px] p-2.5 text-[12px]"
                 style={{
                   backgroundColor: "var(--status-err-bg)",
-                  border: "1px solid var(--status-err)",
-                  borderRadius: "2px",
+                  border: "1px solid var(--status-err-border)",
                   color: "var(--status-err-text)",
                 }}
               >
@@ -321,11 +313,10 @@ export function LoginScreen({ onAuthenticated }: LoginScreenProps) {
 
             {error && (
               <div
-                className="p-2 text-[12px]"
+                className="rounded-[6px] p-2.5 text-[12px]"
                 style={{
                   backgroundColor: "var(--status-err-bg)",
-                  border: "1px solid var(--status-err)",
-                  borderRadius: "2px",
+                  border: "1px solid var(--status-err-border)",
                   color: "var(--status-err-text)",
                 }}
               >

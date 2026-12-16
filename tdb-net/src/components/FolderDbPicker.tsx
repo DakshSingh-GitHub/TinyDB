@@ -207,31 +207,24 @@ export function FolderDbPicker({
   };
 
   const content = (
-    <div
-      className="flex w-full max-w-[680px] flex-col"
-      style={{
-        backgroundColor: "var(--bg-surface)",
-        border: "1px solid var(--border)",
-        borderRadius: "2px",
-      }}
-    >
+    <div className="tdb-panel flex w-full max-w-[680px] flex-col overflow-hidden shadow-sm">
       {/* Header */}
       <div
-        className="flex items-center justify-between px-3 py-2"
+        className="flex items-center justify-between px-3.5 py-2.5"
         style={{
-          backgroundColor: "var(--bg-menubar)",
+          backgroundColor: "var(--bg-subtle)",
           borderBottom: "1px solid var(--border)",
         }}
       >
         <div className="flex items-center gap-2">
-          <FolderOpen className="h-4 w-4" />
+          <FolderOpen className="h-4 w-4" style={{ color: "var(--accent)" }} />
           <span className="text-[12px] font-semibold">Open Folder or Create Database</span>
         </div>
         {isModal && onClose && (
           <button
             type="button"
             onClick={onClose}
-            className="tdb-btn h-[22px] px-1.5"
+            className="tdb-btn tdb-btn-ghost h-[22px] w-[22px] p-0"
             aria-label="Close"
           >
             <X className="h-3.5 w-3.5" />
@@ -284,7 +277,7 @@ export function FolderDbPicker({
       {/* Folder Path Bar */}
       <div
         className="space-y-2 p-3"
-        style={{ borderBottom: "1px solid var(--border)", backgroundColor: "var(--bg-frame)" }}
+        style={{ borderBottom: "1px solid var(--border)", backgroundColor: "var(--bg-subtle)" }}
       >
         <div className="text-[11px] font-semibold" style={{ color: "var(--text-secondary)" }}>
           Browse Folder
@@ -332,7 +325,7 @@ export function FolderDbPicker({
           <thead>
             <tr
               style={{
-                backgroundColor: "var(--bg-menubar)",
+                backgroundColor: "var(--bg-subtle)",
                 borderBottom: "1px solid var(--border)",
               }}
             >
@@ -407,7 +400,7 @@ export function FolderDbPicker({
         className="space-y-2 p-3"
         style={{
           borderTop: "1px solid var(--border)",
-          backgroundColor: "var(--bg-frame)",
+          backgroundColor: "var(--bg-subtle)",
         }}
       >
         <div className="flex flex-wrap items-center gap-1.5">
@@ -447,11 +440,10 @@ export function FolderDbPicker({
         </div>
         {error && (
           <div
-            className="p-2 text-[12px]"
+            className="rounded-[6px] p-2.5 text-[12px]"
             style={{
               backgroundColor: "var(--status-err-bg)",
-              border: "1px solid var(--status-err)",
-              borderRadius: "2px",
+              border: "1px solid var(--status-err-border)",
               color: "var(--status-err-text)",
             }}
           >

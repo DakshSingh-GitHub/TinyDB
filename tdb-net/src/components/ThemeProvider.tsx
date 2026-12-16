@@ -60,16 +60,44 @@ export function useTheme() {
 }
 
 export function ThemeToggleButton({ className = "" }: { className?: string }) {
-  const { theme, toggleTheme } = useTheme();
+  const { theme, setTheme } = useTheme();
+
   return (
-    <button
-      type="button"
-      onClick={toggleTheme}
-      className={`tdb-btn ${className}`}
-      title="Switch between Light and Dark classic monochrome theme"
-      aria-label={`Theme: ${theme === "light" ? "Light" : "Dark"}`}
+    <div
+      role="group"
+      aria-label="Color theme"
+      className={`inline-flex h-[24px] items-center rounded-[6px] p-0.5 select-none ${className}`}
+      style={{
+        backgroundColor: "var(--bg-subtle)",
+        border: "1px solid var(--border)",
+      }}
     >
-      Theme: {theme === "light" ? "Light" : "Dark"}
-    </button>
+      <button
+        type="button"
+        onClick={() => setTheme("light")}
+        aria-pressed={theme === "light"}
+        className="h-full rounded-[4px] px-2 text-[11px] font-medium transition-colors"
+        style={{
+          backgroundColor: theme === "light" ? "var(--bg-surface)" : "transparent",
+          color: theme === "light" ? "var(--text-primary)" : "var(--text-muted)",
+          border: theme === "light" ? "1px solid var(--border)" : "1px solid transparent",
+        }}
+      >
+        Light
+      </button>
+      <button
+        type="button"
+        onClick={() => setTheme("dark")}
+        aria-pressed={theme === "dark"}
+        className="h-full rounded-[4px] px-2 text-[11px] font-medium transition-colors"
+        style={{
+          backgroundColor: theme === "dark" ? "var(--bg-surface)" : "transparent",
+          color: theme === "dark" ? "var(--text-primary)" : "var(--text-muted)",
+          border: theme === "dark" ? "1px solid var(--border)" : "1px solid transparent",
+        }}
+      >
+        Dark
+      </button>
+    </div>
   );
 }

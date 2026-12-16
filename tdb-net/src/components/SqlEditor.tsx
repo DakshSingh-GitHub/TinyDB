@@ -180,6 +180,13 @@ export function SqlEditor({
   const highlightRef = useRef<HTMLPreElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
   const [completion, setCompletion] = useState<CompletionState | null>(null);
+  const [activeLine, setActiveLine] = useState<number>(0);
+  const [scrollTop, setScrollTop] = useState<number>(0);
+
+  const syncActiveLine = useCallback((text: string, cursor: number) => {
+    const lineIdx = text.slice(0, cursor).split("\n").length - 1;
+    setActiveLine(lineIdx);
+  }, []);
 
   const lineCount = useMemo(() => {
     const count = value.split("\n").length;
@@ -255,6 +262,7 @@ export function SqlEditor({
   const handleScroll = () => {
     const ta = textareaRef.current;
     if (!ta) return;
+    setScrollTop(ta.scrollTop);
     if (gutterRef.current) {
       gutterRef.current.scrollTop = ta.scrollTop;
     }
@@ -273,17 +281,22 @@ export function SqlEditor({
       return;
     }
 
-    // Cmd/Ctrl + Enter always runs SQL
+    // Cmd/Ctrl + Shift + Enter runs selected (or buffer)
+    // Cmd/Ctrl + Enter runs all statements
     if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
       e.preventDefault();
       setCompletion(null);
-      const el = textareaRef.current;
-      if (el && el.selectionStart !== el.selectionEnd) {
-        const selected = value.slice(el.selectionStart, el.selectionEnd).trim();
-        if (selected) {
-          onRunSelected(selected);
-          return;
+      if (e.shiftKey) {
+        const el = textareaRef.current;
+        if (el && el.selectionStart !== el.selectionEnd) {
+          const selected = value.slice(el.selectionStart, el.selectionEnd).trim();
+          if (selected) {
+            onRunSelected(selected);
+            return;
+          }
         }
+        onRunSelected(value);
+        return;
       }
       onRunAll();
       return;
@@ -348,25 +361,44 @@ export function SqlEditor({
       <div
         ref={gutterRef}
         aria-hidden="true"
-        className="w-11 shrink-0 select-none overflow-hidden py-2 pr-2 text-right font-mono text-[12px] leading-[1.55]"
+        className="w-11 shrink-0 select-none overflow-hidden py-2 pr-2.5 text-right font-mono text-[12px] leading-[1.55]"
         style={{
-          backgroundColor: "var(--bg-frame)",
+          backgroundColor: "var(--bg-subtle)",
           borderRight: "1px solid var(--border)",
           color: "var(--text-muted)",
         }}
       >
         {Array.from({ length: lineCount }, (_, idx) => (
-          <div key={idx}>{idx + 1}</div>
+          <div
+            key={idx}
+            style={{
+              color: idx === activeLine ? "var(--text-primary)" : "var(--text-muted)",
+              fontWeight: idx === activeLine ? 600 : 400,
+            }}
+          >
+            {idx + 1}
+          </div>
         ))}
       </div>
 
       {/* Synchronized Highlight + Input + Autocomplete Stack */}
       <div ref={containerRef} className="relative h-full min-h-0 flex-1 overflow-hidden">
+        {/* Subtle Active Line Highlight */}
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute left-0 right-0"
+          style={{
+            top: `${8 + activeLine * 19.375 - scrollTop}px`,
+            height: "19.375px",
+            backgroundColor: "var(--bg-subtle)",
+          }}
+        />
+
         {/* Syntax-highlighted mirror layer */}
         <pre
           ref={highlightRef}
           aria-hidden="true"
-          className="pointer-events-none m-0 h-full w-full overflow-hidden whitespace-pre px-3 py-2 font-mono text-[12.5px] leading-[1.55]"
+          className="pointer-events-none relative z-[1] m-0 h-full w-full overflow-hidden whitespace-pre px-3 py-2 font-mono text-[12.5px] leading-[1.55]"
           style={{ tabSize: 2 }}
         >
           {tokens.map((tok, idx) => (
@@ -385,34 +417,53 @@ export function SqlEditor({
             const nextVal = e.target.value;
             const cursor = e.target.selectionStart;
             onChange(nextVal);
+            syncActiveLine(nextVal, cursor);
             updateCompletionForCursor(nextVal, cursor, false);
           }}
           onScroll={handleScroll}
           onKeyDown={handleKeyDown}
-          onClick={() => setCompletion(null)}
+          onKeyUp={(e) => syncActiveLine(value, e.currentTarget.selectionStart)}
+          onClick={(e) => {
+            setCompletion(null);
+            syncActiveLine(value, e.currentTarget.selectionStart);
+          }}
+          onFocus={(e) => syncActiveLine(value, e.currentTarget.selectionStart)}
           wrap="off"
           spellCheck={false}
           autoCapitalize="off"
           autoCorrect="off"
           placeholder="-- Write SQL statements here. Press Cmd/Ctrl+Enter to execute."
-          className="absolute inset-0 h-full w-full resize-none overflow-auto border-0 bg-transparent px-3 py-2 font-mono text-[12.5px] leading-[1.55] text-transparent outline-none"
+          className="absolute inset-0 z-[2] h-full w-full resize-none overflow-auto border-0 bg-transparent px-3 py-2 font-mono text-[12.5px] leading-[1.55] text-transparent outline-none"
           style={{
             caretColor: "var(--text-primary)",
             tabSize: 2,
           }}
         />
 
+        {/* Quiet bottom-right shortcut hint */}
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute bottom-2 right-3 z-[3] rounded-[4px] px-1.5 py-0.5 font-mono text-[10.5px]"
+          style={{
+            color: "var(--text-muted)",
+            backgroundColor: "var(--bg-subtle)",
+            border: "1px solid var(--border)",
+          }}
+        >
+          Cmd+Enter to run
+        </div>
+
         {/* Autocomplete Popup */}
         {completion && completion.items.length > 0 && (
           <div
             role="listbox"
-            className="absolute z-30 max-h-[210px] w-[264px] overflow-y-auto py-0.5 font-mono text-[12px]"
+            className="absolute z-30 max-h-[210px] w-[264px] overflow-y-auto py-1 font-mono text-[12px] shadow-sm"
             style={{
               top: completion.top,
               left: completion.left,
               backgroundColor: "var(--bg-surface)",
               border: "1px solid var(--border-strong)",
-              borderRadius: "2px",
+              borderRadius: "6px",
             }}
           >
             {completion.items.map((item, idx) => {

@@ -3,13 +3,12 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import {
+  Database,
   Play,
   PlaySquare,
   Save,
   Trash2,
-  GitCommitHorizontal,
-  Undo2,
-  PlayCircle,
+  Plus,
   X,
 } from "lucide-react";
 import { ThemeToggleButton, useTheme } from "./ThemeProvider";
@@ -20,6 +19,7 @@ import { FolderDbPicker } from "./FolderDbPicker";
 import {
   basenameOfPath,
   buildApiHeaders,
+  formatBytes,
   loadSavedMessages,
   loadSqlDraft,
   loadWorkbenchPrefs,
@@ -36,11 +36,17 @@ interface WorkbenchProps {
   onLogout: () => void;
 }
 
+interface QueryTab {
+  id: string;
+  title: string;
+  sql: string;
+}
+
 type MenuKey = "file" | "user" | "view" | "help" | null;
-type ModalKey = "openDb" | "folder" | "saveAs" | "users" | "sqlRef" | "about" | null;
+type ModalKey = "openDb" | "folder" | "saveAs" | "users" | "sqlRef" | "about" | "connInfo" | null;
 
 const DEFAULT_SQL = `-- Tdb Net SQL Workbench
--- Press Cmd/Ctrl+Enter to execute (selection if highlighted, otherwise all statements).
+-- Press Cmd/Ctrl+Enter to execute all statements, or Cmd/Ctrl+Shift+Enter for selection.
 
 SELECT 1 AS status;
 `;
@@ -54,23 +60,36 @@ export function Workbench({ session, onSessionChange, onLogout }: WorkbenchProps
   const [activeModal, setActiveModal] = useState<ModalKey>(null);
   const menubarRef = useRef<HTMLDivElement>(null);
 
-  // Layout splitters
+  // Layout splitters (sidebar clamped 240px-340px)
   const [showExplorer, setShowExplorer] = useState(true);
   const [showWireInspector, setShowWireInspector] = useState(false);
-  const [sidebarWidth, setSidebarWidth] = useState(256);
-  const [editorPercent, setEditorPercent] = useState(50);
+  const [sidebarWidth, setSidebarWidth] = useState(264);
+  const [editorPercent, setEditorPercent] = useState(48);
   const rightPaneRef = useRef<HTMLDivElement>(null);
   const [draggingV, setDraggingV] = useState(false);
   const [draggingH, setDraggingH] = useState(false);
 
-  // Connection & Schema state
+  // Connection, Tx & Schema state
   const [connStatus, setConnStatus] = useState<"CONNECTED" | "ERROR" | "OFFLINE">("CONNECTED");
+  const [lastLatencyMs, setLastLatencyMs] = useState<number | null>(null);
+  const [txActive, setTxActive] = useState(false);
   const [schema, setSchema] = useState<SchemaInfo | null>(null);
   const [schemaLoading, setSchemaLoading] = useState(false);
 
-  // Editor & Output state (hydrated from localStorage per active DB)
-  const [sql, setSql] = useState<string>(() => loadSqlDraft(session.activeDb, DEFAULT_SQL));
-  const [draftRestored, setDraftRestored] = useState<boolean>(false);
+  // Multi-tab Editor & Output state
+  const [tabs, setTabs] = useState<QueryTab[]>(() => [
+    {
+      id: "tab-1",
+      title: "Query 1",
+      sql: loadSqlDraft(session.activeDb, DEFAULT_SQL),
+    },
+  ]);
+  const [activeTabId, setActiveTabId] = useState<string>("tab-1");
+  const nextTabNumRef = useRef<number>(2);
+
+  const activeTab = tabs.find((t) => t.id === activeTabId) ?? tabs[0];
+  const sql = activeTab?.sql ?? "";
+
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const [executing, setExecuting] = useState(false);
   const [outputTab, setOutputTab] = useState<OutputTab>("results");
@@ -84,7 +103,9 @@ export function Workbench({ session, onSessionChange, onLogout }: WorkbenchProps
   // Restore layout prefs once on mount
   useEffect(() => {
     const prefs = loadWorkbenchPrefs();
-    if (typeof prefs.sidebarWidth === "number") setSidebarWidth(prefs.sidebarWidth);
+    if (typeof prefs.sidebarWidth === "number") {
+      setSidebarWidth(Math.max(240, Math.min(340, prefs.sidebarWidth)));
+    }
     if (typeof prefs.editorPercent === "number") setEditorPercent(prefs.editorPercent);
     if (typeof prefs.showExplorer === "boolean") setShowExplorer(prefs.showExplorer);
     if (typeof prefs.showWireInspector === "boolean") {
@@ -100,22 +121,55 @@ export function Workbench({ session, onSessionChange, onLogout }: WorkbenchProps
   // Reload per-DB SQL draft and execution messages when switching databases
   useEffect(() => {
     const saved = loadSqlDraft(session.activeDb, DEFAULT_SQL);
-    setSql(saved);
-    setDraftRestored(saved !== DEFAULT_SQL);
+    setTabs((prev) =>
+      prev.map((t, idx) => (idx === 0 ? { ...t, sql: saved } : t))
+    );
     setMessages(loadSavedMessages<QueryResultPayload>(session.activeDb));
+    setTxActive(false);
   }, [session.activeDb]);
 
-  // Persist unsaved SQL queries to localStorage on every change
+  // Update active tab SQL & persist first tab draft to localStorage
   const updateSql = useCallback(
     (next: string | ((prev: string) => string)) => {
-      setSql((prev) => {
-        const resolved = typeof next === "function" ? next(prev) : next;
-        saveSqlDraft(session.activeDb, resolved);
-        return resolved;
-      });
+      setTabs((prevTabs) =>
+        prevTabs.map((t) => {
+          if (t.id !== activeTabId) return t;
+          const resolved = typeof next === "function" ? next(t.sql) : next;
+          if (t.id === prevTabs[0]?.id) {
+            saveSqlDraft(session.activeDb, resolved);
+          }
+          return { ...t, sql: resolved };
+        })
+      );
     },
-    [session.activeDb]
+    [activeTabId, session.activeDb]
   );
+
+  const handleAddTab = () => {
+    const num = nextTabNumRef.current++;
+    const newTab: QueryTab = {
+      id: `tab-${Date.now()}-${num}`,
+      title: `Query ${num}`,
+      sql: "",
+    };
+    setTabs((prev) => [...prev, newTab]);
+    setActiveTabId(newTab.id);
+    requestAnimationFrame(() => textareaRef.current?.focus());
+  };
+
+  const handleCloseTab = (id: string, e: React.MouseEvent) => {
+    e.stopPropagation();
+    setTabs((prev) => {
+      if (prev.length <= 1) return prev;
+      const idx = prev.findIndex((t) => t.id === id);
+      const next = prev.filter((t) => t.id !== id);
+      if (id === activeTabId) {
+        const fallback = next[Math.max(0, idx - 1)] ?? next[0];
+        if (fallback) setActiveTabId(fallback.id);
+      }
+      return next;
+    });
+  };
 
   // Persist execution messages to localStorage
   useEffect(() => {
@@ -172,6 +226,7 @@ export function Workbench({ session, onSessionChange, onLogout }: WorkbenchProps
         return;
       }
       setConnStatus("CONNECTED");
+      if (typeof data.elapsedMs === "number") setLastLatencyMs(data.elapsedMs);
       setSchema(data.schema);
       pushWireLog(
         "SCHEMA_INFO",
@@ -229,12 +284,12 @@ export function Workbench({ session, onSessionChange, onLogout }: WorkbenchProps
     };
   }, []);
 
-  // Splitter dragging handlers
+  // Splitter dragging handlers (sidebar 240px-340px)
   useEffect(() => {
     if (!draggingV && !draggingH) return;
     const onMove = (e: MouseEvent) => {
       if (draggingV) {
-        const clamped = Math.max(180, Math.min(480, e.clientX));
+        const clamped = Math.max(240, Math.min(340, e.clientX));
         setSidebarWidth(clamped);
       }
       if (draggingH && rightPaneRef.current) {
@@ -261,8 +316,7 @@ export function Workbench({ session, onSessionChange, onLogout }: WorkbenchProps
   const handleSaveCheckpoint = useCallback(async () => {
     if (session.isTemporary) {
       setSaveAsPath(
-        session.activeDb
-          .replace(/\/tmp\/untitled_\d+\.db$/i, "/saved.db")
+        session.activeDb.replace(/\/tmp\/untitled_\d+\.db$/i, "/saved.db")
       );
       setSaveAsError(null);
       setActiveModal("saveAs");
@@ -421,7 +475,7 @@ export function Workbench({ session, onSessionChange, onLogout }: WorkbenchProps
     }
   };
 
-  // Run single statement (used by Run Selected & Tx controls)
+  // Run single statement (used by Run Selected, Tx controls, and empty-state quick preview)
   const executeSingleSql = useCallback(
     async (statement: string) => {
       const trimmed = statement.trim();
@@ -458,6 +512,7 @@ export function Workbench({ session, onSessionChange, onLogout }: WorkbenchProps
 
         const r = data.result;
         setConnStatus("CONNECTED");
+        setLastLatencyMs(r.elapsedMs);
         setMessages((prev) => [r, ...prev]);
 
         if (r.kind === "result_set") {
@@ -468,6 +523,8 @@ export function Workbench({ session, onSessionChange, onLogout }: WorkbenchProps
           );
           pushWireLog("QUERY", "OK", r.elapsedMs, `RESULT_SET (${r.rows?.length ?? 0} rows)`);
         } else if (r.kind === "update_ok") {
+          if (/^\s*begin\b/i.test(trimmed)) setTxActive(true);
+          if (/^\s*(commit|rollback)\b/i.test(trimmed)) setTxActive(false);
           setOutputTab("messages");
           setStatusNote(`${r.message || "OK"} (${r.elapsedMs.toFixed(2)} ms)`);
           pushWireLog("QUERY", "OK", r.elapsedMs, r.message || "UPDATE_OK");
@@ -525,6 +582,7 @@ export function Workbench({ session, onSessionChange, onLogout }: WorkbenchProps
       }
 
       setConnStatus("CONNECTED");
+      if (typeof data.totalMs === "number") setLastLatencyMs(data.totalMs);
       const batchResults = data.results;
       setMessages((prev) => [...[...batchResults].reverse(), ...prev]);
 
@@ -534,6 +592,10 @@ export function Workbench({ session, onSessionChange, onLogout }: WorkbenchProps
       for (const r of batchResults) {
         if (r.kind === "result_set") latestRs = r;
         if (r.kind === "error") hasError = true;
+        if (r.kind === "update_ok" && r.sql) {
+          if (/^\s*begin\b/i.test(r.sql)) setTxActive(true);
+          if (/^\s*(commit|rollback)\b/i.test(r.sql)) setTxActive(false);
+        }
         if (r.sql && /\b(create|drop|alter)\b/i.test(r.sql)) sawDdl = true;
       }
 
@@ -570,7 +632,6 @@ export function Workbench({ session, onSessionChange, onLogout }: WorkbenchProps
         return;
       }
     }
-    // Fallback to entire editor text if no selection is highlighted
     void executeSingleSql(sql);
   };
 
@@ -612,48 +673,56 @@ export function Workbench({ session, onSessionChange, onLogout }: WorkbenchProps
     updateSql((prev) => (prev.trim() ? `${prev.trimEnd()}\n\n${query}\n` : `${query}\n`));
   };
 
+  const handleQuickQueryTable = (tableName: string) => {
+    const query = `SELECT * FROM ${tableName} LIMIT 50;`;
+    updateSql(query);
+    void executeSingleSql(query);
+  };
+
   const menuItemClass =
-    "flex w-full items-center justify-between px-3 py-1.5 text-left text-[12px] hover:bg-[var(--bg-active)]";
+    "flex w-full items-center justify-between rounded-[4px] px-2.5 py-1.5 text-left text-[12px] hover:bg-[var(--bg-hover)]";
+
+  const dropdownStyle: React.CSSProperties = {
+    backgroundColor: "var(--bg-surface)",
+    border: "1px solid var(--border)",
+    borderRadius: "6px",
+  };
 
   return (
     <div
       className="flex h-full flex-col overflow-hidden"
       style={{ backgroundColor: "var(--bg-frame)", color: "var(--text-primary)" }}
     >
-      {/* Top Menubar */}
+      {/* Top Menubar (36px) */}
       <header
         ref={menubarRef}
-        className="flex h-8 shrink-0 items-center justify-between px-2 select-none"
+        className="flex h-9 shrink-0 items-center justify-between px-2.5 select-none"
         style={{
           backgroundColor: "var(--bg-menubar)",
           borderBottom: "1px solid var(--border)",
         }}
       >
-        {/* Left: App title + Real Dropdown Menus */}
-        <div className="flex h-full items-center gap-0.5">
-          <span className="mr-2 px-1.5 text-[12px] font-bold tracking-tight">Tdb Net</span>
+        {/* Left: Compact Mark + Dropdown Menus */}
+        <div className="flex items-center gap-1">
+          <div className="mr-2 flex items-center gap-1.5 px-1">
+            <Database className="h-3.5 w-3.5" style={{ color: "var(--accent)" }} />
+            <span className="text-[12.5px] font-semibold tracking-tight">Tdb Net</span>
+          </div>
 
           {/* File Menu */}
-          <div className="relative h-full">
+          <div className="relative">
             <button
               type="button"
               onClick={() => setOpenMenu(openMenu === "file" ? null : "file")}
-              className="h-full px-2.5 text-[12px]"
+              className="rounded-[6px] px-2.5 py-1 text-[12px] font-medium transition-colors hover:bg-[var(--bg-hover)]"
               style={{
-                backgroundColor: openMenu === "file" ? "var(--bg-active)" : "transparent",
+                backgroundColor: openMenu === "file" ? "var(--bg-hover)" : "transparent",
               }}
             >
               File
             </button>
             {openMenu === "file" && (
-              <div
-                className="absolute left-0 top-full z-40 w-56 py-1"
-                style={{
-                  backgroundColor: "var(--bg-surface)",
-                  border: "1px solid var(--border)",
-                  borderRadius: "2px",
-                }}
-              >
+              <div className="absolute left-0 top-full z-40 mt-1 w-56 p-1 shadow-sm" style={dropdownStyle}>
                 <button
                   type="button"
                   className={menuItemClass}
@@ -738,31 +807,24 @@ export function Workbench({ session, onSessionChange, onLogout }: WorkbenchProps
           </div>
 
           {/* User Menu */}
-          <div className="relative h-full">
+          <div className="relative">
             <button
               type="button"
               onClick={() => setOpenMenu(openMenu === "user" ? null : "user")}
-              className="h-full px-2.5 text-[12px]"
+              className="rounded-[6px] px-2.5 py-1 text-[12px] font-medium transition-colors hover:bg-[var(--bg-hover)]"
               style={{
-                backgroundColor: openMenu === "user" ? "var(--bg-active)" : "transparent",
+                backgroundColor: openMenu === "user" ? "var(--bg-hover)" : "transparent",
               }}
             >
               User
             </button>
             {openMenu === "user" && (
-              <div
-                className="absolute left-0 top-full z-40 w-56 py-1"
-                style={{
-                  backgroundColor: "var(--bg-surface)",
-                  border: "1px solid var(--border)",
-                  borderRadius: "2px",
-                }}
-              >
+              <div className="absolute left-0 top-full z-40 mt-1 w-56 p-1 shadow-sm" style={dropdownStyle}>
                 <div
-                  className="px-3 py-1.5 font-mono text-[11px]"
+                  className="px-2.5 py-1.5 font-mono text-[11px]"
                   style={{ color: "var(--text-secondary)" }}
                 >
-                  Current User ({session.user}) — {session.role}
+                  {session.user} ({session.role})
                 </div>
                 <div className="my-1" style={{ borderTop: "1px solid var(--border)" }} />
                 <button
@@ -790,26 +852,19 @@ export function Workbench({ session, onSessionChange, onLogout }: WorkbenchProps
           </div>
 
           {/* View Menu */}
-          <div className="relative h-full">
+          <div className="relative">
             <button
               type="button"
               onClick={() => setOpenMenu(openMenu === "view" ? null : "view")}
-              className="h-full px-2.5 text-[12px]"
+              className="rounded-[6px] px-2.5 py-1 text-[12px] font-medium transition-colors hover:bg-[var(--bg-hover)]"
               style={{
-                backgroundColor: openMenu === "view" ? "var(--bg-active)" : "transparent",
+                backgroundColor: openMenu === "view" ? "var(--bg-hover)" : "transparent",
               }}
             >
               View
             </button>
             {openMenu === "view" && (
-              <div
-                className="absolute left-0 top-full z-40 w-56 py-1"
-                style={{
-                  backgroundColor: "var(--bg-surface)",
-                  border: "1px solid var(--border)",
-                  borderRadius: "2px",
-                }}
-              >
+              <div className="absolute left-0 top-full z-40 mt-1 w-60 p-1 shadow-sm" style={dropdownStyle}>
                 <button
                   type="button"
                   className={menuItemClass}
@@ -819,7 +874,9 @@ export function Workbench({ session, onSessionChange, onLogout }: WorkbenchProps
                   }}
                 >
                   <span>Toggle Explorer</span>
-                  <span className="font-mono text-[10px]">{showExplorer ? "ON" : "OFF"}</span>
+                  <span className="font-mono text-[10px]" style={{ color: "var(--text-muted)" }}>
+                    {showExplorer ? "ON" : "OFF"}
+                  </span>
                 </button>
                 <button
                   type="button"
@@ -833,7 +890,9 @@ export function Workbench({ session, onSessionChange, onLogout }: WorkbenchProps
                   }}
                 >
                   <span>Toggle Wire Inspector</span>
-                  <span className="font-mono text-[10px]">{showWireInspector ? "ON" : "OFF"}</span>
+                  <span className="font-mono text-[10px]" style={{ color: "var(--text-muted)" }}>
+                    {showWireInspector ? "ON" : "OFF"}
+                  </span>
                 </button>
                 <div className="my-1" style={{ borderTop: "1px solid var(--border)" }} />
                 <button
@@ -844,34 +903,29 @@ export function Workbench({ session, onSessionChange, onLogout }: WorkbenchProps
                     setOpenMenu(null);
                   }}
                 >
-                  <span>Light / Dark Classic Theme</span>
-                  <span className="font-mono text-[10px]">{theme.toUpperCase()}</span>
+                  <span>Switch Theme</span>
+                  <span className="font-mono text-[10px]" style={{ color: "var(--text-muted)" }}>
+                    {theme.toUpperCase()}
+                  </span>
                 </button>
               </div>
             )}
           </div>
 
           {/* Help Menu */}
-          <div className="relative h-full">
+          <div className="relative">
             <button
               type="button"
               onClick={() => setOpenMenu(openMenu === "help" ? null : "help")}
-              className="h-full px-2.5 text-[12px]"
+              className="rounded-[6px] px-2.5 py-1 text-[12px] font-medium transition-colors hover:bg-[var(--bg-hover)]"
               style={{
-                backgroundColor: openMenu === "help" ? "var(--bg-active)" : "transparent",
+                backgroundColor: openMenu === "help" ? "var(--bg-hover)" : "transparent",
               }}
             >
               Help
             </button>
             {openMenu === "help" && (
-              <div
-                className="absolute left-0 top-full z-40 w-64 py-1"
-                style={{
-                  backgroundColor: "var(--bg-surface)",
-                  border: "1px solid var(--border)",
-                  borderRadius: "2px",
-                }}
-              >
+              <div className="absolute left-0 top-full z-40 mt-1 w-64 p-1 shadow-sm" style={dropdownStyle}>
                 <button
                   type="button"
                   className={menuItemClass}
@@ -890,7 +944,7 @@ export function Workbench({ session, onSessionChange, onLogout }: WorkbenchProps
                     router.push("/install");
                   }}
                 >
-                  <span>Vercel &amp; Port 9090 Tunnel Guide (/install)</span>
+                  <span>Server &amp; Port 9090 Guide (/install)</span>
                 </button>
                 <div className="my-1" style={{ borderTop: "1px solid var(--border)" }} />
                 <button
@@ -908,25 +962,31 @@ export function Workbench({ session, onSessionChange, onLogout }: WorkbenchProps
           </div>
         </div>
 
-        {/* Right: Connection Badge + Theme Toggle */}
+        {/* Right: Single Connection Pill + Theme Segmented Toggle */}
         <div className="flex items-center gap-2">
-          <span className="font-mono text-[11px]" style={{ color: "var(--text-secondary)" }}>
-            {session.user}@{session.host}:{session.port}
-          </span>
-          <span
-            className="px-1.5 py-0.5 font-mono text-[10px] font-semibold"
+          <button
+            type="button"
+            onClick={() => setActiveModal("connInfo")}
+            className="inline-flex h-[24px] items-center gap-1.5 rounded-[6px] px-2.5 font-mono text-[11px] transition-colors hover:bg-[var(--bg-hover)]"
             style={{
-              backgroundColor:
-                connStatus === "CONNECTED" ? "var(--status-ok-bg)" : "var(--status-err-bg)",
-              color:
-                connStatus === "CONNECTED" ? "var(--status-ok-text)" : "var(--status-err-text)",
-              border: `1px solid ${connStatus === "CONNECTED" ? "var(--status-ok)" : "var(--status-err)"}`,
-              borderRadius: "2px",
+              backgroundColor: "var(--bg-surface)",
+              border: "1px solid var(--border)",
+              color: "var(--text-secondary)",
             }}
+            title="Inspect connection target and latency"
           >
-            {connStatus}
-          </span>
-          <ThemeToggleButton className="h-[22px] px-2 text-[11px]" />
+            <span
+              className="h-2 w-2 rounded-full"
+              style={{
+                backgroundColor:
+                  connStatus === "CONNECTED" ? "var(--status-ok)" : "var(--status-err)",
+              }}
+            />
+            <span>
+              {session.user}@{session.host}:{session.port}
+            </span>
+          </button>
+          <ThemeToggleButton />
         </div>
       </header>
 
@@ -951,18 +1011,73 @@ export function Workbench({ session, onSessionChange, onLogout }: WorkbenchProps
           </>
         )}
 
-        {/* Right Content: Vertically Split Editor + Results */}
-        <div ref={rightPaneRef} className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
-          {/* Top Half: SQL Query Editor */}
+        {/* Right Content: Padded 8px shell gap with rounded 6px recessed panels */}
+        <div
+          ref={rightPaneRef}
+          className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden p-2 pl-1"
+        >
+          {/* Top Pane: Multi-Tab SQL Query Editor */}
           <div
             style={{ height: `${editorPercent}%` }}
-            className="flex min-h-0 flex-col overflow-hidden"
+            className="tdb-panel flex min-h-0 flex-col overflow-hidden"
           >
-            {/* SQL Toolbar */}
+            {/* Query Tab Strip */}
             <div
-              className="flex h-9 shrink-0 items-center justify-between gap-2 px-2"
+              className="flex h-8 shrink-0 items-center overflow-x-auto px-1.5 select-none"
               style={{
-                backgroundColor: "var(--bg-menubar)",
+                backgroundColor: "var(--bg-subtle)",
+                borderBottom: "1px solid var(--border)",
+              }}
+            >
+              <div className="flex h-full items-center gap-1 pt-1">
+                {tabs.map((tab) => {
+                  const isActive = tab.id === activeTab?.id;
+                  return (
+                    <div
+                      key={tab.id}
+                      onClick={() => setActiveTabId(tab.id)}
+                      className="group relative flex h-full cursor-pointer items-center gap-1.5 rounded-t-[6px] px-2.5 text-[11.5px] font-medium"
+                      style={{
+                        backgroundColor: isActive ? "var(--bg-surface)" : "transparent",
+                        color: isActive ? "var(--text-primary)" : "var(--text-secondary)",
+                        borderTop: isActive ? "1px solid var(--border)" : "1px solid transparent",
+                        borderLeft: isActive ? "1px solid var(--border)" : "1px solid transparent",
+                        borderRight: isActive ? "1px solid var(--border)" : "1px solid transparent",
+                        marginBottom: isActive ? "-1px" : "0px",
+                      }}
+                    >
+                      <span className="whitespace-nowrap">{tab.title}</span>
+                      {tabs.length > 1 && (
+                        <button
+                          type="button"
+                          onClick={(e) => handleCloseTab(tab.id, e)}
+                          className="rounded-[4px] p-0.5 opacity-60 hover:bg-[var(--bg-hover)] hover:opacity-100"
+                          aria-label={`Close ${tab.title}`}
+                        >
+                          <X className="h-3 w-3" />
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
+                <button
+                  type="button"
+                  onClick={handleAddTab}
+                  className="mb-1 ml-0.5 flex h-6 w-6 items-center justify-center rounded-[5px] hover:bg-[var(--bg-hover)]"
+                  style={{ color: "var(--text-secondary)" }}
+                  title="New query tab"
+                  aria-label="New query tab"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            </div>
+
+            {/* Streamlined SQL Toolbar */}
+            <div
+              className="flex h-10 shrink-0 items-center justify-between gap-2 px-2.5"
+              style={{
+                backgroundColor: "var(--bg-surface)",
                 borderBottom: "1px solid var(--border)",
               }}
             >
@@ -972,54 +1087,86 @@ export function Workbench({ session, onSessionChange, onLogout }: WorkbenchProps
                   disabled={executing}
                   onClick={() => void handleRunAll()}
                   className="tdb-btn tdb-btn-primary"
-                  title="Split and execute all statements sequentially"
+                  title="Execute all statements sequentially (Cmd/Ctrl+Enter)"
                 >
-                  <Play className="h-3.5 w-3.5" />
-                  Run All
+                  <Play className="h-3 w-3 fill-current" />
+                  <span>Run All</span>
                 </button>
                 <button
                   type="button"
                   disabled={executing}
                   onClick={handleRunSelectedButton}
                   className="tdb-btn"
-                  title="Execute highlighted SQL selection (Cmd/Ctrl+Enter)"
+                  title="Execute selected SQL (Cmd/Ctrl+Shift+Enter)"
                 >
                   <PlaySquare className="h-3.5 w-3.5" />
-                  Run Selected
+                  <span>Run Selected</span>
                 </button>
+              </div>
 
-                <div className="mx-1 h-4 w-px" style={{ backgroundColor: "var(--border-strong)" }} />
-
-                <button
-                  type="button"
-                  disabled={executing}
-                  onClick={() => void executeSingleSql("BEGIN;")}
-                  className="tdb-btn"
+              {/* Middle: Segmented Transaction Pill */}
+              <div className="flex items-center gap-2">
+                {txActive && (
+                  <span
+                    className="rounded-[4px] px-1.5 py-0.5 font-mono text-[10px] font-semibold"
+                    style={{
+                      backgroundColor: "var(--status-warn-bg)",
+                      color: "var(--status-warn-text)",
+                      border: "1px solid var(--status-warn-border)",
+                    }}
+                  >
+                    TX ACTIVE
+                  </span>
+                )}
+                <div
+                  role="group"
+                  aria-label="Transaction control"
+                  className="inline-flex h-[26px] items-center overflow-hidden rounded-[6px]"
+                  style={{
+                    backgroundColor: "var(--bg-subtle)",
+                    border: `1px solid ${txActive ? "var(--status-warn)" : "var(--border)"}`,
+                  }}
                 >
-                  <PlayCircle className="h-3.5 w-3.5" />
-                  Begin Tx
-                </button>
-                <button
-                  type="button"
-                  disabled={executing}
-                  onClick={() => void executeSingleSql("COMMIT;")}
-                  className="tdb-btn"
-                >
-                  <GitCommitHorizontal className="h-3.5 w-3.5" />
-                  Commit
-                </button>
-                <button
-                  type="button"
-                  disabled={executing}
-                  onClick={() => void executeSingleSql("ROLLBACK;")}
-                  className="tdb-btn"
-                >
-                  <Undo2 className="h-3.5 w-3.5" />
-                  Rollback
-                </button>
+                  <button
+                    type="button"
+                    disabled={executing}
+                    onClick={() => void executeSingleSql("BEGIN;")}
+                    className="h-full px-2.5 text-[11.5px] font-medium transition-colors hover:bg-[var(--bg-hover)] disabled:opacity-45"
+                    style={{
+                      color: txActive ? "var(--status-warn-text)" : "var(--text-primary)",
+                      borderRight: "1px solid var(--border)",
+                    }}
+                  >
+                    Begin
+                  </button>
+                  <button
+                    type="button"
+                    disabled={executing}
+                    onClick={() => void executeSingleSql("COMMIT;")}
+                    className="h-full px-2.5 text-[11.5px] font-medium transition-colors hover:bg-[var(--bg-hover)] disabled:opacity-45"
+                    style={{
+                      color: txActive ? "var(--status-ok-text)" : "var(--text-primary)",
+                      borderRight: "1px solid var(--border)",
+                    }}
+                  >
+                    Commit
+                  </button>
+                  <button
+                    type="button"
+                    disabled={executing}
+                    onClick={() => void executeSingleSql("ROLLBACK;")}
+                    className="h-full px-2.5 text-[11.5px] font-medium transition-colors hover:bg-[var(--bg-hover)] disabled:opacity-45"
+                    style={{
+                      color: txActive ? "var(--status-err-text)" : "var(--text-primary)",
+                    }}
+                  >
+                    Rollback
+                  </button>
+                </div>
+              </div>
 
-                <div className="mx-1 h-4 w-px" style={{ backgroundColor: "var(--border-strong)" }} />
-
+              {/* Right: Save + Clear */}
+              <div className="flex items-center gap-1.5">
                 <button
                   type="button"
                   disabled={saving}
@@ -1028,25 +1175,21 @@ export function Workbench({ session, onSessionChange, onLogout }: WorkbenchProps
                   title="Checkpoint database or Save As if TEMP (Cmd/Ctrl+S)"
                 >
                   <Save className="h-3.5 w-3.5" />
-                  {session.isTemporary ? "Save As..." : "Save"}
+                  <span>{session.isTemporary ? "Save As..." : "Save"}</span>
                 </button>
                 <button
                   type="button"
                   onClick={() => {
                     updateSql("");
-                    setStatusNote("Editor cleared (saved to localStorage)");
+                    setStatusNote("Editor cleared");
                   }}
-                  className="tdb-btn"
+                  className="tdb-btn tdb-btn-ghost"
                   title="Clear SQL editor"
                 >
                   <Trash2 className="h-3.5 w-3.5" />
-                  Clear
+                  <span>Clear</span>
                 </button>
               </div>
-
-              <span className="font-mono text-[11px]" style={{ color: "var(--text-muted)" }}>
-                {draftRestored ? "Draft persisted • " : "Auto-saved • "}Cmd/Ctrl+Enter
-              </span>
             </div>
 
             <SqlEditor
@@ -1066,8 +1209,8 @@ export function Workbench({ session, onSessionChange, onLogout }: WorkbenchProps
             title="Drag to resize SQL Editor and Results Pane"
           />
 
-          {/* Bottom Half: Preview / Output Pane */}
-          <div className="min-h-0 flex-1 overflow-hidden">
+          {/* Bottom Pane: Results & Inspection */}
+          <div className="tdb-panel min-h-0 flex-1 overflow-hidden">
             <ResultsPane
               activeTab={outputTab}
               onSelectTab={setOutputTab}
@@ -1080,6 +1223,7 @@ export function Workbench({ session, onSessionChange, onLogout }: WorkbenchProps
               onSessionChange={onSessionChange}
               onRefreshSchema={refreshSchema}
               onRunEditorSql={handleRunAll}
+              onQuickQueryTable={handleQuickQueryTable}
               onOpenSaveAs={() => {
                 setSaveAsPath(session.activeDb);
                 setSaveAsError(null);
@@ -1090,21 +1234,111 @@ export function Workbench({ session, onSessionChange, onLogout }: WorkbenchProps
         </div>
       </div>
 
-      {/* Status Bar */}
+      {/* Bottom Status Bar (26px) */}
       <footer
-        className="flex h-6 shrink-0 items-center justify-between px-3 font-mono text-[11px]"
+        className="flex h-[26px] shrink-0 items-center justify-between px-3 font-mono text-[11px]"
         style={{
           backgroundColor: "var(--bg-menubar)",
           borderTop: "1px solid var(--border)",
           color: "var(--text-secondary)",
         }}
       >
-        <span className="truncate">{statusNote}</span>
-        <span className="shrink-0">
-          {basenameOfPath(session.activeDb)}
-          {session.isTemporary ? " [TEMP]" : ""}
-        </span>
+        <div className="flex min-w-0 items-center gap-2">
+          <span
+            className="font-semibold"
+            style={{ color: txActive ? "var(--status-warn-text)" : "var(--text-primary)" }}
+          >
+            {txActive ? "TX: Active" : "TX: Auto-commit"}
+          </span>
+          <span style={{ color: "var(--text-muted)" }}>·</span>
+          <span>TinyDB C++23 / FFM</span>
+          {statusNote !== "Ready" && (
+            <>
+              <span style={{ color: "var(--text-muted)" }}>·</span>
+              <span className="truncate" style={{ color: "var(--text-muted)" }}>
+                {statusNote}
+              </span>
+            </>
+          )}
+        </div>
+        <div className="flex shrink-0 items-center gap-2">
+          <span>
+            {basenameOfPath(session.activeDb)}
+            {schema ? ` (${formatBytes(schema.sizeBytes)})` : ""}
+            {session.isTemporary ? " [TEMP]" : ""}
+          </span>
+          <span style={{ color: "var(--text-muted)" }}>·</span>
+          <span>UTF-8</span>
+        </div>
       </footer>
+
+      {/* Modal: Connection Details */}
+      {activeModal === "connInfo" && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4"
+          style={{ backgroundColor: "rgba(0,0,0,0.45)" }}
+        >
+          <div className="tdb-panel w-full max-w-[400px] overflow-hidden shadow-md">
+            <div
+              className="flex items-center justify-between px-3.5 py-2.5"
+              style={{
+                backgroundColor: "var(--bg-subtle)",
+                borderBottom: "1px solid var(--border)",
+              }}
+            >
+              <span className="text-[12px] font-semibold">Connection Details</span>
+              <button
+                type="button"
+                onClick={() => setActiveModal(null)}
+                className="tdb-btn tdb-btn-ghost h-[22px] w-[22px] p-0"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+            <div className="space-y-3 p-4 text-[12px]">
+              <div className="grid grid-cols-2 gap-2 font-mono">
+                <div style={{ color: "var(--text-secondary)" }}>Status:</div>
+                <div
+                  className="font-semibold"
+                  style={{
+                    color:
+                      connStatus === "CONNECTED" ? "var(--status-ok-text)" : "var(--status-err-text)",
+                  }}
+                >
+                  {connStatus}
+                </div>
+                <div style={{ color: "var(--text-secondary)" }}>Target:</div>
+                <div>
+                  {session.host}:{session.port}
+                </div>
+                <div style={{ color: "var(--text-secondary)" }}>User:</div>
+                <div>{session.user}</div>
+                <div style={{ color: "var(--text-secondary)" }}>Last Latency:</div>
+                <div>{lastLatencyMs !== null ? `${lastLatencyMs.toFixed(2)} ms` : "-"}</div>
+              </div>
+              <div className="flex justify-end gap-2 pt-2" style={{ borderTop: "1px solid var(--border)" }}>
+                <button
+                  type="button"
+                  onClick={() => {
+                    void refreshSchema();
+                    setActiveModal(null);
+                  }}
+                  className="tdb-btn"
+                >
+                  Refresh Schema
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setActiveModal(null)}
+                  className="tdb-btn tdb-btn-primary"
+                >
+                  Close
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Modal: Open Database */}
       {activeModal === "openDb" && (
@@ -1112,18 +1346,11 @@ export function Workbench({ session, onSessionChange, onLogout }: WorkbenchProps
           className="fixed inset-0 z-50 flex items-center justify-center p-4"
           style={{ backgroundColor: "rgba(0,0,0,0.45)" }}
         >
-          <div
-            className="w-full max-w-[480px]"
-            style={{
-              backgroundColor: "var(--bg-surface)",
-              border: "1px solid var(--border)",
-              borderRadius: "2px",
-            }}
-          >
+          <div className="tdb-panel w-full max-w-[480px] overflow-hidden shadow-md">
             <div
-              className="flex items-center justify-between px-3 py-2"
+              className="flex items-center justify-between px-3.5 py-2.5"
               style={{
-                backgroundColor: "var(--bg-menubar)",
+                backgroundColor: "var(--bg-subtle)",
                 borderBottom: "1px solid var(--border)",
               }}
             >
@@ -1131,7 +1358,7 @@ export function Workbench({ session, onSessionChange, onLogout }: WorkbenchProps
               <button
                 type="button"
                 onClick={() => setActiveModal(null)}
-                className="tdb-btn h-[22px] px-1.5"
+                className="tdb-btn tdb-btn-ghost h-[22px] w-[22px] p-0"
               >
                 <X className="h-3.5 w-3.5" />
               </button>
@@ -1172,12 +1399,11 @@ export function Workbench({ session, onSessionChange, onLogout }: WorkbenchProps
               </div>
               {openDbError && (
                 <div
-                  className="p-2 text-[12px]"
+                  className="rounded-[6px] p-2.5 text-[12px]"
                   style={{
                     backgroundColor: "var(--status-err-bg)",
-                    border: "1px solid var(--status-err)",
+                    border: "1px solid var(--status-err-border)",
                     color: "var(--status-err-text)",
-                    borderRadius: "2px",
                   }}
                 >
                   {openDbError}
@@ -1226,18 +1452,11 @@ export function Workbench({ session, onSessionChange, onLogout }: WorkbenchProps
           className="fixed inset-0 z-50 flex items-center justify-center p-4"
           style={{ backgroundColor: "rgba(0,0,0,0.45)" }}
         >
-          <div
-            className="w-full max-w-[460px]"
-            style={{
-              backgroundColor: "var(--bg-surface)",
-              border: "1px solid var(--border)",
-              borderRadius: "2px",
-            }}
-          >
+          <div className="tdb-panel w-full max-w-[460px] overflow-hidden shadow-md">
             <div
-              className="flex items-center justify-between px-3 py-2"
+              className="flex items-center justify-between px-3.5 py-2.5"
               style={{
-                backgroundColor: "var(--bg-menubar)",
+                backgroundColor: "var(--bg-subtle)",
                 borderBottom: "1px solid var(--border)",
               }}
             >
@@ -1245,7 +1464,7 @@ export function Workbench({ session, onSessionChange, onLogout }: WorkbenchProps
               <button
                 type="button"
                 onClick={() => setActiveModal(null)}
-                className="tdb-btn h-[22px] px-1.5"
+                className="tdb-btn tdb-btn-ghost h-[22px] w-[22px] p-0"
               >
                 <X className="h-3.5 w-3.5" />
               </button>
@@ -1267,19 +1486,18 @@ export function Workbench({ session, onSessionChange, onLogout }: WorkbenchProps
                   placeholder="~/.tinydb/my_project.db"
                   className="tdb-input w-full font-mono"
                 />
-                <p className="mt-1 text-[11px]" style={{ color: "var(--text-muted)" }}>
+                <p className="mt-1.5 text-[11px]" style={{ color: "var(--text-muted)" }}>
                   Checkpoints the active engine, moves the database file to the target path, and
                   reopens it as a permanent file.
                 </p>
               </div>
               {saveAsError && (
                 <div
-                  className="p-2 text-[12px]"
+                  className="rounded-[6px] p-2.5 text-[12px]"
                   style={{
                     backgroundColor: "var(--status-err-bg)",
-                    border: "1px solid var(--status-err)",
+                    border: "1px solid var(--status-err-border)",
                     color: "var(--status-err-text)",
-                    borderRadius: "2px",
                   }}
                 >
                   {saveAsError}
@@ -1312,18 +1530,11 @@ export function Workbench({ session, onSessionChange, onLogout }: WorkbenchProps
           className="fixed inset-0 z-50 flex items-center justify-center p-4"
           style={{ backgroundColor: "rgba(0,0,0,0.45)" }}
         >
-          <div
-            className="w-full max-w-[460px]"
-            style={{
-              backgroundColor: "var(--bg-surface)",
-              border: "1px solid var(--border)",
-              borderRadius: "2px",
-            }}
-          >
+          <div className="tdb-panel w-full max-w-[460px] overflow-hidden shadow-md">
             <div
-              className="flex items-center justify-between px-3 py-2"
+              className="flex items-center justify-between px-3.5 py-2.5"
               style={{
-                backgroundColor: "var(--bg-menubar)",
+                backgroundColor: "var(--bg-subtle)",
                 borderBottom: "1px solid var(--border)",
               }}
             >
@@ -1331,7 +1542,7 @@ export function Workbench({ session, onSessionChange, onLogout }: WorkbenchProps
               <button
                 type="button"
                 onClick={() => setActiveModal(null)}
-                className="tdb-btn h-[22px] px-1.5"
+                className="tdb-btn tdb-btn-ghost h-[22px] w-[22px] p-0"
               >
                 <X className="h-3.5 w-3.5" />
               </button>
@@ -1379,18 +1590,11 @@ export function Workbench({ session, onSessionChange, onLogout }: WorkbenchProps
           className="fixed inset-0 z-50 flex items-center justify-center p-4"
           style={{ backgroundColor: "rgba(0,0,0,0.45)" }}
         >
-          <div
-            className="w-full max-w-[540px]"
-            style={{
-              backgroundColor: "var(--bg-surface)",
-              border: "1px solid var(--border)",
-              borderRadius: "2px",
-            }}
-          >
+          <div className="tdb-panel w-full max-w-[540px] overflow-hidden shadow-md">
             <div
-              className="flex items-center justify-between px-3 py-2"
+              className="flex items-center justify-between px-3.5 py-2.5"
               style={{
-                backgroundColor: "var(--bg-menubar)",
+                backgroundColor: "var(--bg-subtle)",
                 borderBottom: "1px solid var(--border)",
               }}
             >
@@ -1398,7 +1602,7 @@ export function Workbench({ session, onSessionChange, onLogout }: WorkbenchProps
               <button
                 type="button"
                 onClick={() => setActiveModal(null)}
-                className="tdb-btn h-[22px] px-1.5"
+                className="tdb-btn tdb-btn-ghost h-[22px] w-[22px] p-0"
               >
                 <X className="h-3.5 w-3.5" />
               </button>
@@ -1423,18 +1627,11 @@ export function Workbench({ session, onSessionChange, onLogout }: WorkbenchProps
           className="fixed inset-0 z-50 flex items-center justify-center p-4"
           style={{ backgroundColor: "rgba(0,0,0,0.45)" }}
         >
-          <div
-            className="w-full max-w-[400px]"
-            style={{
-              backgroundColor: "var(--bg-surface)",
-              border: "1px solid var(--border)",
-              borderRadius: "2px",
-            }}
-          >
+          <div className="tdb-panel w-full max-w-[400px] overflow-hidden shadow-md">
             <div
-              className="flex items-center justify-between px-3 py-2"
+              className="flex items-center justify-between px-3.5 py-2.5"
               style={{
-                backgroundColor: "var(--bg-menubar)",
+                backgroundColor: "var(--bg-subtle)",
                 borderBottom: "1px solid var(--border)",
               }}
             >
@@ -1442,7 +1639,7 @@ export function Workbench({ session, onSessionChange, onLogout }: WorkbenchProps
               <button
                 type="button"
                 onClick={() => setActiveModal(null)}
-                className="tdb-btn h-[22px] px-1.5"
+                className="tdb-btn tdb-btn-ghost h-[22px] w-[22px] p-0"
               >
                 <X className="h-3.5 w-3.5" />
               </button>
@@ -1450,8 +1647,8 @@ export function Workbench({ session, onSessionChange, onLogout }: WorkbenchProps
             <div className="space-y-2 p-4 text-[12px]">
               <div className="font-semibold">Tdb Net v1.0</div>
               <div style={{ color: "var(--text-secondary)" }}>
-                Classic desktop-style SQL workbench for TinyDB over the binary TCP wire protocol
-                (port 9090), compatible with localhost and Vercel deployments.
+                Desktop SQL workbench for TinyDB over the binary TCP wire protocol (port 9090),
+                compatible with localhost and Vercel deployments.
               </div>
             </div>
           </div>
