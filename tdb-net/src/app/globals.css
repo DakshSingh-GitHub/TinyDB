@@ -96,24 +96,74 @@ body {
   scroll-behavior: smooth;
 }
 
-@media (prefers-reduced-motion: no-preference) {
-  @supports ((animation-timeline: view()) and (animation-range: entry)) {
-    @keyframes tdb-reveal-in {
-      from {
-        opacity: 0.25;
-        translate: 0 18px;
-      }
-      to {
-        opacity: 1;
-        translate: 0 0;
-      }
-    }
+/* Landing page obsidian / hairline visual system */
+:root,
+[data-theme="light"] {
+  --landing-bg: #f8fafc;
+  --landing-surface: #ffffff;
+  --landing-surface-2: #f1f5f9;
+  --landing-border: rgba(15, 23, 42, 0.09);
+  --landing-border-strong: rgba(15, 23, 42, 0.16);
+  --landing-cobalt: #2563eb;
+  --landing-emerald: #059669;
+  --landing-dot: rgba(15, 23, 42, 0.09);
+  --landing-glow: rgba(37, 99, 235, 0.09);
+}
 
-    .tdb-reveal {
-      animation: tdb-reveal-in auto linear both;
-      animation-timeline: view();
-      animation-range: entry 0% entry 28%;
+[data-theme="dark"] {
+  --landing-bg: #090a0d;
+  --landing-surface: #0f1117;
+  --landing-surface-2: #151821;
+  --landing-border: rgba(255, 255, 255, 0.08);
+  --landing-border-strong: rgba(255, 255, 255, 0.15);
+  --landing-cobalt: #3b82f6;
+  --landing-emerald: #10b981;
+  --landing-dot: rgba(255, 255, 255, 0.075);
+  --landing-glow: rgba(59, 130, 246, 0.12);
+}
+
+.tdb-hero-backdrop {
+  background-image:
+    radial-gradient(ellipse 70% 55% at 50% -10%, var(--landing-glow), transparent 70%),
+    radial-gradient(var(--landing-dot) 1px, transparent 1px);
+  background-size: 100% 100%, 20px 20px;
+}
+
+.tdb-bento-card {
+  background-color: var(--landing-surface);
+  border: 1px solid var(--landing-border);
+  border-radius: 10px;
+  transition: border-color 180ms ease-out, background-color 180ms ease-out;
+}
+
+.tdb-bento-card:hover {
+  border-color: var(--landing-border-strong);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  @keyframes tdb-dash-flow {
+    to {
+      stroke-dashoffset: -24;
     }
+  }
+
+  .tdb-flow-dash {
+    animation: tdb-dash-flow 1.8s linear infinite;
+  }
+
+  @keyframes tdb-pulse-soft {
+    0%, 100% {
+      opacity: 1;
+      transform: scale(1);
+    }
+    50% {
+      opacity: 0.45;
+      transform: scale(0.88);
+    }
+  }
+
+  .tdb-ping-dot {
+    animation: tdb-pulse-soft 2s ease-in-out infinite;
   }
 }
 
