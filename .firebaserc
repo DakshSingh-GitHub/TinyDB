@@ -1,0 +1,14 @@
+{
+  "projects": {
+    "default": "vlyxir-96a0b"
+  },
+  "targets": {
+    "vlyxir-96a0b": {
+      "hosting": {
+        "tinydb-net": [
+          "tinydb-net"
+        ]
+      }
+    }
+  }
+}

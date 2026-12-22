@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { FolderOpen, FilePlus2, RefreshCw, Database, X } from "lucide-react";
 import {
   buildApiHeaders,
@@ -36,6 +36,87 @@ export function FolderDbPicker({
   const [newDbName, setNewDbName] = useState<string>("");
   const [pickingNative, setPickingNative] = useState(false);
   const [localPickedNote, setLocalPickedNote] = useState<string | null>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const folderInputRef = useRef<HTMLInputElement>(null);
+
+  const isLocalhostBrowser = () => {
+    if (typeof window === "undefined") return false;
+    const h = window.location.hostname.toLowerCase();
+    return h === "localhost" || h === "127.0.0.1" || h === "::1";
+  };
+
+  const uploadLocalFiles = async (fileList: FileList | null, autoOpen: boolean) => {
+    if (!fileList || fileList.length === 0) return;
+
+    const matching = Array.from(fileList).filter((f) => {
+      const lower = f.name.toLowerCase();
+      return lower.endsWith(".db") || lower.endsWith(".db.wal");
+    });
+
+    if (matching.length === 0) {
+      setError("No .db files found in the selected item(s).");
+      return;
+    }
+
+    setOpening(true);
+    setError(null);
+    setLocalPickedNote(
+      `Uploading ${matching.length} file${matching.length === 1 ? "" : "s"} to TinyDB...`
+    );
+
+    try {
+      const formData = new FormData();
+      formData.append("autoOpen", autoOpen ? "true" : "false");
+      for (const f of matching) {
+        formData.append("files", f, f.name);
+      }
+
+      const headers = buildApiHeaders(session);
+      delete headers["Content-Type"];
+
+      const res = await fetch("/api/db/upload", {
+        method: "POST",
+        headers,
+        body: formData,
+      });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        activePath?: string;
+        isTemporary?: boolean;
+        uploadedCount?: number;
+        uploadDir?: string;
+        elapsedMs?: number;
+        error?: string;
+      };
+
+      if (!data.ok) {
+        setError(data.error || "Failed to upload database file.");
+        setLocalPickedNote(null);
+        return;
+      }
+
+      if (autoOpen && data.activePath) {
+        onWireEvent?.("OPEN_DB", "OK", data.elapsedMs ?? 0, `${data.activePath} (uploaded)`);
+        onOpened(data.activePath, Boolean(data.isTemporary));
+        return;
+      }
+
+      setLocalPickedNote(
+        `Uploaded ${data.uploadedCount ?? matching.length} database file(s) to ${data.uploadDir || "/data/.tinydb"}.`
+      );
+      if (data.uploadDir) {
+        setFolderPath(data.uploadDir);
+        void loadFolder(data.uploadDir);
+      } else {
+        void loadFolder(folderPath);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to upload database file.");
+      setLocalPickedNote(null);
+    } finally {
+      setOpening(false);
+    }
+  };
 
   const loadFolder = useCallback(
     async (pathToLoad: string) => {
@@ -137,9 +218,14 @@ export function FolderDbPicker({
   };
 
   const handlePickNativeFolder = async () => {
-    setPickingNative(true);
     setLocalPickedNote(null);
     setError(null);
+    if (!isLocalhostBrowser()) {
+      folderInputRef.current?.click();
+      return;
+    }
+
+    setPickingNative(true);
     try {
       const res = await fetch("/api/local/pick", {
         method: "POST",
@@ -160,21 +246,24 @@ export function FolderDbPicker({
       }
       if (data.cancelled) return;
       if (data.unsupported) {
-        setLocalPickedNote(
-          data.error || "Enter the full server folder path above and click Browse."
-        );
+        folderInputRef.current?.click();
       }
     } catch {
-      setLocalPickedNote("Enter the full server folder path above and click Browse.");
+      folderInputRef.current?.click();
     } finally {
       setPickingNative(false);
     }
   };
 
   const handlePickNativeDbFile = async () => {
-    setPickingNative(true);
     setLocalPickedNote(null);
     setError(null);
+    if (!isLocalhostBrowser()) {
+      fileInputRef.current?.click();
+      return;
+    }
+
+    setPickingNative(true);
     try {
       const res = await fetch("/api/local/pick", {
         method: "POST",
@@ -195,12 +284,10 @@ export function FolderDbPicker({
       }
       if (data.cancelled) return;
       if (data.unsupported) {
-        setLocalPickedNote(
-          data.error || "Paste the full .db file path and click Open Database."
-        );
+        fileInputRef.current?.click();
       }
     } catch {
-      setLocalPickedNote("Paste the full .db file path and click Open Database.");
+      fileInputRef.current?.click();
     } finally {
       setPickingNative(false);
     }
@@ -208,6 +295,31 @@ export function FolderDbPicker({
 
   const content = (
     <div className="tdb-panel flex w-full max-w-[680px] flex-col overflow-hidden shadow-sm">
+      {/* Hidden browser file/folder pickers for remote deployments */}
+      <input
+        ref={fileInputRef}
+        type="file"
+        multiple
+        className="hidden"
+        onChange={(e) => {
+          const files = e.target.files;
+          void uploadLocalFiles(files, true);
+          e.target.value = "";
+        }}
+      />
+      <input
+        ref={folderInputRef}
+        type="file"
+        multiple
+        className="hidden"
+        {...({ webkitdirectory: "", directory: "" } as React.InputHTMLAttributes<HTMLInputElement>)}
+        onChange={(e) => {
+          const files = e.target.files;
+          void uploadLocalFiles(files, false);
+          e.target.value = "";
+        }}
+      />
+
       {/* Header */}
       <div
         className="flex items-center justify-between px-3.5 py-2.5"
@@ -240,7 +352,7 @@ export function FolderDbPicker({
         <div className="text-[11px] font-semibold" style={{ color: "var(--text-secondary)" }}>
           Open Database File (.db)
         </div>
-        <div className="flex items-center gap-1.5">
+        <div className="flex flex-wrap items-center gap-1.5">
           <input
             type="text"
             value={directDbPath}
@@ -251,7 +363,7 @@ export function FolderDbPicker({
               }
             }}
             placeholder="/path/to/database.db"
-            className="tdb-input flex-1 font-mono"
+            className="tdb-input min-w-[160px] flex-1 font-mono"
           />
           <button
             type="button"
@@ -282,7 +394,7 @@ export function FolderDbPicker({
         <div className="text-[11px] font-semibold" style={{ color: "var(--text-secondary)" }}>
           Browse Folder
         </div>
-        <div className="flex items-center gap-1.5">
+        <div className="flex flex-wrap items-center gap-1.5">
           <input
             type="text"
             value={folderPath}
@@ -291,7 +403,7 @@ export function FolderDbPicker({
               if (e.key === "Enter") void loadFolder(folderPath);
             }}
             placeholder="~/.tinydb/ or /path/to/folder"
-            className="tdb-input flex-1 font-mono"
+            className="tdb-input min-w-[160px] flex-1 font-mono"
           />
           <button
             type="button"
@@ -331,7 +443,7 @@ export function FolderDbPicker({
             >
               <th className="px-3 py-1.5 font-semibold">Database File</th>
               <th className="px-3 py-1.5 font-semibold">Size</th>
-              <th className="px-3 py-1.5 font-semibold">Last Modified</th>
+              <th className="hidden px-3 py-1.5 font-semibold sm:table-cell">Last Modified</th>
               <th className="w-20 px-3 py-1.5 text-right font-semibold">Action</th>
             </tr>
           </thead>
@@ -371,7 +483,10 @@ export function FolderDbPicker({
                     <td className="px-3 py-1.5 font-mono" style={{ color: "var(--text-secondary)" }}>
                       {formatBytes(file.sizeBytes)}
                     </td>
-                    <td className="px-3 py-1.5 font-mono" style={{ color: "var(--text-secondary)" }}>
+                    <td
+                      className="hidden px-3 py-1.5 font-mono sm:table-cell"
+                      style={{ color: "var(--text-secondary)" }}
+                    >
                       {formatTimestamp(file.lastModifiedMs)}
                     </td>
                     <td className="px-3 py-1.5 text-right">
@@ -457,7 +572,7 @@ export function FolderDbPicker({
   if (isModal) {
     return (
       <div
-        className="fixed inset-0 z-50 flex items-center justify-center p-4"
+        className="fixed inset-0 z-50 flex items-center justify-center overflow-y-auto p-3 sm:p-4"
         style={{ backgroundColor: "rgba(0, 0, 0, 0.45)" }}
       >
         {content}
@@ -467,7 +582,7 @@ export function FolderDbPicker({
 
   return (
     <div
-      className="flex h-full items-center justify-center p-4"
+      className="tdb-safe-top tdb-safe-bottom flex h-full items-center justify-center overflow-y-auto p-3 sm:p-4"
       style={{ backgroundColor: "var(--bg-frame)" }}
     >
       {content}

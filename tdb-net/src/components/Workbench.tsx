@@ -3,7 +3,7 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import {
-  Database,
+  PanelLeft,
   Play,
   PlaySquare,
   Save,
@@ -12,6 +12,7 @@ import {
   X,
 } from "lucide-react";
 import { ThemeToggleButton, useTheme } from "./ThemeProvider";
+import { TinyDBLogo } from "./TinyDBLogo";
 import { SchemaExplorer } from "./SchemaExplorer";
 import { SqlEditor } from "./SqlEditor";
 import { ResultsPane, type OutputTab } from "./ResultsPane";
@@ -62,6 +63,7 @@ export function Workbench({ session, onSessionChange, onLogout }: WorkbenchProps
 
   // Layout splitters (sidebar clamped 240px-340px)
   const [showExplorer, setShowExplorer] = useState(true);
+  const [mobileExplorerOpen, setMobileExplorerOpen] = useState(false);
   const [showWireInspector, setShowWireInspector] = useState(false);
   const [sidebarWidth, setSidebarWidth] = useState(264);
   const [editorPercent, setEditorPercent] = useState(48);
@@ -274,6 +276,7 @@ export function Workbench({ session, onSessionChange, onLogout }: WorkbenchProps
       if (e.key === "Escape") {
         setOpenMenu(null);
         setActiveModal(null);
+        setMobileExplorerOpen(false);
       }
     };
     document.addEventListener("mousedown", onDocClick);
@@ -284,10 +287,10 @@ export function Workbench({ session, onSessionChange, onLogout }: WorkbenchProps
     };
   }, []);
 
-  // Splitter dragging handlers (sidebar 240px-340px)
+  // Splitter dragging handlers (sidebar 240px-340px; pointer events work for mouse & touch)
   useEffect(() => {
     if (!draggingV && !draggingH) return;
-    const onMove = (e: MouseEvent) => {
+    const onMove = (e: PointerEvent) => {
       if (draggingV) {
         const clamped = Math.max(240, Math.min(340, e.clientX));
         setSidebarWidth(clamped);
@@ -304,11 +307,13 @@ export function Workbench({ session, onSessionChange, onLogout }: WorkbenchProps
       setDraggingV(false);
       setDraggingH(false);
     };
-    window.addEventListener("mousemove", onMove);
-    window.addEventListener("mouseup", onUp);
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onUp);
     return () => {
-      window.removeEventListener("mousemove", onMove);
-      window.removeEventListener("mouseup", onUp);
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onUp);
     };
   }, [draggingV, draggingH]);
 
@@ -671,6 +676,7 @@ export function Workbench({ session, onSessionChange, onLogout }: WorkbenchProps
   const handleInsertTableQuery = (tableName: string) => {
     const query = `SELECT * FROM ${tableName} LIMIT 100;`;
     updateSql((prev) => (prev.trim() ? `${prev.trimEnd()}\n\n${query}\n` : `${query}\n`));
+    setMobileExplorerOpen(false);
   };
 
   const handleQuickQueryTable = (tableName: string) => {
@@ -693,20 +699,31 @@ export function Workbench({ session, onSessionChange, onLogout }: WorkbenchProps
       className="flex h-full flex-col overflow-hidden"
       style={{ backgroundColor: "var(--bg-frame)", color: "var(--text-primary)" }}
     >
-      {/* Top Menubar (36px) */}
+      {/* Top Menubar (36px desktop, touch-friendly on mobile) */}
       <header
         ref={menubarRef}
-        className="flex h-9 shrink-0 items-center justify-between px-2.5 select-none"
+        className="tdb-safe-top flex min-h-9 shrink-0 items-center justify-between gap-1 px-2 py-1 select-none sm:px-2.5 sm:py-0"
         style={{
           backgroundColor: "var(--bg-menubar)",
           borderBottom: "1px solid var(--border)",
         }}
       >
-        {/* Left: Compact Mark + Dropdown Menus */}
-        <div className="flex items-center gap-1">
-          <div className="mr-2 flex items-center gap-1.5 px-1">
-            <Database className="h-3.5 w-3.5" style={{ color: "var(--accent)" }} />
-            <span className="text-[12.5px] font-semibold tracking-tight">Tdb Net</span>
+        {/* Left: Mobile Explorer Toggle + Compact Mark + Dropdown Menus */}
+        <div className="flex min-w-0 items-center gap-0.5 sm:gap-1">
+          <button
+            type="button"
+            onClick={() => setMobileExplorerOpen((v) => !v)}
+            className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-[6px] transition-colors hover:bg-[var(--bg-hover)] lg:hidden"
+            aria-label="Toggle Schema Explorer"
+            title="Schema Explorer"
+          >
+            <PanelLeft className="h-4 w-4" style={{ color: "var(--text-primary)" }} />
+          </button>
+          <div className="mr-1 flex shrink-0 items-center gap-1.5 px-1 sm:mr-2">
+            <TinyDBLogo size={18} />
+            <span className="hidden text-[12.5px] font-semibold tracking-tight sm:inline">
+              Tdb Net
+            </span>
           </div>
 
           {/* File Menu */}
@@ -963,11 +980,11 @@ export function Workbench({ session, onSessionChange, onLogout }: WorkbenchProps
         </div>
 
         {/* Right: Single Connection Pill + Theme Segmented Toggle */}
-        <div className="flex items-center gap-2">
+        <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
           <button
             type="button"
             onClick={() => setActiveModal("connInfo")}
-            className="inline-flex h-[24px] items-center gap-1.5 rounded-[6px] px-2.5 font-mono text-[11px] transition-colors hover:bg-[var(--bg-hover)]"
+            className="inline-flex h-[26px] items-center gap-1.5 rounded-[6px] px-2 font-mono text-[11px] transition-colors hover:bg-[var(--bg-hover)] sm:px-2.5"
             style={{
               backgroundColor: "var(--bg-surface)",
               border: "1px solid var(--border)",
@@ -976,13 +993,14 @@ export function Workbench({ session, onSessionChange, onLogout }: WorkbenchProps
             title="Inspect connection target and latency"
           >
             <span
-              className="h-2 w-2 rounded-full"
+              className="h-2 w-2 shrink-0 rounded-full"
               style={{
                 backgroundColor:
                   connStatus === "CONNECTED" ? "var(--status-ok)" : "var(--status-err)",
               }}
             />
-            <span>
+            <span className="max-w-[72px] truncate md:hidden">{session.user}</span>
+            <span className="hidden md:inline">
               {session.user}@{session.host}:{session.port}
             </span>
           </button>
@@ -991,10 +1009,10 @@ export function Workbench({ session, onSessionChange, onLogout }: WorkbenchProps
       </header>
 
       {/* Main Split Body */}
-      <div className="flex min-h-0 flex-1 overflow-hidden">
-        {/* Left Sidebar */}
+      <div className="relative flex min-h-0 flex-1 overflow-hidden">
+        {/* Desktop Left Sidebar */}
         {showExplorer && (
-          <>
+          <div className="hidden h-full min-h-0 shrink-0 lg:flex">
             <div style={{ width: sidebarWidth }} className="h-full min-h-0 shrink-0">
               <SchemaExplorer
                 schema={schema}
@@ -1004,17 +1022,61 @@ export function Workbench({ session, onSessionChange, onLogout }: WorkbenchProps
               />
             </div>
             <div
-              onMouseDown={() => setDraggingV(true)}
+              onPointerDown={() => setDraggingV(true)}
               className={`tdb-splitter-v ${draggingV ? "dragging" : ""}`}
               title="Drag to resize Schema Explorer"
             />
-          </>
+          </div>
         )}
 
-        {/* Right Content: Padded 8px shell gap with rounded 6px recessed panels */}
+        {/* Mobile/Tablet Slide-Over Schema Explorer Drawer */}
+        {mobileExplorerOpen && (
+          <div className="fixed inset-0 z-40 flex lg:hidden">
+            <div
+              className="fixed inset-0 bg-black/45"
+              onClick={() => setMobileExplorerOpen(false)}
+              aria-hidden="true"
+            />
+            <div
+              className="tdb-safe-top tdb-safe-bottom relative z-10 flex h-full w-[min(300px,85vw)] flex-col shadow-xl"
+              style={{
+                backgroundColor: "var(--bg-frame)",
+                borderRight: "1px solid var(--border)",
+              }}
+            >
+              <div
+                className="flex h-10 shrink-0 items-center justify-between px-3"
+                style={{
+                  backgroundColor: "var(--bg-menubar)",
+                  borderBottom: "1px solid var(--border)",
+                }}
+              >
+                <span className="text-[12px] font-semibold">Schema Explorer</span>
+                <button
+                  type="button"
+                  onClick={() => setMobileExplorerOpen(false)}
+                  className="inline-flex h-8 w-8 items-center justify-center rounded-[6px] hover:bg-[var(--bg-hover)]"
+                  aria-label="Close Schema Explorer"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+              <div className="min-h-0 flex-1">
+                <SchemaExplorer
+                  schema={schema}
+                  loading={schemaLoading}
+                  onRefresh={() => void refreshSchema()}
+                  onInsertTableQuery={handleInsertTableQuery}
+                />
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Right Content: Padded shell gap with rounded 6px recessed panels */}
         <div
           ref={rightPaneRef}
-          className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden p-2 pl-1"
+          className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden p-1.5 sm:p-2 lg:pl-1"
         >
           {/* Top Pane: Multi-Tab SQL Query Editor */}
           <div
@@ -1075,7 +1137,7 @@ export function Workbench({ session, onSessionChange, onLogout }: WorkbenchProps
 
             {/* Streamlined SQL Toolbar */}
             <div
-              className="flex h-10 shrink-0 items-center justify-between gap-2 px-2.5"
+              className="flex min-h-10 shrink-0 flex-wrap items-center justify-between gap-1.5 px-2 py-1.5 sm:px-2.5"
               style={{
                 backgroundColor: "var(--bg-surface)",
                 borderBottom: "1px solid var(--border)",
@@ -1090,7 +1152,8 @@ export function Workbench({ session, onSessionChange, onLogout }: WorkbenchProps
                   title="Execute all statements sequentially (Cmd/Ctrl+Enter)"
                 >
                   <Play className="h-3 w-3 fill-current" />
-                  <span>Run All</span>
+                  <span className="sm:hidden">Run</span>
+                  <span className="hidden sm:inline">Run All</span>
                 </button>
                 <button
                   type="button"
@@ -1100,7 +1163,8 @@ export function Workbench({ session, onSessionChange, onLogout }: WorkbenchProps
                   title="Execute selected SQL (Cmd/Ctrl+Shift+Enter)"
                 >
                   <PlaySquare className="h-3.5 w-3.5" />
-                  <span>Run Selected</span>
+                  <span className="sm:hidden">Sel</span>
+                  <span className="hidden sm:inline">Run Selected</span>
                 </button>
               </div>
 
@@ -1204,7 +1268,7 @@ export function Workbench({ session, onSessionChange, onLogout }: WorkbenchProps
 
           {/* Draggable Horizontal Splitter */}
           <div
-            onMouseDown={() => setDraggingH(true)}
+            onPointerDown={() => setDraggingH(true)}
             className={`tdb-splitter-h ${draggingH ? "dragging" : ""}`}
             title="Drag to resize SQL Editor and Results Pane"
           />
@@ -1234,9 +1298,9 @@ export function Workbench({ session, onSessionChange, onLogout }: WorkbenchProps
         </div>
       </div>
 
-      {/* Bottom Status Bar (26px) */}
+      {/* Bottom Status Bar (26px + mobile safe-area inset) */}
       <footer
-        className="flex h-[26px] shrink-0 items-center justify-between px-3 font-mono text-[11px]"
+        className="tdb-safe-bottom flex min-h-[26px] shrink-0 items-center justify-between gap-2 px-2.5 py-0.5 font-mono text-[11px] sm:px-3"
         style={{
           backgroundColor: "var(--bg-menubar)",
           borderTop: "1px solid var(--border)",
@@ -1245,13 +1309,15 @@ export function Workbench({ session, onSessionChange, onLogout }: WorkbenchProps
       >
         <div className="flex min-w-0 items-center gap-2">
           <span
-            className="font-semibold"
+            className="shrink-0 font-semibold"
             style={{ color: txActive ? "var(--status-warn-text)" : "var(--text-primary)" }}
           >
             {txActive ? "TX: Active" : "TX: Auto-commit"}
           </span>
-          <span style={{ color: "var(--text-muted)" }}>·</span>
-          <span>TinyDB C++23 / FFM</span>
+          <span className="hidden sm:inline" style={{ color: "var(--text-muted)" }}>
+            ·
+          </span>
+          <span className="hidden sm:inline">TinyDB C++23 / FFM</span>
           {statusNote !== "Ready" && (
             <>
               <span style={{ color: "var(--text-muted)" }}>·</span>
@@ -1262,13 +1328,15 @@ export function Workbench({ session, onSessionChange, onLogout }: WorkbenchProps
           )}
         </div>
         <div className="flex shrink-0 items-center gap-2">
-          <span>
+          <span className="max-w-[140px] truncate sm:max-w-none">
             {basenameOfPath(session.activeDb)}
             {schema ? ` (${formatBytes(schema.sizeBytes)})` : ""}
             {session.isTemporary ? " [TEMP]" : ""}
           </span>
-          <span style={{ color: "var(--text-muted)" }}>·</span>
-          <span>UTF-8</span>
+          <span className="hidden sm:inline" style={{ color: "var(--text-muted)" }}>
+            ·
+          </span>
+          <span className="hidden sm:inline">UTF-8</span>
         </div>
       </footer>
 
@@ -1644,11 +1712,19 @@ export function Workbench({ session, onSessionChange, onLogout }: WorkbenchProps
                 <X className="h-3.5 w-3.5" />
               </button>
             </div>
-            <div className="space-y-2 p-4 text-[12px]">
-              <div className="font-semibold">Tdb Net v1.0</div>
+            <div className="space-y-3 p-4 text-[12px]">
+              <div className="flex items-center gap-2.5">
+                <TinyDBLogo size={32} className="rounded-[7px]" />
+                <div>
+                  <div className="font-semibold">Tdb Net v1.0</div>
+                  <div className="font-mono text-[11px]" style={{ color: "var(--text-muted)" }}>
+                    TinyDB C++23 Relational Engine
+                  </div>
+                </div>
+              </div>
               <div style={{ color: "var(--text-secondary)" }}>
                 Desktop SQL workbench for TinyDB over the binary TCP wire protocol (port 9090),
-                compatible with localhost and Vercel deployments.
+                compatible with localhost and Cloud Run deployments.
               </div>
             </div>
           </div>

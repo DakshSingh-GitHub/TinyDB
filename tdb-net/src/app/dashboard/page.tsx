@@ -5,12 +5,13 @@ import { LoginScreen } from "@/components/LoginScreen";
 import { FolderDbPicker } from "@/components/FolderDbPicker";
 import { Workbench } from "@/components/Workbench";
 import { ThemeToggleButton } from "@/components/ThemeProvider";
+import { TinyDBLogo } from "@/components/TinyDBLogo";
 import {
   loadSavedSession,
   saveSession,
   type ClientSessionState,
 } from "@/lib/client-api";
-import { Database, LogOut } from "lucide-react";
+import { LogOut } from "lucide-react";
 
 export default function DashboardPage() {
   const [hydrated, setHydrated] = useState(false);
@@ -56,10 +57,11 @@ export default function DashboardPage() {
   if (!hydrated) {
     return (
       <div
-        className="flex h-full items-center justify-center font-mono text-[12px]"
+        className="flex h-full flex-col items-center justify-center gap-3 font-mono text-[12px]"
         style={{ backgroundColor: "var(--bg-frame)", color: "var(--text-secondary)" }}
       >
-        Initializing Tdb Net...
+        <TinyDBLogo size={32} className="rounded-[8px]" />
+        <span>Initializing Tdb Net...</span>
       </div>
     );
   }
@@ -79,7 +81,7 @@ export default function DashboardPage() {
           }}
         >
           <div className="flex items-center gap-2">
-            <Database className="h-3.5 w-3.5" style={{ color: "var(--accent)" }} />
+            <TinyDBLogo size={18} />
             <span className="text-[12.5px] font-semibold">Tdb Net</span>
             <span className="font-mono text-[11px]" style={{ color: "var(--text-muted)" }}>
               {session.user}@{session.host}:{session.port}

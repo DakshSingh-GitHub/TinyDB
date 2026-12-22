@@ -1,0 +1,13 @@
+.git
+.gitignore
+.DS_Store
+**/.DS_Store
+cmake-build-*
+build/
+tdb-net/node_modules
+tdb-net/.next
+tdb-net/out
+tinydb-net/target
+tinydb-net/*/target
+*.log
+.firebase

@@ -13,6 +13,7 @@ import {
   Terminal,
 } from "lucide-react";
 import { ThemeToggleButton } from "@/components/ThemeProvider";
+import { TinyDBLogo } from "@/components/TinyDBLogo";
 import {
   BentoCapabilitiesGrid,
   ConnectedPipeline,
@@ -90,19 +91,19 @@ export default function LandingPage() {
       {/* Scrollable Viewport */}
       <main id="top" className="tdb-scroll-container min-h-0 flex-1 overflow-y-auto">
         {/* A. Minimal Floating Header */}
-        <div className="sticky top-0 z-30 px-4 pt-3 sm:px-6">
+        <div className="tdb-safe-top sticky top-0 z-30 px-3 pt-3 sm:px-6">
           <header
-            className="mx-auto flex h-12 max-w-[1140px] items-center justify-between gap-3 rounded-[10px] px-3.5 backdrop-blur-md"
+            className="mx-auto flex min-h-12 max-w-[1140px] items-center justify-between gap-2 rounded-[10px] px-3 py-1.5 backdrop-blur-md sm:gap-3 sm:px-3.5"
             style={{
               backgroundColor: "color-mix(in srgb, var(--landing-surface) 84%, transparent)",
               border: "1px solid var(--landing-border)",
             }}
           >
-            <div className="flex items-center gap-2">
-              <Database className="h-4 w-4" style={{ color: "var(--landing-cobalt)" }} />
-              <span className="text-[13px] font-semibold tracking-tight">Tdb Net</span>
+            <div className="flex min-w-0 items-center gap-2">
+              <TinyDBLogo size={22} />
+              <span className="truncate text-[13px] font-semibold tracking-tight">Tdb Net</span>
               <span
-                className="rounded-[4px] px-1.5 py-0.5 font-mono text-[10px] font-medium"
+                className="hidden rounded-[4px] px-1.5 py-0.5 font-mono text-[10px] font-medium sm:inline-block"
                 style={{
                   backgroundColor: "var(--landing-surface-2)",
                   color: "var(--text-secondary)",
@@ -160,10 +161,11 @@ export default function LandingPage() {
 
               <Link
                 href="/dashboard"
-                className="inline-flex h-[28px] items-center gap-1.5 rounded-[6px] px-3 text-[12px] font-semibold text-white no-underline transition-opacity duration-150 hover:opacity-90"
+                className="inline-flex min-h-[30px] items-center gap-1.5 rounded-[6px] px-2.5 text-[12px] font-semibold text-white no-underline transition-opacity duration-150 hover:opacity-90 sm:px-3"
                 style={{ backgroundColor: "var(--landing-cobalt)" }}
               >
-                <span>Open Workbench</span>
+                <span className="sm:hidden">Workbench</span>
+                <span className="hidden sm:inline">Open Workbench</span>
                 <ArrowRight className="h-3.5 w-3.5" />
               </Link>
 
@@ -220,7 +222,7 @@ export default function LandingPage() {
                 <button
                   type="button"
                   onClick={() => void copyCommand("hero")}
-                  className="inline-flex h-[36px] cursor-pointer items-center gap-2.5 rounded-[7px] px-3.5 font-mono text-[12px] transition-colors duration-150"
+                  className="inline-flex min-h-[38px] max-w-full cursor-pointer items-center gap-2.5 overflow-x-auto rounded-[7px] px-3.5 font-mono text-[12px] transition-colors duration-150"
                   style={{
                     backgroundColor: "var(--landing-surface)",
                     color: "var(--text-primary)",
@@ -432,7 +434,7 @@ export default function LandingPage() {
                   {SPECS.map((spec) => (
                     <div
                       key={spec.label}
-                      className="flex items-center justify-between gap-3 px-4 py-2.5 text-[12px]"
+                      className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 px-4 py-2.5 text-[12px]"
                       style={{ borderColor: "var(--landing-border)" }}
                     >
                       <span style={{ color: "var(--text-secondary)" }}>{spec.label}</span>
@@ -490,7 +492,7 @@ export default function LandingPage() {
             <div className="grid grid-cols-1 gap-8 sm:grid-cols-2 lg:grid-cols-4">
               <div className="space-y-2.5">
                 <div className="flex items-center gap-2">
-                  <Database className="h-4 w-4" style={{ color: "var(--landing-cobalt)" }} />
+                  <TinyDBLogo size={20} />
                   <span className="text-[13px] font-semibold">Tdb Net</span>
                   <span className="font-mono text-[10.5px]" style={{ color: "var(--text-muted)" }}>
                     v1.0

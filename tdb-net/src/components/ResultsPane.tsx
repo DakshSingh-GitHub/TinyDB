@@ -112,7 +112,7 @@ export function ResultsPane({
       <button
         type="button"
         onClick={() => onSelectTab(id)}
-        className="relative flex h-full items-center gap-1.5 px-3 text-[12px] font-medium transition-colors hover:text-[var(--text-primary)]"
+        className="relative flex h-full shrink-0 items-center gap-1.5 whitespace-nowrap px-3 text-[12px] font-medium transition-colors hover:text-[var(--text-primary)]"
         style={{
           backgroundColor: active ? "var(--bg-surface)" : "transparent",
           color: active ? "var(--text-primary)" : "var(--text-secondary)",
@@ -150,24 +150,24 @@ export function ResultsPane({
     >
       {/* Output Tab Strip */}
       <div
-        className="flex h-8 shrink-0 items-center justify-between"
+        className="flex h-9 shrink-0 items-center justify-between gap-2 overflow-x-auto sm:h-8"
         style={{
           backgroundColor: "var(--bg-subtle)",
           borderBottom: "1px solid var(--border)",
         }}
       >
-        <div className="flex h-full items-center">
+        <div className="flex h-full shrink-0 items-center">
           {tabBtn("results", "Results", lastResultSet?.rows?.length)}
           {tabBtn("messages", "Messages", messages.length)}
-          {tabBtn("schema", "Schema Preview", schema?.tables.length)}
+          {tabBtn("schema", "Schema", schema?.tables.length)}
           {tabBtn("terminal", "Terminal")}
-          {showWireInspector && tabBtn("wire", "Wire Inspector", wireLogs.length)}
+          {showWireInspector && tabBtn("wire", "Wire", wireLogs.length)}
         </div>
 
         {/* Right execution telemetry */}
         {lastResultSet && activeTab === "results" && (
           <div
-            className="flex items-center gap-2.5 pr-3 font-mono text-[11px]"
+            className="hidden shrink-0 items-center gap-2.5 pr-3 font-mono text-[11px] md:flex"
             style={{ color: "var(--text-secondary)" }}
           >
             <span>
@@ -203,7 +203,12 @@ export function ResultsPane({
       </div>
 
       {/* Tab Body */}
-      <div className="min-h-0 flex-1 overflow-auto">
+      <div
+        className="min-h-0 flex-1 overflow-auto"
+        role="region"
+        aria-label="Query output"
+        tabIndex={0}
+      >
         {activeTab === "results" && (
           <>
             {!lastResultSet ? (

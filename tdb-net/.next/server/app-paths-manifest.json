@@ -1,4 +1,19 @@
 {
+  "/_not-found/page": "app/_not-found/page.js",
+  "/icon.png/route": "app/icon.png/route.js",
+  "/apple-icon.png/route": "app/apple-icon.png/route.js",
+  "/api/auth/logout/route": "app/api/auth/logout/route.js",
+  "/api/db/open/route": "app/api/db/open/route.js",
+  "/api/db/upload/route": "app/api/db/upload/route.js",
+  "/api/auth/login/route": "app/api/auth/login/route.js",
+  "/api/folder/list/route": "app/api/folder/list/route.js",
+  "/api/db/schema/route": "app/api/db/schema/route.js",
+  "/api/health/route": "app/api/health/route.js",
+  "/api/db/save/route": "app/api/db/save/route.js",
   "/api/query/route": "app/api/query/route.js",
-  "/dashboard/page": "app/dashboard/page.js"
+  "/api/local/pick/route": "app/api/local/pick/route.js",
+  "/api/query/batch/route": "app/api/query/batch/route.js",
+  "/dashboard/page": "app/dashboard/page.js",
+  "/install/page": "app/install/page.js",
+  "/page": "app/page.js"
 }

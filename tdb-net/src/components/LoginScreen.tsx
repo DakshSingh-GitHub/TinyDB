@@ -2,8 +2,9 @@
 
 import React, { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
-import { Database, RefreshCw, Terminal, AlertCircle, CheckCircle2 } from "lucide-react";
+import { RefreshCw, Terminal, AlertCircle, CheckCircle2 } from "lucide-react";
 import { ThemeToggleButton } from "./ThemeProvider";
+import { TinyDBLogo } from "./TinyDBLogo";
 import {
   buildApiHeaders,
   loadSavedTarget,
@@ -134,33 +135,34 @@ export function LoginScreen({ onAuthenticated }: LoginScreenProps) {
     >
       {/* Top Menubar */}
       <header
-        className="flex h-9 shrink-0 items-center justify-between px-3"
+        className="tdb-safe-top flex min-h-9 shrink-0 items-center justify-between gap-2 px-3 py-1"
         style={{
           backgroundColor: "var(--bg-menubar)",
           borderBottom: "1px solid var(--border)",
         }}
       >
-        <div className="flex items-center gap-2">
-          <Database className="h-3.5 w-3.5" style={{ color: "var(--accent)" }} />
+        <div className="flex min-w-0 items-center gap-2">
+          <TinyDBLogo size={18} />
           <span className="text-[12.5px] font-semibold tracking-tight">Tdb Net</span>
           <span
-            className="font-mono text-[11px]"
+            className="hidden font-mono text-[11px] sm:inline"
             style={{ color: "var(--text-muted)" }}
           >
             TinyDB Workbench v1.0
           </span>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
           <Link href="/install" className="tdb-btn no-underline">
             <Terminal className="h-3.5 w-3.5" />
-            Server &amp; Tunnel Guide
+            <span className="sm:hidden">Guide</span>
+            <span className="hidden sm:inline">Server &amp; Tunnel Guide</span>
           </Link>
           <ThemeToggleButton />
         </div>
       </header>
 
-      {/* Centered Desktop Login Dialog */}
-      <main className="flex flex-1 items-center justify-center p-4">
+      {/* Centered Desktop Login Dialog (scrollable when mobile keyboard opens) */}
+      <main className="tdb-safe-bottom flex min-h-0 flex-1 items-center justify-center overflow-y-auto p-3 sm:p-4">
         <div className="tdb-panel w-full max-w-[440px] overflow-hidden shadow-sm">
           {/* Dialog Title Bar */}
           <div

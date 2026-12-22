@@ -2,8 +2,9 @@
 
 import React, { useEffect, useState } from "react";
 import Link from "next/link";
-import { ArrowLeft, Check, Copy, Database, RefreshCw, AlertCircle, CheckCircle2 } from "lucide-react";
+import { ArrowLeft, Check, Copy, RefreshCw, AlertCircle, CheckCircle2 } from "lucide-react";
 import { ThemeToggleButton } from "@/components/ThemeProvider";
+import { TinyDBLogo } from "@/components/TinyDBLogo";
 import {
   buildApiHeaders,
   loadSavedTarget,
@@ -109,33 +110,34 @@ export default function InstallPage() {
     >
       {/* Top Header */}
       <header
-        className="flex h-9 shrink-0 items-center justify-between px-3"
+        className="tdb-safe-top flex min-h-9 shrink-0 flex-wrap items-center justify-between gap-2 px-3 py-1.5"
         style={{
           backgroundColor: "var(--bg-menubar)",
           borderBottom: "1px solid var(--border)",
         }}
       >
-        <div className="flex items-center gap-2">
-          <Database className="h-3.5 w-3.5" style={{ color: "var(--accent)" }} />
+        <div className="flex min-w-0 items-center gap-2">
+          <TinyDBLogo size={18} />
           <span className="text-[12.5px] font-semibold">Tdb Net</span>
-          <span className="font-mono text-[11px]" style={{ color: "var(--text-muted)" }}>
+          <span className="hidden truncate font-mono text-[11px] md:inline" style={{ color: "var(--text-muted)" }}>
             /install — Server &amp; Port 9090 Tunnel Guide
           </span>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-1.5 sm:gap-2">
           <Link href="/" className="tdb-btn tdb-btn-ghost no-underline">
             Overview
           </Link>
           <Link href="/dashboard" className="tdb-btn no-underline">
             <ArrowLeft className="h-3.5 w-3.5" />
-            Back to Dashboard
+            <span className="sm:hidden">Dashboard</span>
+            <span className="hidden sm:inline">Back to Dashboard</span>
           </Link>
           <ThemeToggleButton />
         </div>
       </header>
 
       {/* Main Content */}
-      <main className="min-h-0 flex-1 overflow-auto p-5">
+      <main className="tdb-safe-bottom min-h-0 flex-1 overflow-auto p-3 sm:p-5">
         <div className="mx-auto max-w-[820px] space-y-5">
           {/* Live Port 9090 Connection Tester */}
           <section className="tdb-panel p-4">
@@ -153,7 +155,7 @@ export default function InstallPage() {
                   if (e.key === "Enter") void testConnection();
                 }}
                 placeholder="127.0.0.1:9090"
-                className="tdb-input min-w-[260px] flex-1 font-mono"
+                className="tdb-input w-full min-w-0 font-mono sm:min-w-[260px] sm:flex-1"
               />
               <button
                 type="button"
