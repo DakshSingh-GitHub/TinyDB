@@ -274,3 +274,24 @@ export async function upsertDeviceUser(params: {
   await writeAuthFile(resolveDeviceAuthFile(params.deviceId), snapshot);
   return { ok: true, username, role, authSnapshot: snapshot };
 }
+
+export async function listDeviceUsers(
+  deviceId: string,
+  authBackup?: string | null
+): Promise<Array<{ username: string; role: string }>> {
+  const existing = await loadOrRestoreDeviceAuth(deviceId, authBackup);
+  if (!existing) return [];
+  return parseAuthLines(existing).map((e) => ({
+    username: e.username,
+    role: e.role,
+  }));
+}
+
+export async function listLocalServerUsers(): Promise<Array<{ username: string; role: string }>> {
+  const existing = await readFileIfExists(resolveServerMasterAuthFile());
+  if (!existing) return [];
+  return parseAuthLines(existing).map((e) => ({
+    username: e.username,
+    role: e.role,
+  }));
+}

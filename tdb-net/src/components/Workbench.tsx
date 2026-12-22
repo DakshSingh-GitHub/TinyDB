@@ -215,6 +215,14 @@ export function Workbench({ session, onSessionChange, onLogout }: WorkbenchProps
   const [newUserSuccess, setNewUserSuccess] = useState<string | null>(null);
   const [creatingUser, setCreatingUser] = useState(false);
 
+  // Manage Parent Users modal state
+  const [parentUsersList, setParentUsersList] = useState<Array<{ username: string; role: string }>>([]);
+  const [loadingParentUsers, setLoadingParentUsers] = useState(false);
+  const [switchParentUsername, setSwitchParentUsername] = useState("");
+  const [switchParentPassword, setSwitchParentPassword] = useState("");
+  const [switchParentError, setSwitchParentError] = useState<string | null>(null);
+  const [switchingParentUser, setSwitchingParentUser] = useState(false);
+
   // Create Database User modal state
   const [newDbUserUsername, setNewDbUserUsername] = useState("");
   const [newDbUserPassword, setNewDbUserPassword] = useState("");
@@ -542,6 +550,97 @@ export function Workbench({ session, onSessionChange, onLogout }: WorkbenchProps
       setLoadingDbUsers(false);
     }
   }, [session.host, session.port, session.sessionId, session.user]);
+
+  const loadParentUsers = useCallback(async () => {
+    setLoadingParentUsers(true);
+    try {
+      const res = await fetch("/api/users/list", {
+        method: "POST",
+        headers: buildApiHeaders({
+          host: session.host,
+          port: session.port,
+          sessionId: session.sessionId,
+          user: session.user,
+        }),
+        body: JSON.stringify({
+          deviceId: getOrCreateDeviceId(),
+          authBackup: loadDeviceAuthBackup(),
+        }),
+        cache: "no-store",
+      });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        users?: Array<{ username: string; role: string }>;
+      };
+      if (data.ok && Array.isArray(data.users)) {
+        setParentUsersList(data.users);
+      } else {
+        setParentUsersList([{ username: session.user, role: session.role }]);
+      }
+    } catch {
+      setParentUsersList([{ username: session.user, role: session.role }]);
+    } finally {
+      setLoadingParentUsers(false);
+    }
+  }, [session.host, session.port, session.sessionId, session.user, session.role]);
+
+  const handleSwitchParentUserSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSwitchParentError(null);
+    if (!switchParentUsername.trim() || !switchParentPassword) {
+      setSwitchParentError("Password is required.");
+      return;
+    }
+    setSwitchingParentUser(true);
+    try {
+      const res = await fetch("/api/auth/login", {
+        method: "POST",
+        headers: buildApiHeaders({ host: session.host, port: session.port }),
+        body: JSON.stringify({
+          username: switchParentUsername.trim(),
+          password: switchParentPassword,
+          host: session.host,
+          port: session.port,
+          mode: "login",
+          deviceId: getOrCreateDeviceId(),
+          authBackup: loadDeviceAuthBackup(),
+        }),
+      });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        hosted?: boolean;
+        sessionId?: string;
+        user?: string;
+        role?: string;
+        authSnapshot?: string;
+        error?: string;
+      };
+      if (!data.ok || !data.sessionId) {
+        setSwitchParentError(data.error || "Invalid username or password.");
+        return;
+      }
+      if (data.authSnapshot) {
+        saveDeviceAuthBackup(data.authSnapshot);
+      }
+      onSessionChange({
+        ...session,
+        sessionId: data.sessionId,
+        user: data.user || switchParentUsername.trim(),
+        role: data.role || "parent_superuser",
+        hosted: data.hosted ?? session.hosted,
+        dbUser: undefined,
+        dbRole: undefined,
+      });
+      setStatusNote(`Switched parent user to ${data.user || switchParentUsername.trim()} (${data.role})`);
+      setSwitchParentUsername("");
+      setSwitchParentPassword("");
+      setActiveModal(null);
+    } catch (err) {
+      setSwitchParentError(err instanceof Error ? err.message : "Failed to switch user.");
+    } finally {
+      setSwitchingParentUser(false);
+    }
+  };
 
   const handleCreateParentUserSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -1424,7 +1523,11 @@ export function Workbench({ session, onSessionChange, onLogout }: WorkbenchProps
                   className={menuItemClass}
                   onClick={() => {
                     setOpenMenu(null);
+                    setSwitchParentUsername("");
+                    setSwitchParentPassword("");
+                    setSwitchParentError(null);
                     setActiveModal("users");
+                    void loadParentUsers();
                   }}
                 >
                   <span>Manage Users</span>
@@ -2829,13 +2932,13 @@ export function Workbench({ session, onSessionChange, onLogout }: WorkbenchProps
         </div>
       )}
 
-      {/* Modal: Manage Users */}
+      {/* Modal: Manage Users (List & Switch Parent Users) */}
       {activeModal === "users" && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center p-4"
           style={{ backgroundColor: "rgba(0,0,0,0.45)" }}
         >
-          <div className="tdb-panel w-full max-w-[460px] overflow-hidden shadow-md">
+          <div className="tdb-panel w-full max-w-[500px] overflow-hidden shadow-md">
             <div
               className="flex items-center justify-between px-3.5 py-2.5"
               style={{
@@ -2843,7 +2946,7 @@ export function Workbench({ session, onSessionChange, onLogout }: WorkbenchProps
                 borderBottom: "1px solid var(--border)",
               }}
             >
-              <span className="text-[12px] font-semibold">User Session &amp; Credentials</span>
+              <span className="text-[12px] font-semibold">Manage Users</span>
               <button
                 type="button"
                 onClick={() => setActiveModal(null)}
@@ -2853,36 +2956,171 @@ export function Workbench({ session, onSessionChange, onLogout }: WorkbenchProps
               </button>
             </div>
             <div className="space-y-3 p-4 text-[12px]">
-              <div className="grid grid-cols-2 gap-2 font-mono">
-                <div style={{ color: "var(--text-secondary)" }}>Username:</div>
-                <div>{session.user}</div>
-                <div style={{ color: "var(--text-secondary)" }}>Role:</div>
-                <div>{session.role}</div>
-                <div style={{ color: "var(--text-secondary)" }}>Server Target:</div>
-                <div>
-                  {session.host}:{session.port}
-                </div>
-                <div style={{ color: "var(--text-secondary)" }}>Auth Store:</div>
-                <div>~/.tinydb/master.auth (0600)</div>
+              <div
+                className="flex flex-wrap items-center justify-between gap-2 rounded-[6px] p-2.5 font-mono text-[11.5px]"
+                style={{
+                  backgroundColor: "var(--bg-subtle)",
+                  border: "1px solid var(--border)",
+                }}
+              >
+                <span>
+                  Signed in: <strong>{session.user}</strong> ({session.role})
+                </span>
+                <span className="text-[10.5px]" style={{ color: "var(--text-muted)" }}>
+                  {session.hosted ? "device master.auth" : "~/.tinydb/master.auth"}
+                </span>
               </div>
-              <div className="flex justify-end gap-2 pt-2" style={{ borderTop: "1px solid var(--border)" }}>
+
+              {loadingParentUsers ? (
+                <div className="py-4 text-center font-mono text-[12px]" style={{ color: "var(--text-muted)" }}>
+                  Loading users...
+                </div>
+              ) : parentUsersList.length === 0 ? (
+                <div
+                  className="rounded-[6px] p-3 text-[12px]"
+                  style={{
+                    backgroundColor: "var(--bg-subtle)",
+                    border: "1px solid var(--border)",
+                    color: "var(--text-secondary)",
+                  }}
+                >
+                  No users found in master.auth.
+                </div>
+              ) : (
+                <div className="space-y-1.5">
+                  <div className="text-[11.5px]" style={{ color: "var(--text-secondary)" }}>
+                    Available users (click another user to switch):
+                  </div>
+                  <div className="max-h-52 space-y-1.5 overflow-y-auto pr-0.5">
+                    {parentUsersList.map((u) => {
+                      const isCurrent = u.username === session.user && !session.dbUser;
+                      const isSelected = switchParentUsername === u.username;
+                      return (
+                        <button
+                          key={u.username}
+                          type="button"
+                          onClick={() => {
+                            if (isCurrent) return;
+                            setSwitchParentUsername(u.username);
+                            setSwitchParentPassword("");
+                            setSwitchParentError(null);
+                          }}
+                          className="flex w-full items-center justify-between gap-2 rounded-[6px] px-3 py-2 text-left transition-colors"
+                          style={{
+                            backgroundColor: isSelected ? "var(--bg-hover)" : "var(--bg-surface)",
+                            border: `1px solid ${isSelected ? "var(--accent)" : "var(--border)"}`,
+                            cursor: isCurrent ? "default" : "pointer",
+                          }}
+                        >
+                          <div className="flex min-w-0 items-center gap-2 font-mono text-[12.5px] font-semibold">
+                            <span className="truncate">{u.username}</span>
+                            {isCurrent && (
+                              <span
+                                className="rounded-[4px] px-1.5 py-0.5 text-[10px]"
+                                style={{
+                                  backgroundColor: "var(--status-ok-bg)",
+                                  color: "var(--status-ok-text)",
+                                  border: "1px solid var(--status-ok-border)",
+                                }}
+                              >
+                                ACTIVE
+                              </span>
+                            )}
+                          </div>
+                          <span
+                            className="shrink-0 rounded-[4px] px-2 py-0.5 font-mono text-[10.5px] uppercase"
+                            style={{
+                              backgroundColor: "var(--bg-subtle)",
+                              border: "1px solid var(--border)",
+                              color: "var(--text-secondary)",
+                            }}
+                          >
+                            {u.role}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {switchParentUsername && (
+                <form
+                  onSubmit={handleSwitchParentUserSubmit}
+                  className="space-y-2.5 rounded-[6px] p-3"
+                  style={{
+                    backgroundColor: "var(--bg-subtle)",
+                    border: "1px solid var(--border)",
+                  }}
+                >
+                  <div className="text-[12px] font-medium">
+                    Enter password for <code className="font-mono">{switchParentUsername}</code>
+                  </div>
+                  <div className="flex gap-2">
+                    <input
+                      type="password"
+                      value={switchParentPassword}
+                      onChange={(e) => setSwitchParentPassword(e.target.value)}
+                      placeholder={`Password for ${switchParentUsername}`}
+                      className="tdb-input flex-1 font-mono"
+                      autoFocus
+                      autoComplete="current-password"
+                    />
+                    <button
+                      type="submit"
+                      disabled={switchingParentUser || !switchParentPassword}
+                      className="tdb-btn tdb-btn-primary h-[28px] px-3"
+                    >
+                      {switchingParentUser ? "Switching..." : "Switch"}
+                    </button>
+                  </div>
+                  {switchParentError && (
+                    <div
+                      className="rounded-[6px] p-2 text-[11.5px]"
+                      style={{
+                        backgroundColor: "var(--status-err-bg)",
+                        border: "1px solid var(--status-err-border)",
+                        color: "var(--status-err-text)",
+                      }}
+                    >
+                      {switchParentError}
+                    </div>
+                  )}
+                </form>
+              )}
+
+              <div
+                className="flex flex-wrap items-center justify-between gap-2 pt-2"
+                style={{ borderTop: "1px solid var(--border)" }}
+              >
                 <button
                   type="button"
                   onClick={() => {
-                    setActiveModal(null);
-                    onLogout();
+                    setNewUserError(null);
+                    setNewUserSuccess(null);
+                    setActiveModal("createUser");
                   }}
                   className="tdb-btn"
                 >
-                  Switch User
+                  + Create User
                 </button>
-                <button
-                  type="button"
-                  onClick={() => setActiveModal(null)}
-                  className="tdb-btn tdb-btn-primary"
-                >
-                  Close
-                </button>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={loadingParentUsers}
+                    onClick={() => void loadParentUsers()}
+                    className="tdb-btn"
+                  >
+                    Refresh
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setActiveModal(null)}
+                    className="tdb-btn tdb-btn-primary"
+                  >
+                    Close
+                  </button>
+                </div>
               </div>
             </div>
           </div>
