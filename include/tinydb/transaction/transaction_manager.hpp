@@ -93,6 +93,7 @@ public:
     {
         return next_txn_id_.load(std::memory_order_acquire);
     }
+    [[nodiscard]] bool has_pending_transactions() const;
     [[nodiscard]] LockManager& lock_manager() noexcept { return lock_manager_; }
     [[nodiscard]] const LockManager& lock_manager() const noexcept { return lock_manager_; }
     [[nodiscard]] MvccManager& mvcc_manager() noexcept { return mvcc_manager_; }

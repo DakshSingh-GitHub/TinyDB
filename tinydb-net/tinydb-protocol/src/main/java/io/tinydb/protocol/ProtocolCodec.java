@@ -35,6 +35,10 @@ public final class ProtocolCodec {
             case ProtocolMessage.OpenDbRequest req -> encodeOpenDb(req);
             case ProtocolMessage.SaveAsRequest req -> encodeSingleString(OpCode.SAVE_AS, req.targetDbPath());
             case ProtocolMessage.SchemaInfoRequest _ -> new Frame(OpCode.SCHEMA_INFO, EMPTY);
+            case ProtocolMessage.DbUserUpsertRequest req -> encodeDbUserUpsert(req);
+            case ProtocolMessage.DbUserSwitchRequest req -> encodeDbUserSwitch(req);
+            case ProtocolMessage.DbUserListRequest _ -> new Frame(OpCode.DB_USER_LIST, EMPTY);
+            case ProtocolMessage.ParentUserCreateRequest req -> encodeParentUserCreate(req);
             case ProtocolMessage.PongResponse _ -> new Frame(OpCode.PONG, EMPTY);
             case ProtocolMessage.ResultSetResponse rs -> encodeResultSet(rs);
             case ProtocolMessage.UpdateOkResponse upd -> encodeUpdateOk(upd);
@@ -42,6 +46,7 @@ public final class ProtocolCodec {
             case ProtocolMessage.FolderListResponse fl -> encodeFolderList(fl);
             case ProtocolMessage.DbOpenedResponse opened -> encodeDbOpened(opened);
             case ProtocolMessage.SchemaInfoResponse schema -> encodeSchemaInfo(schema);
+            case ProtocolMessage.DbUsersResponse users -> encodeSingleString(OpCode.DB_USERS_RESPONSE, users.usersJson());
             case ProtocolMessage.ErrorResponse err -> encodeError(err);
         };
     }
@@ -71,6 +76,13 @@ public final class ProtocolCodec {
                 requireEmptyPayload(payload, "SCHEMA_INFO");
                 yield ProtocolMessage.SchemaInfoRequest.INSTANCE;
             }
+            case OpCode.DB_USER_UPSERT -> decodeDbUserUpsert(payload);
+            case OpCode.DB_USER_SWITCH -> decodeDbUserSwitch(payload);
+            case OpCode.DB_USER_LIST -> {
+                requireEmptyPayload(payload, "DB_USER_LIST");
+                yield ProtocolMessage.DbUserListRequest.INSTANCE;
+            }
+            case OpCode.PARENT_USER_CREATE -> decodeParentUserCreate(payload);
             default -> throw new ProtocolException(
                     "Unexpected request OpCode: 0x" + Integer.toHexString(Byte.toUnsignedInt(frame.opCode())));
         };
@@ -90,6 +102,7 @@ public final class ProtocolCodec {
             case OpCode.FOLDER_LIST -> decodeFolderList(payload);
             case OpCode.DB_OPENED -> decodeDbOpened(payload);
             case OpCode.SCHEMA_INFO_RESPONSE -> decodeSchemaInfo(payload);
+            case OpCode.DB_USERS_RESPONSE -> new ProtocolMessage.DbUsersResponse(decodeSingleString(payload, "DB_USERS_RESPONSE"));
             case OpCode.ERROR -> decodeError(payload);
             default -> throw new ProtocolException(
                     "Unexpected response OpCode: 0x" + Integer.toHexString(Byte.toUnsignedInt(frame.opCode())));
@@ -559,5 +572,90 @@ public final class ProtocolCodec {
             throw new ProtocolException(
                     "Encoded payload size " + size + " exceeds maximum " + FrameCodec.MAX_PAYLOAD_LENGTH);
         }
+    }
+
+    private static Frame encodeDbUserUpsert(ProtocolMessage.DbUserUpsertRequest req) throws ProtocolException {
+        try {
+            ByteArrayOutputStream baos = new ByteArrayOutputStream(128);
+            DataOutputStream dos = new DataOutputStream(baos);
+            writeString(dos, req.username());
+            writeString(dos, req.password());
+            writeString(dos, req.role());
+            writeString(dos, req.allowedTablesCsv());
+            dos.flush();
+            byte[] bytes = baos.toByteArray();
+            checkPayloadSize(bytes.length);
+            return new Frame(OpCode.DB_USER_UPSERT, bytes);
+        } catch (ProtocolException e) {
+            throw e;
+        } catch (IOException e) {
+            throw new ProtocolException("Failed to encode DB_USER_UPSERT", e);
+        }
+    }
+
+    private static ProtocolMessage.DbUserUpsertRequest decodeDbUserUpsert(byte[] payload) throws ProtocolException {
+        ByteBuffer buf = ByteBuffer.wrap(payload);
+        String username = readString(buf);
+        String password = readString(buf);
+        String role = readString(buf);
+        String allowedTablesCsv = readString(buf);
+        ensureFullyConsumed(buf, "DB_USER_UPSERT");
+        return new ProtocolMessage.DbUserUpsertRequest(username, password, role, allowedTablesCsv);
+    }
+
+    private static Frame encodeDbUserSwitch(ProtocolMessage.DbUserSwitchRequest req) throws ProtocolException {
+        try {
+            ByteArrayOutputStream baos = new ByteArrayOutputStream(96);
+            DataOutputStream dos = new DataOutputStream(baos);
+            writeString(dos, req.username());
+            writeString(dos, req.password());
+            dos.writeByte(req.resetToParent() ? 1 : 0);
+            writeString(dos, req.parentRole());
+            dos.flush();
+            byte[] bytes = baos.toByteArray();
+            checkPayloadSize(bytes.length);
+            return new Frame(OpCode.DB_USER_SWITCH, bytes);
+        } catch (ProtocolException e) {
+            throw e;
+        } catch (IOException e) {
+            throw new ProtocolException("Failed to encode DB_USER_SWITCH", e);
+        }
+    }
+
+    private static ProtocolMessage.DbUserSwitchRequest decodeDbUserSwitch(byte[] payload) throws ProtocolException {
+        ByteBuffer buf = ByteBuffer.wrap(payload);
+        String username = readString(buf);
+        String password = readString(buf);
+        boolean resetToParent = readByte(buf) != 0;
+        String parentRole = readString(buf);
+        ensureFullyConsumed(buf, "DB_USER_SWITCH");
+        return new ProtocolMessage.DbUserSwitchRequest(username, password, resetToParent, parentRole);
+    }
+
+    private static Frame encodeParentUserCreate(ProtocolMessage.ParentUserCreateRequest req) throws ProtocolException {
+        try {
+            ByteArrayOutputStream baos = new ByteArrayOutputStream(96);
+            DataOutputStream dos = new DataOutputStream(baos);
+            writeString(dos, req.username());
+            writeString(dos, req.password());
+            writeString(dos, req.role());
+            dos.flush();
+            byte[] bytes = baos.toByteArray();
+            checkPayloadSize(bytes.length);
+            return new Frame(OpCode.PARENT_USER_CREATE, bytes);
+        } catch (ProtocolException e) {
+            throw e;
+        } catch (IOException e) {
+            throw new ProtocolException("Failed to encode PARENT_USER_CREATE", e);
+        }
+    }
+
+    private static ProtocolMessage.ParentUserCreateRequest decodeParentUserCreate(byte[] payload) throws ProtocolException {
+        ByteBuffer buf = ByteBuffer.wrap(payload);
+        String username = readString(buf);
+        String password = readString(buf);
+        String role = readString(buf);
+        ensureFullyConsumed(buf, "PARENT_USER_CREATE");
+        return new ProtocolMessage.ParentUserCreateRequest(username, password, role);
     }
 }

@@ -3,6 +3,8 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import {
+  Download,
+  FileDown,
   PanelLeft,
   Play,
   PlaySquare,
@@ -21,9 +23,12 @@ import {
   basenameOfPath,
   buildApiHeaders,
   formatBytes,
+  getOrCreateDeviceId,
+  loadDeviceAuthBackup,
   loadSavedMessages,
   loadSqlDraft,
   loadWorkbenchPrefs,
+  saveDeviceAuthBackup,
   saveMessages,
   saveSqlDraft,
   saveWorkbenchPrefs,
@@ -43,8 +48,26 @@ interface QueryTab {
   sql: string;
 }
 
-type MenuKey = "file" | "user" | "view" | "help" | null;
-type ModalKey = "openDb" | "folder" | "saveAs" | "users" | "sqlRef" | "about" | "connInfo" | null;
+type MenuKey = "file" | "database" | "user" | "view" | "help" | null;
+type ModalKey =
+  | "openDb"
+  | "folder"
+  | "saveAs"
+  | "users"
+  | "createUser"
+  | "showDbUsers"
+  | "createDbUser"
+  | "switchDbUser"
+  | "sqlRef"
+  | "about"
+  | "connInfo"
+  | null;
+
+interface DbUserSummary {
+  username: string;
+  role: string;
+  allowedTables: string[];
+}
 
 const DEFAULT_SQL = `-- Tdb Net SQL Workbench
 -- Press Cmd/Ctrl+Enter to execute all statements, or Cmd/Ctrl+Shift+Enter for selection.
@@ -182,11 +205,38 @@ export function Workbench({ session, onSessionChange, onLogout }: WorkbenchProps
   const [saveAsPath, setSaveAsPath] = useState("");
   const [saveAsError, setSaveAsError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const [downloadingDb, setDownloadingDb] = useState(false);
+
+  // Create Parent User modal state
+  const [newUserUsername, setNewUserUsername] = useState("");
+  const [newUserPassword, setNewUserPassword] = useState("");
+  const [newUserRole, setNewUserRole] = useState<"admin" | "editor" | "viewer">("editor");
+  const [newUserError, setNewUserError] = useState<string | null>(null);
+  const [newUserSuccess, setNewUserSuccess] = useState<string | null>(null);
+  const [creatingUser, setCreatingUser] = useState(false);
+
+  // Create Database User modal state
+  const [newDbUserUsername, setNewDbUserUsername] = useState("");
+  const [newDbUserPassword, setNewDbUserPassword] = useState("");
+  const [newDbUserRole, setNewDbUserRole] = useState<"admin" | "editor" | "viewer">("editor");
+  const [newDbUserTables, setNewDbUserTables] = useState("");
+  const [newDbUserError, setNewDbUserError] = useState<string | null>(null);
+  const [newDbUserSuccess, setNewDbUserSuccess] = useState<string | null>(null);
+  const [creatingDbUser, setCreatingDbUser] = useState(false);
+
+  // Switch Database User modal state
+  const [dbUsersList, setDbUsersList] = useState<DbUserSummary[]>([]);
+  const [loadingDbUsers, setLoadingDbUsers] = useState(false);
+  const [switchDbUsername, setSwitchDbUsername] = useState("");
+  const [switchDbPassword, setSwitchDbPassword] = useState("");
+  const [switchDbError, setSwitchDbError] = useState<string | null>(null);
+  const [switchingDbUser, setSwitchingDbUser] = useState(false);
 
   // Open Database modal state
   const [openDbPath, setOpenDbPath] = useState("");
   const [openDbError, setOpenDbError] = useState<string | null>(null);
   const [openingDb, setOpeningDb] = useState(false);
+  const openDbFileInputRef = useRef<HTMLInputElement | null>(null);
 
   const pushWireLog = useCallback(
     (op: string, status: "OK" | "ERROR", elapsedMs: number, detail: string) => {
@@ -356,17 +406,337 @@ export function Workbench({ session, onSessionChange, onLogout }: WorkbenchProps
     }
   }, [session, pushWireLog, refreshSchema]);
 
-  // Cmd/Ctrl+S shortcut
+  const saveBlobToLocalMachine = useCallback(
+    async (
+      blob: Blob,
+      suggestedName: string,
+      description: string,
+      mimeType: string,
+      extension: string
+    ): Promise<boolean> => {
+      type PickerWindow = Window & {
+        showSaveFilePicker?: (options?: {
+          suggestedName?: string;
+          types?: Array<{ description: string; accept: Record<string, string[]> }>;
+        }) => Promise<{
+          createWritable: () => Promise<{
+            write: (data: Blob) => Promise<void>;
+            close: () => Promise<void>;
+          }>;
+        }>;
+      };
+      const w = window as PickerWindow;
+      if (typeof w.showSaveFilePicker === "function") {
+        try {
+          const handle = await w.showSaveFilePicker({
+            suggestedName,
+            types: [{ description, accept: { [mimeType]: [extension] } }],
+          });
+          const writable = await handle.createWritable();
+          await writable.write(blob);
+          await writable.close();
+          return true;
+        } catch (err) {
+          if (err instanceof DOMException && err.name === "AbortError") {
+            return false;
+          }
+          // Fall back to standard browser download if picker is blocked/unsupported.
+        }
+      }
+
+      const url = URL.createObjectURL(blob);
+      try {
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = suggestedName;
+        a.style.display = "none";
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        return true;
+      } finally {
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+      }
+    },
+    []
+  );
+
+  const handleDownloadDatabase = useCallback(async () => {
+    if (!session.activeDb) {
+      setStatusNote("No active database to download");
+      return;
+    }
+    setDownloadingDb(true);
+    setStatusNote("Checkpointing and preparing .db download...");
+    try {
+      const res = await fetch("/api/db/download", {
+        method: "GET",
+        headers: buildApiHeaders({
+          host: session.host,
+          port: session.port,
+          sessionId: session.sessionId,
+          user: session.user,
+        }),
+        cache: "no-store",
+      });
+      if (!res.ok) {
+        const errData = (await res.json().catch(() => ({}))) as { error?: string };
+        setStatusNote(`Download failed: ${errData.error || `HTTP ${res.status}`}`);
+        return;
+      }
+      const blob = await res.blob();
+      const rawBase = basenameOfPath(session.activeDb);
+      const suggested = rawBase.toLowerCase().endsWith(".db") ? rawBase : `${rawBase}.db`;
+      const saved = await saveBlobToLocalMachine(
+        blob,
+        suggested,
+        "TinyDB Database File",
+        "application/octet-stream",
+        ".db"
+      );
+      setStatusNote(saved ? `Downloaded ${suggested} to your device` : "Database download cancelled");
+    } catch (err) {
+      setStatusNote(`Download error: ${err instanceof Error ? err.message : "Failed"}`);
+    } finally {
+      setDownloadingDb(false);
+    }
+  }, [session.activeDb, session.host, session.port, session.sessionId, session.user, saveBlobToLocalMachine]);
+
+  const handleSaveQueryAsSql = useCallback(async () => {
+    const rawTitle = (activeTab?.title || "query").trim();
+    const cleaned = rawTitle.replace(/[^A-Za-z0-9._-]+/g, "_").replace(/^_+|_+$/g, "") || "query";
+    const suggested = cleaned.toLowerCase().endsWith(".sql") ? cleaned : `${cleaned}.sql`;
+    const blob = new Blob([sql], { type: "text/sql;charset=utf-8" });
+    const saved = await saveBlobToLocalMachine(
+      blob,
+      suggested,
+      "SQL Query File",
+      "text/sql",
+      ".sql"
+    );
+    setStatusNote(saved ? `Saved query as ${suggested}` : "SQL export cancelled");
+  }, [activeTab?.title, sql, saveBlobToLocalMachine]);
+
+  const loadDbUsers = useCallback(async () => {
+    setLoadingDbUsers(true);
+    try {
+      const res = await fetch("/api/db/users", {
+        method: "GET",
+        headers: buildApiHeaders({
+          host: session.host,
+          port: session.port,
+          sessionId: session.sessionId,
+          user: session.user,
+        }),
+        cache: "no-store",
+      });
+      const data = (await res.json()) as { ok?: boolean; users?: DbUserSummary[]; error?: string };
+      if (data.ok && Array.isArray(data.users)) {
+        setDbUsersList(data.users);
+      } else if (res.status !== 400) {
+        setDbUsersList([]);
+      }
+    } catch {
+      // Keep any cached list on transient error.
+    } finally {
+      setLoadingDbUsers(false);
+    }
+  }, [session.host, session.port, session.sessionId, session.user]);
+
+  const handleCreateParentUserSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setNewUserError(null);
+    setNewUserSuccess(null);
+    if (!newUserUsername.trim() || !newUserPassword) {
+      setNewUserError("Username and password are required.");
+      return;
+    }
+    setCreatingUser(true);
+    try {
+      const res = await fetch("/api/users/create", {
+        method: "POST",
+        headers: buildApiHeaders({
+          host: session.host,
+          port: session.port,
+          sessionId: session.sessionId,
+          user: session.user,
+        }),
+        body: JSON.stringify({
+          username: newUserUsername.trim(),
+          password: newUserPassword,
+          role: newUserRole,
+          deviceId: getOrCreateDeviceId(),
+          authBackup: loadDeviceAuthBackup(),
+        }),
+      });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        message?: string;
+        authSnapshot?: string;
+        error?: string;
+      };
+      if (!data.ok) {
+        setNewUserError(data.error || "Failed to create user.");
+        return;
+      }
+      if (data.authSnapshot) {
+        saveDeviceAuthBackup(data.authSnapshot);
+      }
+      setNewUserSuccess(data.message || `Created user '${newUserUsername.trim()}' (${newUserRole}).`);
+      setStatusNote(data.message || `Created user '${newUserUsername.trim()}'`);
+      setNewUserUsername("");
+      setNewUserPassword("");
+    } catch (err) {
+      setNewUserError(err instanceof Error ? err.message : "Failed to create user.");
+    } finally {
+      setCreatingUser(false);
+    }
+  };
+
+  const handleCreateDbUserSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setNewDbUserError(null);
+    setNewDbUserSuccess(null);
+    if (!newDbUserUsername.trim() || !newDbUserPassword) {
+      setNewDbUserError("Username and password are required.");
+      return;
+    }
+    setCreatingDbUser(true);
+    try {
+      const res = await fetch("/api/db/users", {
+        method: "POST",
+        headers: buildApiHeaders({
+          host: session.host,
+          port: session.port,
+          sessionId: session.sessionId,
+          user: session.user,
+        }),
+        body: JSON.stringify({
+          username: newDbUserUsername.trim(),
+          password: newDbUserPassword,
+          role: newDbUserRole,
+          allowedTables: newDbUserRole === "admin" ? "" : newDbUserTables.trim(),
+        }),
+      });
+      const data = (await res.json()) as { ok?: boolean; message?: string; error?: string };
+      if (!data.ok) {
+        setNewDbUserError(data.error || "Failed to create database user.");
+        return;
+      }
+      setNewDbUserSuccess(
+        data.message || `Saved database user '${newDbUserUsername.trim()}' (${newDbUserRole}).`
+      );
+      setStatusNote(data.message || `Created database user '${newDbUserUsername.trim()}'`);
+      setNewDbUserUsername("");
+      setNewDbUserPassword("");
+      setNewDbUserTables("");
+    } catch (err) {
+      setNewDbUserError(err instanceof Error ? err.message : "Failed to create database user.");
+    } finally {
+      setCreatingDbUser(false);
+    }
+  };
+
+  const handleSwitchDbUserSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSwitchDbError(null);
+    if (!switchDbUsername.trim() || !switchDbPassword) {
+      setSwitchDbError("Database username and password are required.");
+      return;
+    }
+    setSwitchingDbUser(true);
+    try {
+      const res = await fetch("/api/db/users", {
+        method: "PUT",
+        headers: buildApiHeaders({
+          host: session.host,
+          port: session.port,
+          sessionId: session.sessionId,
+          user: session.user,
+        }),
+        body: JSON.stringify({
+          username: switchDbUsername.trim(),
+          password: switchDbPassword,
+          resetToParent: false,
+        }),
+      });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        username?: string;
+        role?: string;
+        error?: string;
+      };
+      if (!data.ok) {
+        setSwitchDbError(data.error || "Authentication failed for database user.");
+        return;
+      }
+      onSessionChange({
+        ...session,
+        dbUser: data.username || switchDbUsername.trim(),
+        dbRole: data.role || "viewer",
+      });
+      setStatusNote(`Switched database user to ${data.username} (${data.role})`);
+      setSwitchDbPassword("");
+      setActiveModal(null);
+    } catch (err) {
+      setSwitchDbError(err instanceof Error ? err.message : "Failed to switch database user.");
+    } finally {
+      setSwitchingDbUser(false);
+    }
+  };
+
+  const handleResetToParentUser = async () => {
+    setSwitchDbError(null);
+    setSwitchingDbUser(true);
+    try {
+      const res = await fetch("/api/db/users", {
+        method: "PUT",
+        headers: buildApiHeaders({
+          host: session.host,
+          port: session.port,
+          sessionId: session.sessionId,
+          user: session.user,
+        }),
+        body: JSON.stringify({
+          username: session.user,
+          resetToParent: true,
+          parentRole: session.role,
+        }),
+      });
+      const data = (await res.json()) as { ok?: boolean; error?: string };
+      if (!data.ok) {
+        setSwitchDbError(data.error || "Failed to switch back to parent user.");
+        return;
+      }
+      onSessionChange({
+        ...session,
+        dbUser: undefined,
+        dbRole: undefined,
+      });
+      setStatusNote(`Switched back to parent user ${session.user} (${session.role})`);
+      setActiveModal(null);
+    } catch (err) {
+      setSwitchDbError(err instanceof Error ? err.message : "Failed to reset user.");
+    } finally {
+      setSwitchingDbUser(false);
+    }
+  };
+
+  // Cmd/Ctrl+S for Save/Checkpoint, Cmd/Ctrl+Shift+S for Save Query as .sql
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") {
         e.preventDefault();
-        void handleSaveCheckpoint();
+        if (e.shiftKey) {
+          void handleSaveQueryAsSql();
+        } else {
+          void handleSaveCheckpoint();
+        }
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [handleSaveCheckpoint]);
+  }, [handleSaveCheckpoint, handleSaveQueryAsSql]);
 
   const handleOpenDatabaseFile = async (targetPath: string) => {
     const trimmed = targetPath.trim();
@@ -410,8 +780,86 @@ export function Workbench({ session, onSessionChange, onLogout }: WorkbenchProps
     }
   };
 
+  const handleUploadDbFileForModal = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const selected = Array.from(e.target.files ?? []);
+    e.target.value = "";
+    if (selected.length === 0) return;
+
+    const validFiles = selected.filter((f) => {
+      const lower = f.name.toLowerCase();
+      return lower.endsWith(".db") || lower.endsWith(".db.wal");
+    });
+    const hasDb = validFiles.some((f) => f.name.toLowerCase().endsWith(".db"));
+    if (!hasDb) {
+      setOpenDbError("Please select a .db file (you may also include its .db.wal file).");
+      return;
+    }
+
+    setOpenDbError(null);
+    setOpeningDb(true);
+    try {
+      const formData = new FormData();
+      formData.append("autoOpen", "true");
+      for (const file of validFiles) {
+        formData.append("files", file, file.name);
+      }
+
+      const headers = buildApiHeaders({
+        host: session.host,
+        port: session.port,
+        sessionId: session.sessionId,
+        user: session.user,
+      });
+      delete headers["Content-Type"];
+
+      const res = await fetch("/api/db/upload", {
+        method: "POST",
+        headers,
+        body: formData,
+      });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        activePath?: string;
+        isTemporary?: boolean;
+        elapsedMs?: number;
+        error?: string;
+      };
+      if (!data.ok || !data.activePath) {
+        setOpenDbError(data.error || "Failed to upload and open database file.");
+        return;
+      }
+
+      pushWireLog("OPEN_DB", "OK", data.elapsedMs ?? 0, data.activePath);
+      onSessionChange({
+        ...session,
+        activeDb: data.activePath,
+        isTemporary: Boolean(data.isTemporary),
+        dbUser: undefined,
+        dbRole: undefined,
+      });
+      setLastResultSet(null);
+      setStatusNote(`Opened ${basenameOfPath(data.activePath)}`);
+      setActiveModal(null);
+    } catch (err) {
+      setOpenDbError(err instanceof Error ? err.message : "Failed to upload database file.");
+    } finally {
+      setOpeningDb(false);
+    }
+  };
+
   const handleBrowseDbFileForModal = async () => {
     setOpenDbError(null);
+    const isLocalhost =
+      typeof window !== "undefined" &&
+      (window.location.hostname === "localhost" ||
+        window.location.hostname === "127.0.0.1" ||
+        window.location.hostname === "::1");
+
+    if (!isLocalhost) {
+      openDbFileInputRef.current?.click();
+      return;
+    }
+
     try {
       const res = await fetch("/api/local/pick", {
         method: "POST",
@@ -422,16 +870,19 @@ export function Workbench({ session, onSessionChange, onLogout }: WorkbenchProps
         ok?: boolean;
         path?: string;
         cancelled?: boolean;
+        unsupported?: boolean;
         error?: string;
       };
       if (data.ok && data.path) {
         setOpenDbPath(data.path);
         void handleOpenDatabaseFile(data.path);
-      } else if (!data.cancelled && data.error) {
-        setOpenDbError(data.error);
+      } else if (data.cancelled) {
+        return;
+      } else {
+        openDbFileInputRef.current?.click();
       }
     } catch {
-      setOpenDbError("Unable to open native file picker. Paste the full .db path instead.");
+      openDbFileInputRef.current?.click();
     }
   };
 
@@ -796,7 +1247,31 @@ export function Workbench({ session, onSessionChange, onLogout }: WorkbenchProps
                     setActiveModal("saveAs");
                   }}
                 >
-                  <span>Save As...</span>
+                  <span>Save As (Server Path)...</span>
+                </button>
+                <button
+                  type="button"
+                  className={menuItemClass}
+                  disabled={downloadingDb}
+                  onClick={() => {
+                    setOpenMenu(null);
+                    void handleDownloadDatabase();
+                  }}
+                >
+                  <span>Download Database (.db)...</span>
+                </button>
+                <button
+                  type="button"
+                  className={menuItemClass}
+                  onClick={() => {
+                    setOpenMenu(null);
+                    void handleSaveQueryAsSql();
+                  }}
+                >
+                  <span>Save Query as .sql...</span>
+                  <span className="font-mono text-[10px]" style={{ color: "var(--text-muted)" }}>
+                    ⇧⌘S
+                  </span>
                 </button>
                 <div className="my-1" style={{ borderTop: "1px solid var(--border)" }} />
                 <button
@@ -804,7 +1279,13 @@ export function Workbench({ session, onSessionChange, onLogout }: WorkbenchProps
                   className={menuItemClass}
                   onClick={() => {
                     setOpenMenu(null);
-                    onSessionChange({ ...session, activeDb: "", isTemporary: false });
+                    onSessionChange({
+                      ...session,
+                      activeDb: "",
+                      isTemporary: false,
+                      dbUser: undefined,
+                      dbRole: undefined,
+                    });
                   }}
                 >
                   <span>Close Database</span>
@@ -818,6 +1299,88 @@ export function Workbench({ session, onSessionChange, onLogout }: WorkbenchProps
                   }}
                 >
                   <span>Logout</span>
+                </button>
+              </div>
+            )}
+          </div>
+
+          {/* Database Menu */}
+          <div className="relative">
+            <button
+              type="button"
+              onClick={() => setOpenMenu(openMenu === "database" ? null : "database")}
+              className="rounded-[6px] px-2.5 py-1 text-[12px] font-medium transition-colors hover:bg-[var(--bg-hover)]"
+              style={{
+                backgroundColor: openMenu === "database" ? "var(--bg-hover)" : "transparent",
+              }}
+            >
+              Database
+            </button>
+            {openMenu === "database" && (
+              <div className="absolute left-0 top-full z-40 mt-1 w-64 p-1 shadow-sm" style={dropdownStyle}>
+                <div
+                  className="px-2.5 py-1.5 font-mono text-[11px]"
+                  style={{ color: "var(--text-secondary)" }}
+                >
+                  <div className="truncate font-semibold" style={{ color: "var(--text-primary)" }}>
+                    {basenameOfPath(session.activeDb)}
+                  </div>
+                  <div className="truncate text-[10.5px]">
+                    Active: {session.dbUser ? `${session.dbUser} (${session.dbRole})` : `${session.user} (parent)`}
+                  </div>
+                </div>
+                <div className="my-1" style={{ borderTop: "1px solid var(--border)" }} />
+                <button
+                  type="button"
+                  className={menuItemClass}
+                  onClick={() => {
+                    setOpenMenu(null);
+                    setSwitchDbError(null);
+                    setSwitchDbUsername("");
+                    setSwitchDbPassword("");
+                    setActiveModal("showDbUsers");
+                    void loadDbUsers();
+                  }}
+                >
+                  <span>Show Users</span>
+                </button>
+                <button
+                  type="button"
+                  className={menuItemClass}
+                  onClick={() => {
+                    setOpenMenu(null);
+                    setNewDbUserError(null);
+                    setNewDbUserSuccess(null);
+                    setActiveModal("createDbUser");
+                  }}
+                >
+                  <span>Create Database User...</span>
+                </button>
+                <button
+                  type="button"
+                  className={menuItemClass}
+                  onClick={() => {
+                    setOpenMenu(null);
+                    setSwitchDbError(null);
+                    setSwitchDbUsername("");
+                    setSwitchDbPassword("");
+                    setActiveModal("switchDbUser");
+                    void loadDbUsers();
+                  }}
+                >
+                  <span>Switch Database User...</span>
+                </button>
+                <div className="my-1" style={{ borderTop: "1px solid var(--border)" }} />
+                <button
+                  type="button"
+                  className={menuItemClass}
+                  disabled={downloadingDb}
+                  onClick={() => {
+                    setOpenMenu(null);
+                    void handleDownloadDatabase();
+                  }}
+                >
+                  <span>Download Database (.db)...</span>
                 </button>
               </div>
             )}
@@ -844,6 +1407,18 @@ export function Workbench({ session, onSessionChange, onLogout }: WorkbenchProps
                   {session.user} ({session.role})
                 </div>
                 <div className="my-1" style={{ borderTop: "1px solid var(--border)" }} />
+                <button
+                  type="button"
+                  className={menuItemClass}
+                  onClick={() => {
+                    setOpenMenu(null);
+                    setNewUserError(null);
+                    setNewUserSuccess(null);
+                    setActiveModal("createUser");
+                  }}
+                >
+                  <span>Create User...</span>
+                </button>
                 <button
                   type="button"
                   className={menuItemClass}
@@ -999,9 +1574,12 @@ export function Workbench({ session, onSessionChange, onLogout }: WorkbenchProps
                   connStatus === "CONNECTED" ? "var(--status-ok)" : "var(--status-err)",
               }}
             />
-            <span className="max-w-[72px] truncate md:hidden">{session.user}</span>
+            <span className="max-w-[72px] truncate md:hidden">
+              {session.dbUser || session.user}
+            </span>
             <span className="hidden md:inline">
-              {session.user}@{session.host}:{session.port}
+              {session.dbUser ? `${session.dbUser} (${session.dbRole})` : session.user}@
+              {session.host}:{session.port}
             </span>
           </button>
           <ThemeToggleButton />
@@ -1229,7 +1807,7 @@ export function Workbench({ session, onSessionChange, onLogout }: WorkbenchProps
                 </div>
               </div>
 
-              {/* Right: Save + Clear */}
+              {/* Right: Save + Save .sql + Download .db + Clear */}
               <div className="flex items-center gap-1.5">
                 <button
                   type="button"
@@ -1240,6 +1818,25 @@ export function Workbench({ session, onSessionChange, onLogout }: WorkbenchProps
                 >
                   <Save className="h-3.5 w-3.5" />
                   <span>{session.isTemporary ? "Save As..." : "Save"}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleSaveQueryAsSql()}
+                  className="tdb-btn"
+                  title="Save current query tab as .sql file (Cmd/Ctrl+Shift+S)"
+                >
+                  <FileDown className="h-3.5 w-3.5" />
+                  <span className="hidden sm:inline">Save .sql</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={downloadingDb}
+                  onClick={() => void handleDownloadDatabase()}
+                  className="tdb-btn"
+                  title="Download active .db file to your computer"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  <span className="hidden md:inline">.db</span>
                 </button>
                 <button
                   type="button"
@@ -1463,6 +2060,13 @@ export function Workbench({ session, onSessionChange, onLogout }: WorkbenchProps
                   >
                     Choose .db File...
                   </button>
+                  <input
+                    ref={openDbFileInputRef}
+                    type="file"
+                    multiple
+                    className="hidden"
+                    onChange={(e) => void handleUploadDbFileForModal(e)}
+                  />
                 </div>
               </div>
               {openDbError && (
@@ -1505,7 +2109,13 @@ export function Workbench({ session, onSessionChange, onLogout }: WorkbenchProps
           isModal
           onClose={() => setActiveModal(null)}
           onOpened={(activePath, isTemporary) => {
-            onSessionChange({ ...session, activeDb: activePath, isTemporary });
+            onSessionChange({
+              ...session,
+              activeDb: activePath,
+              isTemporary,
+              dbUser: undefined,
+              dbRole: undefined,
+            });
             setActiveModal(null);
             setLastResultSet(null);
             setStatusNote(`Opened ${activePath}`);
@@ -1586,6 +2196,633 @@ export function Workbench({ session, onSessionChange, onLogout }: WorkbenchProps
                 >
                   {saving ? "Saving..." : "Save As"}
                 </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Modal: Create Parent User */}
+      {activeModal === "createUser" && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4"
+          style={{ backgroundColor: "rgba(0,0,0,0.45)" }}
+        >
+          <div className="tdb-panel w-full max-w-[440px] overflow-hidden shadow-md">
+            <div
+              className="flex items-center justify-between px-3.5 py-2.5"
+              style={{
+                backgroundColor: "var(--bg-subtle)",
+                borderBottom: "1px solid var(--border)",
+              }}
+            >
+              <span className="text-[12px] font-semibold">Create User</span>
+              <button
+                type="button"
+                onClick={() => setActiveModal(null)}
+                className="tdb-btn tdb-btn-ghost h-[22px] w-[22px] p-0"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+            <form onSubmit={handleCreateParentUserSubmit} className="space-y-3 p-4">
+              <p className="m-0 text-[11.5px]" style={{ color: "var(--text-secondary)" }}>
+                Adds a server/device-level user to{" "}
+                <code>{session.hosted ? "this device's master.auth" : "~/.tinydb/master.auth"}</code>.
+              </p>
+              <div>
+                <label
+                  htmlFor="tdb-new-user-name"
+                  className="mb-1 block text-[12px] font-medium"
+                  style={{ color: "var(--text-secondary)" }}
+                >
+                  Username
+                </label>
+                <input
+                  id="tdb-new-user-name"
+                  type="text"
+                  value={newUserUsername}
+                  onChange={(e) => setNewUserUsername(e.target.value)}
+                  placeholder="e.g. analyst"
+                  className="tdb-input w-full font-mono"
+                  autoComplete="off"
+                />
+              </div>
+              <div>
+                <label
+                  htmlFor="tdb-new-user-pass"
+                  className="mb-1 block text-[12px] font-medium"
+                  style={{ color: "var(--text-secondary)" }}
+                >
+                  Password
+                </label>
+                <input
+                  id="tdb-new-user-pass"
+                  type="password"
+                  value={newUserPassword}
+                  onChange={(e) => setNewUserPassword(e.target.value)}
+                  placeholder="Enter password"
+                  className="tdb-input w-full font-mono"
+                  autoComplete="new-password"
+                />
+              </div>
+              <div>
+                <label
+                  htmlFor="tdb-new-user-role"
+                  className="mb-1 block text-[12px] font-medium"
+                  style={{ color: "var(--text-secondary)" }}
+                >
+                  Role
+                </label>
+                <select
+                  id="tdb-new-user-role"
+                  value={newUserRole}
+                  onChange={(e) => setNewUserRole(e.target.value as "admin" | "editor" | "viewer")}
+                  className="tdb-input w-full font-mono"
+                >
+                  <option value="admin">admin (full access)</option>
+                  <option value="editor">editor (read &amp; write)</option>
+                  <option value="viewer">viewer (read-only)</option>
+                </select>
+              </div>
+              {newUserError && (
+                <div
+                  className="rounded-[6px] p-2.5 text-[12px]"
+                  style={{
+                    backgroundColor: "var(--status-err-bg)",
+                    border: "1px solid var(--status-err-border)",
+                    color: "var(--status-err-text)",
+                  }}
+                >
+                  {newUserError}
+                </div>
+              )}
+              {newUserSuccess && (
+                <div
+                  className="rounded-[6px] p-2.5 text-[12px]"
+                  style={{
+                    backgroundColor: "var(--status-ok-bg)",
+                    border: "1px solid var(--status-ok-border)",
+                    color: "var(--status-ok-text)",
+                  }}
+                >
+                  {newUserSuccess}
+                </div>
+              )}
+              <div className="flex justify-end gap-2 pt-1">
+                <button type="button" onClick={() => setActiveModal(null)} className="tdb-btn">
+                  Close
+                </button>
+                <button type="submit" disabled={creatingUser} className="tdb-btn tdb-btn-primary">
+                  {creatingUser ? "Creating..." : "Create User"}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Modal: Show Database Users (Select & Enter) */}
+      {activeModal === "showDbUsers" && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4"
+          style={{ backgroundColor: "rgba(0,0,0,0.45)" }}
+        >
+          <div className="tdb-panel w-full max-w-[520px] overflow-hidden shadow-md">
+            <div
+              className="flex items-center justify-between px-3.5 py-2.5"
+              style={{
+                backgroundColor: "var(--bg-subtle)",
+                borderBottom: "1px solid var(--border)",
+              }}
+            >
+              <span className="text-[12px] font-semibold">
+                Database Users — {basenameOfPath(session.activeDb)}
+              </span>
+              <button
+                type="button"
+                onClick={() => setActiveModal(null)}
+                className="tdb-btn tdb-btn-ghost h-[22px] w-[22px] p-0"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+            <div className="space-y-3 p-4">
+              <div
+                className="flex flex-wrap items-center justify-between gap-2 rounded-[6px] p-2.5 font-mono text-[11.5px]"
+                style={{
+                  backgroundColor: "var(--bg-subtle)",
+                  border: "1px solid var(--border)",
+                }}
+              >
+                <span>
+                  Active:{" "}
+                  <strong>
+                    {session.dbUser
+                      ? `${session.dbUser} (${session.dbRole})`
+                      : `${session.user} (${session.role} · parent)`}
+                  </strong>
+                </span>
+                <span className="text-[10.5px]" style={{ color: "var(--text-muted)" }}>
+                  Table: __tinydb_users
+                </span>
+              </div>
+
+              {loadingDbUsers ? (
+                <div className="py-4 text-center font-mono text-[12px]" style={{ color: "var(--text-muted)" }}>
+                  Loading users from __tinydb_users...
+                </div>
+              ) : dbUsersList.length === 0 ? (
+                <div
+                  className="rounded-[6px] p-3 text-[12px]"
+                  style={{
+                    backgroundColor: "var(--bg-subtle)",
+                    border: "1px solid var(--border)",
+                    color: "var(--text-secondary)",
+                  }}
+                >
+                  No database-specific users found in <code>{basenameOfPath(session.activeDb)}</code>{" "}
+                  (or your current role does not have admin permission to list users).
+                </div>
+              ) : (
+                <div className="space-y-1.5">
+                  <div className="text-[11.5px]" style={{ color: "var(--text-secondary)" }}>
+                    Select a user to sign in as:
+                  </div>
+                  <div className="max-h-52 space-y-1.5 overflow-y-auto pr-0.5">
+                    {dbUsersList.map((u) => {
+                      const isSelected = switchDbUsername === u.username;
+                      const isActiveUser = session.dbUser === u.username;
+                      return (
+                        <button
+                          key={u.username}
+                          type="button"
+                          onClick={() => {
+                            setSwitchDbUsername(u.username);
+                            setSwitchDbPassword("");
+                            setSwitchDbError(null);
+                          }}
+                          className="flex w-full items-center justify-between gap-2 rounded-[6px] px-3 py-2 text-left transition-colors"
+                          style={{
+                            backgroundColor: isSelected ? "var(--bg-hover)" : "var(--bg-surface)",
+                            border: `1px solid ${isSelected ? "var(--accent)" : "var(--border)"}`,
+                          }}
+                        >
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-2 font-mono text-[12.5px] font-semibold">
+                              <span className="truncate">{u.username}</span>
+                              {isActiveUser && (
+                                <span
+                                  className="rounded-[4px] px-1.5 py-0.5 text-[10px]"
+                                  style={{
+                                    backgroundColor: "var(--status-ok-bg)",
+                                    color: "var(--status-ok-text)",
+                                    border: "1px solid var(--status-ok-border)",
+                                  }}
+                                >
+                                  ACTIVE
+                                </span>
+                              )}
+                            </div>
+                            <div className="mt-0.5 truncate font-mono text-[10.5px]" style={{ color: "var(--text-muted)" }}>
+                              Tables: {u.allowedTables.length > 0 ? u.allowedTables.join(", ") : "All tables"}
+                            </div>
+                          </div>
+                          <span
+                            className="shrink-0 rounded-[4px] px-2 py-0.5 font-mono text-[10.5px] uppercase"
+                            style={{
+                              backgroundColor: "var(--bg-subtle)",
+                              border: "1px solid var(--border)",
+                              color: "var(--text-secondary)",
+                            }}
+                          >
+                            {u.role}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {switchDbUsername && (
+                <form
+                  onSubmit={handleSwitchDbUserSubmit}
+                  className="space-y-2.5 rounded-[6px] p-3"
+                  style={{
+                    backgroundColor: "var(--bg-subtle)",
+                    border: "1px solid var(--border)",
+                  }}
+                >
+                  <div className="text-[12px] font-medium">
+                    Enter password for <code className="font-mono">{switchDbUsername}</code>
+                  </div>
+                  <div className="flex gap-2">
+                    <input
+                      type="password"
+                      value={switchDbPassword}
+                      onChange={(e) => setSwitchDbPassword(e.target.value)}
+                      placeholder={`Password for ${switchDbUsername}`}
+                      className="tdb-input flex-1 font-mono"
+                      autoFocus
+                      autoComplete="current-password"
+                    />
+                    <button
+                      type="submit"
+                      disabled={switchingDbUser || !switchDbPassword}
+                      className="tdb-btn tdb-btn-primary h-[28px] px-3"
+                    >
+                      {switchingDbUser ? "Entering..." : "Enter"}
+                    </button>
+                  </div>
+                  {switchDbError && (
+                    <div
+                      className="rounded-[6px] p-2 text-[11.5px]"
+                      style={{
+                        backgroundColor: "var(--status-err-bg)",
+                        border: "1px solid var(--status-err-border)",
+                        color: "var(--status-err-text)",
+                      }}
+                    >
+                      {switchDbError}
+                    </div>
+                  )}
+                </form>
+              )}
+
+              <div
+                className="flex flex-wrap items-center justify-between gap-2 pt-2"
+                style={{ borderTop: "1px solid var(--border)" }}
+              >
+                <div className="flex items-center gap-1.5">
+                  {session.dbUser && (
+                    <button
+                      type="button"
+                      disabled={switchingDbUser}
+                      onClick={() => void handleResetToParentUser()}
+                      className="tdb-btn"
+                    >
+                      Back to {session.user}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setNewDbUserError(null);
+                      setNewDbUserSuccess(null);
+                      setActiveModal("createDbUser");
+                    }}
+                    className="tdb-btn"
+                  >
+                    + Create User
+                  </button>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={loadingDbUsers}
+                    onClick={() => void loadDbUsers()}
+                    className="tdb-btn"
+                  >
+                    Refresh
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setActiveModal(null)}
+                    className="tdb-btn tdb-btn-primary"
+                  >
+                    Close
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modal: Create Database User */}
+      {activeModal === "createDbUser" && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4"
+          style={{ backgroundColor: "rgba(0,0,0,0.45)" }}
+        >
+          <div className="tdb-panel w-full max-w-[460px] overflow-hidden shadow-md">
+            <div
+              className="flex items-center justify-between px-3.5 py-2.5"
+              style={{
+                backgroundColor: "var(--bg-subtle)",
+                borderBottom: "1px solid var(--border)",
+              }}
+            >
+              <span className="text-[12px] font-semibold">
+                Create Database User — {basenameOfPath(session.activeDb)}
+              </span>
+              <button
+                type="button"
+                onClick={() => setActiveModal(null)}
+                className="tdb-btn tdb-btn-ghost h-[22px] w-[22px] p-0"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+            <form onSubmit={handleCreateDbUserSubmit} className="space-y-3 p-4">
+              <p className="m-0 text-[11.5px]" style={{ color: "var(--text-secondary)" }}>
+                Stores a scoped user inside <code>__tinydb_users</code> for{" "}
+                <code>{basenameOfPath(session.activeDb)}</code>.
+              </p>
+              <div>
+                <label
+                  htmlFor="tdb-dbuser-name"
+                  className="mb-1 block text-[12px] font-medium"
+                  style={{ color: "var(--text-secondary)" }}
+                >
+                  Username
+                </label>
+                <input
+                  id="tdb-dbuser-name"
+                  type="text"
+                  value={newDbUserUsername}
+                  onChange={(e) => setNewDbUserUsername(e.target.value)}
+                  placeholder="e.g. reader1"
+                  className="tdb-input w-full font-mono"
+                  autoComplete="off"
+                />
+              </div>
+              <div>
+                <label
+                  htmlFor="tdb-dbuser-pass"
+                  className="mb-1 block text-[12px] font-medium"
+                  style={{ color: "var(--text-secondary)" }}
+                >
+                  Password
+                </label>
+                <input
+                  id="tdb-dbuser-pass"
+                  type="password"
+                  value={newDbUserPassword}
+                  onChange={(e) => setNewDbUserPassword(e.target.value)}
+                  placeholder="Enter password"
+                  className="tdb-input w-full font-mono"
+                  autoComplete="new-password"
+                />
+              </div>
+              <div>
+                <label
+                  htmlFor="tdb-dbuser-role"
+                  className="mb-1 block text-[12px] font-medium"
+                  style={{ color: "var(--text-secondary)" }}
+                >
+                  Database Role
+                </label>
+                <select
+                  id="tdb-dbuser-role"
+                  value={newDbUserRole}
+                  onChange={(e) => setNewDbUserRole(e.target.value as "admin" | "editor" | "viewer")}
+                  className="tdb-input w-full font-mono"
+                >
+                  <option value="admin">admin (full DB &amp; user management)</option>
+                  <option value="editor">editor (read &amp; write tables)</option>
+                  <option value="viewer">viewer (SELECT only)</option>
+                </select>
+              </div>
+              {newDbUserRole !== "admin" && (
+                <div>
+                  <label
+                    htmlFor="tdb-dbuser-tables"
+                    className="mb-1 block text-[12px] font-medium"
+                    style={{ color: "var(--text-secondary)" }}
+                  >
+                    Allowed Tables (optional, comma-separated)
+                  </label>
+                  <input
+                    id="tdb-dbuser-tables"
+                    type="text"
+                    value={newDbUserTables}
+                    onChange={(e) => setNewDbUserTables(e.target.value)}
+                    placeholder="Leave empty for all tables, or e.g. users,orders"
+                    className="tdb-input w-full font-mono"
+                    autoComplete="off"
+                  />
+                </div>
+              )}
+              {newDbUserError && (
+                <div
+                  className="rounded-[6px] p-2.5 text-[12px]"
+                  style={{
+                    backgroundColor: "var(--status-err-bg)",
+                    border: "1px solid var(--status-err-border)",
+                    color: "var(--status-err-text)",
+                  }}
+                >
+                  {newDbUserError}
+                </div>
+              )}
+              {newDbUserSuccess && (
+                <div
+                  className="rounded-[6px] p-2.5 text-[12px]"
+                  style={{
+                    backgroundColor: "var(--status-ok-bg)",
+                    border: "1px solid var(--status-ok-border)",
+                    color: "var(--status-ok-text)",
+                  }}
+                >
+                  {newDbUserSuccess}
+                </div>
+              )}
+              <div className="flex justify-end gap-2 pt-1">
+                <button type="button" onClick={() => setActiveModal(null)} className="tdb-btn">
+                  Close
+                </button>
+                <button type="submit" disabled={creatingDbUser} className="tdb-btn tdb-btn-primary">
+                  {creatingDbUser ? "Saving..." : "Create Database User"}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Modal: Switch Database User */}
+      {activeModal === "switchDbUser" && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4"
+          style={{ backgroundColor: "rgba(0,0,0,0.45)" }}
+        >
+          <div className="tdb-panel w-full max-w-[460px] overflow-hidden shadow-md">
+            <div
+              className="flex items-center justify-between px-3.5 py-2.5"
+              style={{
+                backgroundColor: "var(--bg-subtle)",
+                borderBottom: "1px solid var(--border)",
+              }}
+            >
+              <span className="text-[12px] font-semibold">
+                Switch Database User — {basenameOfPath(session.activeDb)}
+              </span>
+              <button
+                type="button"
+                onClick={() => setActiveModal(null)}
+                className="tdb-btn tdb-btn-ghost h-[22px] w-[22px] p-0"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+            <form onSubmit={handleSwitchDbUserSubmit} className="space-y-3 p-4">
+              <div
+                className="rounded-[6px] p-2.5 font-mono text-[11.5px]"
+                style={{
+                  backgroundColor: "var(--bg-subtle)",
+                  border: "1px solid var(--border)",
+                }}
+              >
+                Current principal:{" "}
+                <strong>
+                  {session.dbUser
+                    ? `${session.dbUser} (${session.dbRole})`
+                    : `${session.user} (${session.role} · parent)`}
+                </strong>
+              </div>
+
+              {loadingDbUsers ? (
+                <div className="text-[11.5px]" style={{ color: "var(--text-muted)" }}>
+                  Loading database users...
+                </div>
+              ) : dbUsersList.length > 0 ? (
+                <div>
+                  <div className="mb-1 text-[11px] font-medium" style={{ color: "var(--text-secondary)" }}>
+                    Users in this database (click to select):
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {dbUsersList.map((u) => (
+                      <button
+                        key={u.username}
+                        type="button"
+                        onClick={() => setSwitchDbUsername(u.username)}
+                        className="tdb-btn h-[24px] px-2 font-mono text-[11px]"
+                      >
+                        {u.username} ({u.role})
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              ) : (
+                <div className="text-[11.5px]" style={{ color: "var(--text-muted)" }}>
+                  No database-scoped users found yet (or current role cannot list users). Use{" "}
+                  <strong>Database → Create Database User</strong> first.
+                </div>
+              )}
+
+              <div>
+                <label
+                  htmlFor="tdb-switch-dbuser-name"
+                  className="mb-1 block text-[12px] font-medium"
+                  style={{ color: "var(--text-secondary)" }}
+                >
+                  Database Username
+                </label>
+                <input
+                  id="tdb-switch-dbuser-name"
+                  type="text"
+                  value={switchDbUsername}
+                  onChange={(e) => setSwitchDbUsername(e.target.value)}
+                  placeholder="Enter database username"
+                  className="tdb-input w-full font-mono"
+                  autoComplete="off"
+                />
+              </div>
+              <div>
+                <label
+                  htmlFor="tdb-switch-dbuser-pass"
+                  className="mb-1 block text-[12px] font-medium"
+                  style={{ color: "var(--text-secondary)" }}
+                >
+                  Password
+                </label>
+                <input
+                  id="tdb-switch-dbuser-pass"
+                  type="password"
+                  value={switchDbPassword}
+                  onChange={(e) => setSwitchDbPassword(e.target.value)}
+                  placeholder="Enter database user password"
+                  className="tdb-input w-full font-mono"
+                  autoComplete="current-password"
+                />
+              </div>
+
+              {switchDbError && (
+                <div
+                  className="rounded-[6px] p-2.5 text-[12px]"
+                  style={{
+                    backgroundColor: "var(--status-err-bg)",
+                    border: "1px solid var(--status-err-border)",
+                    color: "var(--status-err-text)",
+                  }}
+                >
+                  {switchDbError}
+                </div>
+              )}
+
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                {session.dbUser ? (
+                  <button
+                    type="button"
+                    disabled={switchingDbUser}
+                    onClick={() => void handleResetToParentUser()}
+                    className="tdb-btn"
+                  >
+                    Back to {session.user} (parent)
+                  </button>
+                ) : (
+                  <span />
+                )}
+                <div className="flex gap-2">
+                  <button type="button" onClick={() => setActiveModal(null)} className="tdb-btn">
+                    Cancel
+                  </button>
+                  <button type="submit" disabled={switchingDbUser} className="tdb-btn tdb-btn-primary">
+                    {switchingDbUser ? "Switching..." : "Switch User"}
+                  </button>
+                </div>
               </div>
             </form>
           </div>

@@ -670,9 +670,6 @@ Result<RecoveryStats> TransactionManager::recover()
     }
     const auto& records = *records_res;
     stats.records_scanned = records.size();
-    if (records.empty()) {
-        return stats;
-    }
 
     // ---- Phase 1: Analysis ----
     LSN max_lsn = INVALID_LSN;
@@ -746,6 +743,45 @@ Result<RecoveryStats> TransactionManager::recover()
             // Checkpoint flushed all dirty pages prior to writing CHECKPOINT.
             dirty_page_table.clear();
             break;
+        }
+    }
+
+    // Recover high-water marks (max_txn_id, max_lsn) from the .db pages themselves
+    // so that a checkpointed .db file is self-contained even without a .db.wal file.
+    if (auto* dm = buffer_pool_->disk_manager(); dm != nullptr) {
+        const PageID total_pages = dm->num_pages();
+        std::array<std::byte, PAGE_SIZE> page_buf{};
+        for (PageID pid = 0; pid < total_pages; ++pid) {
+            if (!dm->read_page(pid, page_buf)) {
+                continue;
+            }
+            max_lsn = std::max(max_lsn, storage::read_page_lsn(page_buf));
+            storage::ConstSlottedPage sp(page_buf);
+            if (sp.flags() != storage::PAGE_FLAG_HEAP) {
+                continue;
+            }
+            const uint16_t slots = sp.slot_count();
+            if (storage::SlottedPage::HEADER_SIZE +
+                    static_cast<std::size_t>(slots) * storage::SlottedPage::SLOT_SIZE >
+                PAGE_SIZE) {
+                continue;
+            }
+            for (SlotID sid = 0; sid < slots; ++sid) {
+                if (sp.is_slot_deleted(sid) || sp.is_slot_forwarded(sid)) {
+                    continue;
+                }
+                auto tup = sp.get_tuple(sid);
+                if (!tup || !MvccManager::has_mvcc_header(*tup)) {
+                    continue;
+                }
+                const MvccHeader hdr = MvccManager::decode_header(*tup);
+                if (hdr.xmin != INVALID_TXN_ID) {
+                    max_txn_id = std::max(max_txn_id, hdr.xmin);
+                }
+                if (hdr.xmax != INVALID_TXN_ID) {
+                    max_txn_id = std::max(max_txn_id, hdr.xmax);
+                }
+            }
         }
     }
 
@@ -957,6 +993,12 @@ std::size_t TransactionManager::active_txn_count() const noexcept
 {
     std::lock_guard lock(mutex_);
     return active_txns_.size();
+}
+
+bool TransactionManager::has_pending_transactions() const
+{
+    std::lock_guard lock(mutex_);
+    return !active_txns_.empty() || !prepared_txns_.empty();
 }
 
 } // namespace tinydb::transaction

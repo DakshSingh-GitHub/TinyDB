@@ -51,6 +51,7 @@ RUN chmod +x /opt/tinydb/entrypoint.sh && node -v && java -version
 
 ENV NODE_ENV=production \
     NEXT_TELEMETRY_DISABLED=1 \
+    TINYDB_HOSTED=true \
     TINYDB_HOST=127.0.0.1 \
     TINYDB_PORT=9090 \
     TINYDB_AUTH_DIR=/data/.tinydb \

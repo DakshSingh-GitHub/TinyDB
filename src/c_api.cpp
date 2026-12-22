@@ -621,4 +621,210 @@ int32_t tinydb_schema_json(tinydb_handle_t* handle, char** out_json, char** out_
     }
 }
 
+int32_t tinydb_session_upsert_user(tinydb_session_t* session,
+                                   const char* username,
+                                   const char* password,
+                                   const char* role,
+                                   const char* allowed_tables_csv,
+                                   char** out_err)
+{
+    try {
+        if (out_err != nullptr) {
+            *out_err = nullptr;
+        }
+        if (session == nullptr || session->db == nullptr || session->session == nullptr) {
+            write_out_err(out_err, "session must not be NULL");
+            return encode_status_error(tinydb::ErrorCode::InvalidArgument);
+        }
+        if (username == nullptr || password == nullptr || role == nullptr) {
+            write_out_err(out_err, "username, password, and role must not be NULL");
+            return encode_status_error(tinydb::ErrorCode::InvalidArgument);
+        }
+
+        const auto parsed_role = tinydb::auth::parse_user_role(role);
+        if (!parsed_role.has_value()) {
+            write_out_err(out_err, "Invalid user role; expected admin, editor, or viewer");
+            return encode_status_error(tinydb::ErrorCode::InvalidArgument);
+        }
+
+        std::vector<std::string> allowed_tables;
+        if (allowed_tables_csv != nullptr && allowed_tables_csv[0] != '\0') {
+            allowed_tables = tinydb::auth::parse_allowed_tables(allowed_tables_csv);
+        }
+
+        auto res = session->db->upsert_user(*session->session, username, password, *parsed_role,
+                                            std::move(allowed_tables));
+        if (!res) {
+            write_out_err(out_err, res.error().message);
+            return encode_status_error(res.error().code);
+        }
+        return 0;
+    } catch (const std::bad_alloc&) {
+        write_out_err(out_err, "Out of memory creating database user");
+        return encode_status_error(tinydb::ErrorCode::OutOfMemory);
+    } catch (const std::exception& e) {
+        write_out_err(out_err, e.what());
+        return encode_status_error(tinydb::ErrorCode::IOError);
+    } catch (...) {
+        write_out_err(out_err, "Unknown native exception in tinydb_session_upsert_user");
+        return encode_status_error(tinydb::ErrorCode::IOError);
+    }
+}
+
+int32_t tinydb_session_authenticate(tinydb_session_t* session,
+                                    const char* username,
+                                    const char* password,
+                                    char** out_role,
+                                    char** out_err)
+{
+    try {
+        if (out_err != nullptr) {
+            *out_err = nullptr;
+        }
+        if (out_role != nullptr) {
+            *out_role = nullptr;
+        }
+        if (session == nullptr || session->db == nullptr || session->session == nullptr) {
+            write_out_err(out_err, "session must not be NULL");
+            return encode_status_error(tinydb::ErrorCode::InvalidArgument);
+        }
+        if (username == nullptr || password == nullptr) {
+            write_out_err(out_err, "username and password must not be NULL");
+            return encode_status_error(tinydb::ErrorCode::InvalidArgument);
+        }
+
+        auto res = session->session->authenticate(username, password);
+        if (!res) {
+            write_out_err(out_err, res.error().message);
+            return encode_status_error(res.error().code);
+        }
+
+        if (out_role != nullptr) {
+            const std::string_view role_sv =
+                tinydb::auth::role_to_string(session->session->principal().role);
+            char* dup = dup_string(role_sv);
+            if (dup == nullptr) {
+                write_out_err(out_err, "Out of memory allocating role string");
+                return encode_status_error(tinydb::ErrorCode::OutOfMemory);
+            }
+            *out_role = dup;
+        }
+        return 0;
+    } catch (const std::bad_alloc&) {
+        write_out_err(out_err, "Out of memory authenticating database user");
+        return encode_status_error(tinydb::ErrorCode::OutOfMemory);
+    } catch (const std::exception& e) {
+        write_out_err(out_err, e.what());
+        return encode_status_error(tinydb::ErrorCode::IOError);
+    } catch (...) {
+        write_out_err(out_err, "Unknown native exception in tinydb_session_authenticate");
+        return encode_status_error(tinydb::ErrorCode::IOError);
+    }
+}
+
+int32_t tinydb_session_set_parent_principal(tinydb_session_t* session,
+                                            const char* username,
+                                            const char* role,
+                                            char** out_err)
+{
+    try {
+        if (out_err != nullptr) {
+            *out_err = nullptr;
+        }
+        if (session == nullptr || session->db == nullptr || session->session == nullptr) {
+            write_out_err(out_err, "session must not be NULL");
+            return encode_status_error(tinydb::ErrorCode::InvalidArgument);
+        }
+        if (username == nullptr || username[0] == '\0' || role == nullptr) {
+            write_out_err(out_err, "username and role must not be NULL or empty");
+            return encode_status_error(tinydb::ErrorCode::InvalidArgument);
+        }
+
+        tinydb::UserRole parsed_role = tinydb::UserRole::ParentSuperuser;
+        const std::string lower_role = tinydb::auth::to_lower_ascii(role);
+        if (lower_role == "parent_superuser" || lower_role == "system") {
+            parsed_role = tinydb::UserRole::ParentSuperuser;
+        } else if (auto opt = tinydb::auth::parse_user_role(lower_role); opt.has_value()) {
+            parsed_role = *opt;
+        } else {
+            write_out_err(out_err, "Invalid parent role");
+            return encode_status_error(tinydb::ErrorCode::InvalidArgument);
+        }
+
+        session->session->set_principal(
+            tinydb::AuthPrincipal{std::string(username), parsed_role, {}, true});
+        return 0;
+    } catch (const std::exception& e) {
+        write_out_err(out_err, e.what());
+        return encode_status_error(tinydb::ErrorCode::IOError);
+    } catch (...) {
+        write_out_err(out_err, "Unknown native exception in tinydb_session_set_parent_principal");
+        return encode_status_error(tinydb::ErrorCode::IOError);
+    }
+}
+
+int32_t tinydb_session_list_users_json(tinydb_session_t* session,
+                                       char** out_json,
+                                       char** out_err)
+{
+    try {
+        if (out_err != nullptr) {
+            *out_err = nullptr;
+        }
+        if (out_json == nullptr) {
+            write_out_err(out_err, "out_json must not be NULL");
+            return encode_status_error(tinydb::ErrorCode::InvalidArgument);
+        }
+        *out_json = nullptr;
+        if (session == nullptr || session->db == nullptr || session->session == nullptr) {
+            write_out_err(out_err, "session must not be NULL");
+            return encode_status_error(tinydb::ErrorCode::InvalidArgument);
+        }
+
+        auto res = session->db->list_users(*session->session);
+        if (!res) {
+            write_out_err(out_err, res.error().message);
+            return encode_status_error(res.error().code);
+        }
+
+        std::string json = "[";
+        for (std::size_t i = 0; i < res->size(); ++i) {
+            if (i > 0) {
+                json.push_back(',');
+            }
+            const auto& u = (*res)[i];
+            json += "{\"username\":";
+            append_json_string(json, u.username);
+            json += ",\"role\":";
+            append_json_string(json, tinydb::auth::role_to_string(u.role));
+            json += ",\"allowedTables\":[";
+            for (std::size_t j = 0; j < u.allowed_tables.size(); ++j) {
+                if (j > 0) {
+                    json.push_back(',');
+                }
+                append_json_string(json, u.allowed_tables[j]);
+            }
+            json += "]}";
+        }
+        json += "]";
+
+        char* dup = dup_string(json);
+        if (dup == nullptr) {
+            write_out_err(out_err, "Out of memory allocating users JSON");
+            return encode_status_error(tinydb::ErrorCode::OutOfMemory);
+        }
+        *out_json = dup;
+        return 0;
+    } catch (const std::bad_alloc&) {
+        write_out_err(out_err, "Out of memory listing database users");
+        return encode_status_error(tinydb::ErrorCode::OutOfMemory);
+    } catch (const std::exception& e) {
+        write_out_err(out_err, e.what());
+        return encode_status_error(tinydb::ErrorCode::IOError);
+    } catch (...) {
+        write_out_err(out_err, "Unknown native exception in tinydb_session_list_users_json");
+        return encode_status_error(tinydb::ErrorCode::IOError);
+    }
+}
+
 } // extern "C"

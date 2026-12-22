@@ -15,6 +15,10 @@ public final class OpCode {
     public static final byte OPEN_DB = 0x07;
     public static final byte SAVE_AS = 0x08;
     public static final byte SCHEMA_INFO = 0x09;
+    public static final byte DB_USER_UPSERT = 0x0A;
+    public static final byte DB_USER_SWITCH = 0x0B;
+    public static final byte DB_USER_LIST = 0x0C;
+    public static final byte PARENT_USER_CREATE = 0x0D;
 
     // Responses
     public static final byte PONG = (byte) 0x81;
@@ -24,6 +28,7 @@ public final class OpCode {
     public static final byte FOLDER_LIST = (byte) 0x85;
     public static final byte DB_OPENED = (byte) 0x86;
     public static final byte SCHEMA_INFO_RESPONSE = (byte) 0x87;
+    public static final byte DB_USERS_RESPONSE = (byte) 0x88;
     public static final byte ERROR = (byte) 0xFF;
 
     private OpCode() {

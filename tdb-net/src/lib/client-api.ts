@@ -6,13 +6,58 @@ export interface ClientSessionState {
   port: number;
   activeDb: string;
   isTemporary: boolean;
+  dbUser?: string;
+  dbRole?: string;
+  hosted?: boolean;
 }
 
 const TARGET_STORAGE_KEY = "tdb-net-target";
 const SESSION_STORAGE_KEY = "tdb-net-session";
+const DEVICE_ID_STORAGE_KEY = "tdb-net-device-id";
+const DEVICE_AUTH_BACKUP_KEY = "tdb-net-device-master-auth";
 const DRAFT_PREFIX = "tdb-net-sql-draft:";
 const MESSAGES_PREFIX = "tdb-net-sql-messages:";
 const PREFS_STORAGE_KEY = "tdb-net-workbench-prefs";
+
+export function getOrCreateDeviceId(): string {
+  if (typeof window === "undefined") return "";
+  try {
+    const existing = window.localStorage.getItem(DEVICE_ID_STORAGE_KEY);
+    if (existing && /^[A-Za-z0-9_-]{8,64}$/.test(existing)) {
+      return existing;
+    }
+    const generated =
+      typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+        ? crypto.randomUUID().replace(/-/g, "")
+        : `dev_${Math.random().toString(36).slice(2)}${Date.now().toString(36)}`;
+    window.localStorage.setItem(DEVICE_ID_STORAGE_KEY, generated);
+    return generated;
+  } catch {
+    return "";
+  }
+}
+
+export function loadDeviceAuthBackup(): string {
+  if (typeof window === "undefined") return "";
+  try {
+    return window.localStorage.getItem(DEVICE_AUTH_BACKUP_KEY) || "";
+  } catch {
+    return "";
+  }
+}
+
+export function saveDeviceAuthBackup(snapshot: string | null | undefined): void {
+  if (typeof window === "undefined") return;
+  try {
+    if (!snapshot) {
+      window.localStorage.removeItem(DEVICE_AUTH_BACKUP_KEY);
+    } else {
+      window.localStorage.setItem(DEVICE_AUTH_BACKUP_KEY, snapshot);
+    }
+  } catch {
+    // Ignore storage errors.
+  }
+}
 
 export interface WorkbenchPrefs {
   sidebarWidth: number;
@@ -160,6 +205,10 @@ export function buildApiHeaders(params: {
   }
   if (params.user) {
     headers["x-tinydb-user"] = params.user;
+  }
+  const deviceId = getOrCreateDeviceId();
+  if (deviceId) {
+    headers["x-tinydb-device"] = deviceId;
   }
   return headers;
 }

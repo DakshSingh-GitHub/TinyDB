@@ -1,6 +1,11 @@
 import { NextResponse } from "next/server";
 import { buildAuthFrame, buildPingFrame } from "@/lib/tinydb-wire";
 import {
+  authenticateOrInitDevice,
+  isHostedBuiltInTarget,
+  sanitizeDeviceId,
+} from "@/lib/device-auth";
+import {
   openTcpSocket,
   registerSession,
   resolveServerTarget,
@@ -17,6 +22,9 @@ export async function POST(req: Request) {
       password?: string;
       host?: string;
       port?: number | string;
+      mode?: "login" | "setup";
+      deviceId?: string;
+      authBackup?: string;
     };
 
     const username = (body.username ?? "").trim();
@@ -29,6 +37,71 @@ export async function POST(req: Request) {
     }
 
     const target = resolveServerTarget(req, { host: body.host, port: body.port });
+    const hosted = isHostedBuiltInTarget(target.host, target.port);
+
+    if (hosted) {
+      const deviceId = sanitizeDeviceId(body.deviceId || req.headers.get("x-tinydb-device"));
+      if (!deviceId) {
+        return NextResponse.json(
+          { ok: false, error: "Missing or invalid device identifier. Please refresh the page." },
+          { status: 400 }
+        );
+      }
+
+      const authRes = await authenticateOrInitDevice({
+        deviceId,
+        username,
+        password,
+        mode: body.mode,
+        authBackup: body.authBackup,
+      });
+
+      if (!authRes.ok) {
+        const elapsedMs = Number((performance.now() - started).toFixed(2));
+        return NextResponse.json(
+          { ok: false, error: authRes.error, elapsedMs },
+          { status: authRes.status }
+        );
+      }
+
+      const socket = await openTcpSocket(target);
+      try {
+        const ping = await sendFrameOnSocket(socket, buildPingFrame());
+        if (ping.response.type !== "PONG") {
+          socket.destroy();
+          return NextResponse.json(
+            { ok: false, error: "Server did not respond with PONG" },
+            { status: 502 }
+          );
+        }
+
+        const session = registerSession({
+          socket,
+          host: target.host,
+          port: target.port,
+          user: authRes.user,
+          role: authRes.role,
+        });
+
+        const elapsedMs = Number((performance.now() - started).toFixed(2));
+        return NextResponse.json({
+          ok: true,
+          hosted: true,
+          sessionId: session.id,
+          user: session.user,
+          role: session.role,
+          host: session.host,
+          port: session.port,
+          authSnapshot: authRes.authSnapshot,
+          elapsedMs,
+          wireBytes: ping.wireBytes,
+        });
+      } catch (innerErr) {
+        socket.destroy();
+        throw innerErr;
+      }
+    }
+
     const socket = await openTcpSocket(target);
 
     try {
@@ -75,6 +148,7 @@ export async function POST(req: Request) {
 
       return NextResponse.json({
         ok: true,
+        hosted: false,
         sessionId: session.id,
         user: session.user,
         role: session.role,

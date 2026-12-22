@@ -53,6 +53,7 @@ public final class TinyDBServer implements AutoCloseable {
     private volatile TinyDBEngine engine;
     private volatile Path activeDbPath;
     private volatile boolean activeDbTemporary;
+    private volatile long activeDbMtimeMs;
     private final ServerSocket serverSocket;
     private final ExecutorService sessionExecutor;
     private final Semaphore connectionLimiter;
@@ -67,6 +68,7 @@ public final class TinyDBServer implements AutoCloseable {
         this.engine = Objects.requireNonNull(engine, "engine must not be null");
         this.activeDbPath = dbPath.toAbsolutePath().normalize();
         this.activeDbTemporary = false;
+        this.activeDbMtimeMs = safeLastModifiedMillis(this.activeDbPath);
         this.libraryPath = libraryPath;
 
         this.connectionLimiter = new Semaphore(config.maxConnections(), true);
@@ -223,6 +225,10 @@ public final class TinyDBServer implements AutoCloseable {
                         case ProtocolMessage.OpenDbRequest openReq -> handleOpenDb(holder, openReq);
                         case ProtocolMessage.SaveAsRequest saveAsReq -> handleSaveAs(holder, saveAsReq);
                         case ProtocolMessage.SchemaInfoRequest _ -> handleSchemaInfo();
+                        case ProtocolMessage.DbUserUpsertRequest u -> handleDbUserUpsert(holder, u);
+                        case ProtocolMessage.DbUserSwitchRequest s -> handleDbUserSwitch(holder, s);
+                        case ProtocolMessage.DbUserListRequest _ -> handleDbUserList(holder);
+                        case ProtocolMessage.ParentUserCreateRequest p -> handleParentUserCreate(p);
                         case ProtocolMessage.CloseRequest _ ->
                                 new ProtocolMessage.UpdateOkResponse(0L, "Session closed", 0.0);
                     };
@@ -300,6 +306,99 @@ public final class TinyDBServer implements AutoCloseable {
         return new ProtocolMessage.AuthOkResponse(res.role());
     }
 
+    private ProtocolMessage.Response handleParentUserCreate(ProtocolMessage.ParentUserCreateRequest req) {
+        MasterAuthStore.AuthResult res = MasterAuthStore.upsertParentUser(
+                req.username(), req.password(), req.role());
+        if (!res.ok()) {
+            return new ProtocolMessage.ErrorResponse(ErrorCodes.INVALID_ARGUMENT, res.errorMessage());
+        }
+        return new ProtocolMessage.UpdateOkResponse(
+                1L, "Created/updated user '" + req.username().trim() + "' (" + res.role() + ")", 0.0);
+    }
+
+    private TinyDBSession ensureHolderSessionLocked(ClientSessionHolder holder, TinyDBEngine currentEngine) {
+        if (holder.session == null || holder.boundEngine != currentEngine || holder.session.isClosed()) {
+            if (holder.session != null) {
+                activeSessions.remove(holder.session);
+                holder.close();
+            }
+            TinyDBSession fresh = currentEngine.openSession();
+            holder.boundEngine = currentEngine;
+            holder.session = fresh;
+            activeSessions.add(fresh);
+        }
+        return holder.session;
+    }
+
+    private ProtocolMessage.Response handleDbUserUpsert(
+            ClientSessionHolder holder, ProtocolMessage.DbUserUpsertRequest req) {
+        engineLock.readLock().lock();
+        try {
+            TinyDBEngine currentEngine = this.engine;
+            if (currentEngine == null || currentEngine.isClosed()) {
+                return new ProtocolMessage.ErrorResponse(ErrorCodes.IO_ERROR, "No active database engine");
+            }
+            TinyDBSession session = ensureHolderSessionLocked(holder, currentEngine);
+            session.upsertUser(req.username(), req.password(), req.role(), req.allowedTablesCsv());
+            return new ProtocolMessage.UpdateOkResponse(
+                    1L,
+                    "Saved database user '" + req.username() + "' (" + req.role() + ")",
+                    0.0);
+        } catch (TinyDBNativeException e) {
+            return new ProtocolMessage.ErrorResponse(
+                    e.errorCode() >= 0 ? e.errorCode() : ErrorCodes.IO_ERROR, e.getMessage());
+        } catch (RuntimeException e) {
+            return new ProtocolMessage.ErrorResponse(ErrorCodes.IO_ERROR, e.getMessage());
+        } finally {
+            engineLock.readLock().unlock();
+        }
+    }
+
+    private ProtocolMessage.Response handleDbUserSwitch(
+            ClientSessionHolder holder, ProtocolMessage.DbUserSwitchRequest req) {
+        engineLock.readLock().lock();
+        try {
+            TinyDBEngine currentEngine = this.engine;
+            if (currentEngine == null || currentEngine.isClosed()) {
+                return new ProtocolMessage.ErrorResponse(ErrorCodes.IO_ERROR, "No active database engine");
+            }
+            TinyDBSession session = ensureHolderSessionLocked(holder, currentEngine);
+            if (req.resetToParent()) {
+                String role = req.parentRole().isBlank() ? "parent_superuser" : req.parentRole();
+                session.setParentPrincipal(req.username(), role);
+                return new ProtocolMessage.AuthOkResponse(role);
+            }
+            String role = session.authenticate(req.username(), req.password());
+            return new ProtocolMessage.AuthOkResponse(role);
+        } catch (TinyDBNativeException e) {
+            return new ProtocolMessage.ErrorResponse(
+                    e.errorCode() >= 0 ? e.errorCode() : ErrorCodes.PERMISSION_DENIED, e.getMessage());
+        } catch (RuntimeException e) {
+            return new ProtocolMessage.ErrorResponse(ErrorCodes.IO_ERROR, e.getMessage());
+        } finally {
+            engineLock.readLock().unlock();
+        }
+    }
+
+    private ProtocolMessage.Response handleDbUserList(ClientSessionHolder holder) {
+        engineLock.readLock().lock();
+        try {
+            TinyDBEngine currentEngine = this.engine;
+            if (currentEngine == null || currentEngine.isClosed()) {
+                return new ProtocolMessage.ErrorResponse(ErrorCodes.IO_ERROR, "No active database engine");
+            }
+            TinyDBSession session = ensureHolderSessionLocked(holder, currentEngine);
+            return new ProtocolMessage.DbUsersResponse(session.listUsersJson());
+        } catch (TinyDBNativeException e) {
+            return new ProtocolMessage.ErrorResponse(
+                    e.errorCode() >= 0 ? e.errorCode() : ErrorCodes.IO_ERROR, e.getMessage());
+        } catch (RuntimeException e) {
+            return new ProtocolMessage.ErrorResponse(ErrorCodes.IO_ERROR, e.getMessage());
+        } finally {
+            engineLock.readLock().unlock();
+        }
+    }
+
     private ProtocolMessage.Response handleListFolder(ProtocolMessage.ListFolderRequest req) {
         try {
             Path folder;
@@ -374,7 +473,11 @@ public final class TinyDBServer implements AutoCloseable {
                 isTemp = false;
             }
 
-            if (targetPath.equals(this.activeDbPath) && this.engine != null && !this.engine.isClosed()) {
+            long targetMtimeMs = safeLastModifiedMillis(targetPath);
+            if (targetPath.equals(this.activeDbPath)
+                    && this.engine != null
+                    && !this.engine.isClosed()
+                    && targetMtimeMs == this.activeDbMtimeMs) {
                 return new ProtocolMessage.DbOpenedResponse(
                         this.activeDbPath.toString(), this.activeDbTemporary);
             }
@@ -385,6 +488,7 @@ public final class TinyDBServer implements AutoCloseable {
             this.engine = nextEngine;
             this.activeDbPath = targetPath;
             this.activeDbTemporary = isTemp;
+            this.activeDbMtimeMs = safeLastModifiedMillis(targetPath);
             return new ProtocolMessage.DbOpenedResponse(targetPath.toString(), isTemp);
         } catch (TinyDBNativeException e) {
             return new ProtocolMessage.ErrorResponse(
@@ -437,6 +541,7 @@ public final class TinyDBServer implements AutoCloseable {
             this.engine = nextEngine;
             this.activeDbPath = targetPath;
             this.activeDbTemporary = false;
+            this.activeDbMtimeMs = safeLastModifiedMillis(targetPath);
             return new ProtocolMessage.DbOpenedResponse(targetPath.toString(), false);
         } catch (TinyDBNativeException e) {
             return new ProtocolMessage.ErrorResponse(
@@ -506,6 +611,14 @@ public final class TinyDBServer implements AutoCloseable {
         return (libraryPath != null)
                 ? TinyDBEngine.open(dbPath, libraryPath)
                 : TinyDBEngine.open(dbPath);
+    }
+
+    private static long safeLastModifiedMillis(Path path) {
+        try {
+            return Files.isRegularFile(path) ? Files.getLastModifiedTime(path).toMillis() : -1L;
+        } catch (IOException ignored) {
+            return -1L;
+        }
     }
 
     private static Path expandHomePath(String rawPath) {

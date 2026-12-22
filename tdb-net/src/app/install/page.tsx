@@ -2,7 +2,18 @@
 
 import React, { useEffect, useState } from "react";
 import Link from "next/link";
-import { ArrowLeft, Check, Copy, RefreshCw, AlertCircle, CheckCircle2 } from "lucide-react";
+import {
+  ArrowLeft,
+  ArrowRight,
+  Check,
+  Copy,
+  RefreshCw,
+  AlertCircle,
+  CheckCircle2,
+  Globe,
+  Laptop,
+  Network,
+} from "lucide-react";
 import { ThemeToggleButton } from "@/components/ThemeProvider";
 import { TinyDBLogo } from "@/components/TinyDBLogo";
 import {
@@ -44,6 +55,41 @@ function CommandBlock({ label, command }: { label: string; command: string }) {
         <code>{command}</code>
       </pre>
     </div>
+  );
+}
+
+function ModeTag({
+  tone,
+  children,
+}: {
+  tone: "web" | "local" | "advanced";
+  children: React.ReactNode;
+}) {
+  const styles: Record<"web" | "local" | "advanced", React.CSSProperties> = {
+    web: {
+      backgroundColor: "var(--status-ok-bg)",
+      border: "1px solid var(--status-ok-border)",
+      color: "var(--status-ok-text)",
+    },
+    local: {
+      backgroundColor: "var(--bg-subtle)",
+      border: "1px solid var(--border)",
+      color: "var(--text-primary)",
+    },
+    advanced: {
+      backgroundColor: "var(--status-warn-bg)",
+      border: "1px solid var(--status-warn-border)",
+      color: "var(--status-warn-text)",
+    },
+  };
+
+  return (
+    <span
+      className="inline-flex items-center rounded-[4px] px-2 py-0.5 font-mono text-[10.5px] font-semibold tracking-wide uppercase"
+      style={styles[tone]}
+    >
+      {children}
+    </span>
   );
 }
 
@@ -119,8 +165,11 @@ export default function InstallPage() {
         <div className="flex min-w-0 items-center gap-2">
           <TinyDBLogo size={18} />
           <span className="text-[12.5px] font-semibold">Tdb Net</span>
-          <span className="hidden truncate font-mono text-[11px] md:inline" style={{ color: "var(--text-muted)" }}>
-            /install — Server &amp; Port 9090 Tunnel Guide
+          <span
+            className="hidden truncate font-mono text-[11px] md:inline"
+            style={{ color: "var(--text-muted)" }}
+          >
+            /install — Web &amp; Local Setup Guide
           </span>
         </div>
         <div className="flex items-center gap-1.5 sm:gap-2">
@@ -139,12 +188,63 @@ export default function InstallPage() {
       {/* Main Content */}
       <main className="tdb-safe-bottom min-h-0 flex-1 overflow-auto p-3 sm:p-5">
         <div className="mx-auto max-w-[820px] space-y-5">
+          {/* Option 1: Hosted Web Version (No Setup Needed) */}
+          <section className="tdb-panel space-y-3 p-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Globe className="h-4 w-4" style={{ color: "var(--status-ok-text)" }} />
+                <h1 className="m-0 text-[15px] font-semibold">
+                  Using the Tdb Net Web Version
+                </h1>
+              </div>
+              <ModeTag tone="web">Web Version · No Local Install Needed</ModeTag>
+            </div>
+            <p className="m-0 text-[12.5px] leading-relaxed" style={{ color: "var(--text-secondary)" }}>
+              <strong>You do not need to build or install anything</strong> to use{" "}
+              <code>tinydb-net</code> in your browser. The hosted web workbench already runs a
+              bundled <code>tinydb-server</code> on <code>127.0.0.1:9090</code> inside the server
+              container.
+            </p>
+            <ol
+              className="m-0 list-decimal space-y-1 pl-5 text-[12px] leading-relaxed"
+              style={{ color: "var(--text-secondary)" }}
+            >
+              <li>
+                Open the <strong>Dashboard</strong> and leave Server Target as{" "}
+                <code>127.0.0.1:9090</code>.
+              </li>
+              <li>
+                On your first visit, create a private master password for your device (isolated to
+                your browser).
+              </li>
+              <li>
+                Open the sample database, create a new database, or upload an existing{" "}
+                <code>.db</code> file from your computer.
+              </li>
+              <li>
+                Download your updated <code>.db</code> file or export any query tab as{" "}
+                <code>.sql</code> directly to your local machine from the <strong>File</strong>{" "}
+                menu or SQL toolbar.
+              </li>
+            </ol>
+            <div className="pt-1">
+              <Link href="/dashboard" className="tdb-btn tdb-btn-primary inline-flex no-underline">
+                Open Web Workbench
+                <ArrowRight className="h-3.5 w-3.5" />
+              </Link>
+            </div>
+          </section>
+
           {/* Live Port 9090 Connection Tester */}
           <section className="tdb-panel p-4">
-            <h1 className="m-0 text-[15px] font-semibold">Test :9090 Connection</h1>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h2 className="m-0 text-[14px] font-semibold">Test :9090 Connection</h2>
+              <ModeTag tone="web">Web &amp; Local</ModeTag>
+            </div>
             <p className="mt-1 text-[12px]" style={{ color: "var(--text-secondary)" }}>
-              Verify that <code>tinydb-server</code> is reachable from this Tdb Net deployment
-              (either <code>127.0.0.1:9090</code> locally or your public TCP tunnel on Vercel).
+              Verify that <code>tinydb-server</code> is reachable (keep{" "}
+              <code>127.0.0.1:9090</code> for the built-in web server or a local server, or test an
+              external TCP tunnel address).
             </p>
             <div className="mt-3 flex flex-wrap items-center gap-2">
               <input
@@ -189,43 +289,63 @@ export default function InstallPage() {
             )}
           </section>
 
-          {/* Step 1 */}
-          <section className="space-y-2">
-            <h2 className="m-0 text-[13px] font-semibold">
-              Step 1 — Build the Native TinyDB Engine (libtinydb)
-            </h2>
-            <CommandBlock
-              label="Build libtinydb shared library"
-              command={`cd /Users/dakshdts/Documents/Learning/TinyDB
-cmake --build cmake-build-debug -j`}
-            />
-          </section>
+          {/* Option 2: Local Machine Setup */}
+          <section className="space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Laptop className="h-4 w-4" style={{ color: "var(--text-secondary)" }} />
+                <h2 className="m-0 text-[14px] font-semibold">
+                  Installing TinyDB (tdb CLI &amp; Server) on Your Local Machine
+                </h2>
+              </div>
+              <ModeTag tone="local">Local Machine Only · Optional</ModeTag>
+            </div>
+            <p className="m-0 text-[12px]" style={{ color: "var(--text-secondary)" }}>
+              Skip this entire section if you only want the web workbench. Follow these steps if you
+              want the native <code>tdb</code> CLI, <code>libtinydb</code> shared library, or a
+              local <code>tinydb-server</code> running directly on your own macOS/Linux machine
+              (requires C++23 compiler, CMake, Java 25+, and Maven).
+            </p>
 
-          {/* Step 2 */}
-          <section className="space-y-2">
-            <h2 className="m-0 text-[13px] font-semibold">
-              Step 2 — Build &amp; Start tinydb-server on Port 9090
-            </h2>
             <CommandBlock
-              label="Package and launch tinydb-server"
-              command={`mvn -f /Users/dakshdts/Documents/Learning/TinyDB/tinydb-net/pom.xml package -DskipTests
-/Users/dakshdts/Documents/Learning/TinyDB/tinydb-net/bin/tinydb-server.sh \\
+              label="Quick Install — Build tdb CLI + libtinydb + tinydb-server"
+              command={`git clone https://github.com/Daksh-1208/TinyDB.git
+cd TinyDB
+./install.sh`}
+            />
+
+            <CommandBlock
+              label="Manual Build — Native Engine & Server (if not using install.sh)"
+              command={`# 1. Build C++23 engine & tdb CLI
+cmake -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j
+
+# 2. Build & start tinydb-server on port 9090
+mvn -f tinydb-net/pom.xml package -DskipTests
+./tinydb-net/bin/tinydb-server.sh \\
   --db ~/.tinydb/default.db \\
   --host 127.0.0.1 \\
   --port 9090`}
             />
           </section>
 
-          {/* Step 3 */}
-          <section className="space-y-2">
-            <h2 className="m-0 text-[13px] font-semibold">
-              Step 3 — Expose Port 9090 for a Vercel Deployment (TCP Tunnel)
-            </h2>
+          {/* Option 3: Remote Tunnel (Advanced) */}
+          <section className="space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Network className="h-4 w-4" style={{ color: "var(--status-warn-text)" }} />
+                <h2 className="m-0 text-[14px] font-semibold">
+                  Connect Hosted Web UI to Your Local Machine (TCP Tunnel)
+                </h2>
+              </div>
+              <ModeTag tone="advanced">Advanced · Optional</ModeTag>
+            </div>
             <p className="m-0 text-[12px]" style={{ color: "var(--text-secondary)" }}>
-              When Tdb Net is hosted on Vercel, its Node.js API routes connect to your local
-              TinyDB server over a public TCP tunnel. Start either <code>ngrok</code> or{" "}
-              <code>bore</code>, then paste the assigned <code>host:port</code> into the{" "}
-              <strong>Server Target</strong> field on the Login screen:
+              Only needed if you run <code>tinydb-server</code> locally on your laptop and want the
+              hosted <code>tinydb-net</code> web UI to query your local files directly without
+              uploading them. Start <code>ngrok</code> or <code>bore</code>, then paste the
+              forwarding <code>host:port</code> into <strong>Server Target</strong> on the Login
+              screen:
             </p>
             <CommandBlock
               label="Option A — ngrok TCP tunnel"

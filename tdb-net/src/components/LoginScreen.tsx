@@ -7,8 +7,11 @@ import { ThemeToggleButton } from "./ThemeProvider";
 import { TinyDBLogo } from "./TinyDBLogo";
 import {
   buildApiHeaders,
+  getOrCreateDeviceId,
+  loadDeviceAuthBackup,
   loadSavedTarget,
   parseTargetString,
+  saveDeviceAuthBackup,
   saveTarget,
   type ClientSessionState,
 } from "@/lib/client-api";
@@ -22,13 +25,66 @@ type PingState =
   | { status: "connected"; elapsedMs: number }
   | { status: "offline"; message: string };
 
+type AuthModeState = {
+  checking: boolean;
+  hosted: boolean;
+  initialized: boolean;
+};
+
 export function LoginScreen({ onAuthenticated }: LoginScreenProps) {
   const [target, setTarget] = useState("127.0.0.1:9090");
   const [username, setUsername] = useState("tdb");
   const [password, setPassword] = useState("");
+  const [confirmPassword, setConfirmPassword] = useState("");
   const [ping, setPing] = useState<PingState>({ status: "checking" });
+  const [authMode, setAuthMode] = useState<AuthModeState>({
+    checking: true,
+    hosted: false,
+    initialized: false,
+  });
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const checkAuthStatus = useCallback(async (targetStr: string) => {
+    const parsed = parseTargetString(targetStr);
+    if (!parsed) return;
+    setAuthMode((prev) => ({ ...prev, checking: true }));
+    try {
+      const deviceId = getOrCreateDeviceId();
+      const authBackup = loadDeviceAuthBackup();
+      const res = await fetch("/api/auth/status", {
+        method: "POST",
+        headers: buildApiHeaders({ host: parsed.host, port: parsed.port }),
+        body: JSON.stringify({
+          host: parsed.host,
+          port: parsed.port,
+          deviceId,
+          authBackup,
+        }),
+        cache: "no-store",
+      });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        hosted?: boolean;
+        initialized?: boolean;
+      };
+      if (data.ok) {
+        const initialized = Boolean(data.initialized);
+        setAuthMode({
+          checking: false,
+          hosted: Boolean(data.hosted),
+          initialized,
+        });
+        if (!initialized) {
+          setUsername("tdb");
+        }
+      } else {
+        setAuthMode({ checking: false, hosted: false, initialized: true });
+      }
+    } catch {
+      setAuthMode({ checking: false, hosted: false, initialized: true });
+    }
+  }, []);
 
   const runPing = useCallback(async (targetStr: string) => {
     const parsed = parseTargetString(targetStr);
@@ -68,7 +124,10 @@ export function LoginScreen({ onAuthenticated }: LoginScreenProps) {
     const saved = loadSavedTarget();
     setTarget(saved);
     void runPing(saved);
-  }, [runPing]);
+    void checkAuthStatus(saved);
+  }, [runPing, checkAuthStatus]);
+
+  const isFirstTimeSetup = !authMode.checking && !authMode.initialized;
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -79,31 +138,49 @@ export function LoginScreen({ onAuthenticated }: LoginScreenProps) {
       setError("Server Target must be in host:port format (e.g. 127.0.0.1:9090).");
       return;
     }
-    if (!username.trim() || !password) {
+    const effectiveUser = isFirstTimeSetup ? "tdb" : username.trim();
+    if (!effectiveUser || !password) {
       setError("Username and password are required.");
       return;
+    }
+    if (isFirstTimeSetup) {
+      if (password.length < 4) {
+        setError("Please choose a password of at least 4 characters.");
+        return;
+      }
+      if (password !== confirmPassword) {
+        setError("Passwords do not match.");
+        return;
+      }
     }
 
     saveTarget(target);
     setSubmitting(true);
     try {
+      const deviceId = getOrCreateDeviceId();
+      const authBackup = loadDeviceAuthBackup();
       const res = await fetch("/api/auth/login", {
         method: "POST",
         headers: buildApiHeaders({ host: parsed.host, port: parsed.port }),
         body: JSON.stringify({
-          username: username.trim(),
+          username: effectiveUser,
           password,
           host: parsed.host,
           port: parsed.port,
+          mode: isFirstTimeSetup ? "setup" : "login",
+          deviceId,
+          authBackup,
         }),
       });
       const data = (await res.json()) as {
         ok?: boolean;
+        hosted?: boolean;
         sessionId?: string;
         user?: string;
         role?: string;
         host?: string;
         port?: number;
+        authSnapshot?: string;
         error?: string;
       };
 
@@ -112,14 +189,19 @@ export function LoginScreen({ onAuthenticated }: LoginScreenProps) {
         return;
       }
 
+      if (data.authSnapshot) {
+        saveDeviceAuthBackup(data.authSnapshot);
+      }
+
       onAuthenticated({
         sessionId: data.sessionId,
-        user: data.user || username.trim(),
+        user: data.user || effectiveUser,
         role: data.role || "parent_superuser",
         host: data.host || parsed.host,
         port: data.port || parsed.port,
         activeDb: "",
         isTemporary: false,
+        hosted: Boolean(data.hosted),
       });
     } catch (err) {
       setError(err instanceof Error ? err.message : "Unable to connect to TinyDB server.");
@@ -172,13 +254,35 @@ export function LoginScreen({ onAuthenticated }: LoginScreenProps) {
               borderBottom: "1px solid var(--border)",
             }}
           >
-            <span className="text-[12px] font-semibold">Connect to TinyDB Server</span>
+            <span className="text-[12px] font-semibold">
+              {isFirstTimeSetup ? "Create Master Password" : "Connect to TinyDB Server"}
+            </span>
             <span className="font-mono text-[11px]" style={{ color: "var(--text-muted)" }}>
-              TCP Binary Wire v1
+              {isFirstTimeSetup ? "First-Time Setup" : "TCP Binary Wire v1"}
             </span>
           </div>
 
           <form onSubmit={handleSubmit} className="space-y-3 p-4">
+            {isFirstTimeSetup && (
+              <div
+                className="rounded-[6px] p-2.5 text-[12px]"
+                style={{
+                  backgroundColor: "var(--bg-subtle)",
+                  border: "1px solid var(--border)",
+                  color: "var(--text-secondary)",
+                }}
+              >
+                <div className="font-semibold" style={{ color: "var(--text-primary)" }}>
+                  Welcome to Tdb Net — Set your password
+                </div>
+                <p className="mt-0.5 mb-0 text-[11.5px]">
+                  {authMode.hosted
+                    ? "Create a private master password for this device. Your credentials are isolated to this browser and never shared with other visitors."
+                    : "No master.auth was found on this server yet. Create a password for master user tdb to initialize it."}
+                </p>
+              </div>
+            )}
+
             {/* Server Target + Live PING */}
             <div>
               <div className="mb-1 flex items-center justify-between">
@@ -222,6 +326,7 @@ export function LoginScreen({ onAuthenticated }: LoginScreenProps) {
                   onBlur={() => {
                     saveTarget(target);
                     void runPing(target);
+                    void checkAuthStatus(target);
                   }}
                   placeholder="127.0.0.1:9090 or 0.tcp.ngrok.io:12345"
                   className="tdb-input flex-1 font-mono"
@@ -232,6 +337,7 @@ export function LoginScreen({ onAuthenticated }: LoginScreenProps) {
                   onClick={() => {
                     saveTarget(target);
                     void runPing(target);
+                    void checkAuthStatus(target);
                   }}
                   className="tdb-btn h-[28px]"
                   title="Send PING frame to verify TCP connectivity"
@@ -241,8 +347,8 @@ export function LoginScreen({ onAuthenticated }: LoginScreenProps) {
                 </button>
               </div>
               <p className="mt-1 text-[11px]" style={{ color: "var(--text-muted)" }}>
-                Use <code>127.0.0.1:9090</code> locally, or your <code>ngrok</code> /{" "}
-                <code>bore</code> TCP tunnel address on Vercel.
+                Keep <code>127.0.0.1:9090</code> for the built-in web server (or local{" "}
+                <code>tinydb-server</code>), or enter an external TCP tunnel address.
               </p>
             </div>
 
@@ -264,7 +370,7 @@ export function LoginScreen({ onAuthenticated }: LoginScreenProps) {
                     className="font-medium underline"
                     style={{ color: "var(--status-err-text)" }}
                   >
-                    Open Server &amp; Port 9090 Tunnel Setup Guide (/install)
+                    Open Server &amp; Port 9090 Setup Guide (/install)
                   </Link>
                 </div>
               </div>
@@ -282,8 +388,9 @@ export function LoginScreen({ onAuthenticated }: LoginScreenProps) {
               <input
                 id="tdb-username"
                 type="text"
-                value={username}
+                value={isFirstTimeSetup ? "tdb" : username}
                 onChange={(e) => setUsername(e.target.value)}
+                readOnly={isFirstTimeSetup}
                 className="tdb-input w-full font-mono"
                 autoComplete="username"
               />
@@ -296,22 +403,52 @@ export function LoginScreen({ onAuthenticated }: LoginScreenProps) {
                 className="mb-1 block text-[12px] font-medium"
                 style={{ color: "var(--text-secondary)" }}
               >
-                Password
+                {isFirstTimeSetup ? "New Master Password" : "Password"}
               </label>
               <input
                 id="tdb-password"
                 type="password"
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
-                placeholder="Enter master password for tdb"
+                placeholder={
+                  isFirstTimeSetup
+                    ? "Create a master password for tdb"
+                    : "Enter password"
+                }
                 className="tdb-input w-full font-mono"
-                autoComplete="current-password"
+                autoComplete={isFirstTimeSetup ? "new-password" : "current-password"}
               />
-              <p className="mt-1 text-[11px]" style={{ color: "var(--text-muted)" }}>
-                First-time login as <code>tdb</code> initializes <code>~/.tinydb/master.auth</code>{" "}
-                automatically.
-              </p>
             </div>
+
+            {/* Confirm Password on First-Time Setup */}
+            {isFirstTimeSetup && (
+              <div>
+                <label
+                  htmlFor="tdb-password-confirm"
+                  className="mb-1 block text-[12px] font-medium"
+                  style={{ color: "var(--text-secondary)" }}
+                >
+                  Confirm Password
+                </label>
+                <input
+                  id="tdb-password-confirm"
+                  type="password"
+                  value={confirmPassword}
+                  onChange={(e) => setConfirmPassword(e.target.value)}
+                  placeholder="Re-enter your new master password"
+                  className="tdb-input w-full font-mono"
+                  autoComplete="new-password"
+                />
+              </div>
+            )}
+
+            {!isFirstTimeSetup && (
+              <p className="mt-1 text-[11px]" style={{ color: "var(--text-muted)" }}>
+                {authMode.hosted
+                  ? "Credentials are isolated to this device's master.auth store."
+                  : "Authenticates against ~/.tinydb/master.auth on the target server."}
+              </p>
+            )}
 
             {error && (
               <div
@@ -335,14 +472,20 @@ export function LoginScreen({ onAuthenticated }: LoginScreenProps) {
                 className="text-[12px] underline"
                 style={{ color: "var(--text-secondary)" }}
               >
-                Installation &amp; Tunnel Help
+                Installation &amp; Setup Guide
               </Link>
               <button
                 type="submit"
-                disabled={submitting}
+                disabled={submitting || authMode.checking}
                 className="tdb-btn tdb-btn-primary h-[28px] px-4"
               >
-                {submitting ? "Connecting..." : "Connect"}
+                {submitting
+                  ? isFirstTimeSetup
+                    ? "Creating..."
+                    : "Connecting..."
+                  : isFirstTimeSetup
+                    ? "Create Password & Connect"
+                    : "Connect"}
               </button>
             </div>
           </form>

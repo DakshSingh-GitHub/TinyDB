@@ -52,6 +52,15 @@ export async function POST(req: Request) {
 
     const savedDbPaths: string[] = [];
     const savedAllPaths: string[] = [];
+    const uploadedWalNames = new Set<string>();
+
+    for (const file of files) {
+      const safeName = sanitizeFileName(file.name);
+      if (!safeName) continue;
+      if (safeName.toLowerCase().endsWith(".db.wal")) {
+        uploadedWalNames.add(safeName.toLowerCase());
+      }
+    }
 
     for (const file of files) {
       const safeName = sanitizeFileName(file.name);
@@ -73,6 +82,9 @@ export async function POST(req: Request) {
       savedAllPaths.push(destPath);
       if (safeName.toLowerCase().endsWith(".db")) {
         savedDbPaths.push(destPath);
+        if (!uploadedWalNames.has(`${safeName.toLowerCase()}.wal`)) {
+          await fs.unlink(`${destPath}.wal`).catch(() => {});
+        }
       }
     }
 

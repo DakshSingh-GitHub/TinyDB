@@ -7,6 +7,9 @@ import { Workbench } from "@/components/Workbench";
 import { ThemeToggleButton } from "@/components/ThemeProvider";
 import { TinyDBLogo } from "@/components/TinyDBLogo";
 import {
+  buildApiHeaders,
+  getOrCreateDeviceId,
+  loadDeviceAuthBackup,
   loadSavedSession,
   saveSession,
   type ClientSessionState,
@@ -18,11 +21,57 @@ export default function DashboardPage() {
   const [session, setSession] = useState<ClientSessionState | null>(null);
 
   useEffect(() => {
-    const saved = loadSavedSession();
-    if (saved) {
-      setSession(saved);
-    }
-    setHydrated(true);
+    let cancelled = false;
+    const hydrate = async () => {
+      const saved = loadSavedSession();
+      if (!saved) {
+        if (!cancelled) setHydrated(true);
+        return;
+      }
+
+      try {
+        const res = await fetch("/api/auth/status", {
+          method: "POST",
+          headers: buildApiHeaders({ host: saved.host, port: saved.port }),
+          body: JSON.stringify({
+            host: saved.host,
+            port: saved.port,
+            deviceId: getOrCreateDeviceId(),
+            authBackup: loadDeviceAuthBackup(),
+          }),
+          cache: "no-store",
+        });
+        const data = (await res.json()) as {
+          ok?: boolean;
+          hosted?: boolean;
+          initialized?: boolean;
+        };
+        if (cancelled) return;
+
+        if (data.ok && !data.initialized) {
+          // Stale cached session from before per-device master.auth was initialized:
+          // clear it so the user is cleanly prompted to create their master password.
+          saveSession(null);
+          setSession(null);
+        } else {
+          const upgraded: ClientSessionState =
+            data.ok && typeof data.hosted === "boolean"
+              ? { ...saved, hosted: data.hosted }
+              : saved;
+          saveSession(upgraded);
+          setSession(upgraded);
+        }
+      } catch {
+        if (!cancelled) setSession(saved);
+      } finally {
+        if (!cancelled) setHydrated(true);
+      }
+    };
+
+    void hydrate();
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   const handleAuthenticated = (next: ClientSessionState) => {

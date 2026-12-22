@@ -2,6 +2,7 @@
 set -euo pipefail
 
 export TINYDB_AUTH_DIR="${TINYDB_AUTH_DIR:-/data/.tinydb}"
+export TINYDB_HOSTED="${TINYDB_HOSTED:-true}"
 export TINYDB_HOST="${TINYDB_HOST:-127.0.0.1}"
 export TINYDB_PORT="${TINYDB_PORT:-9090}"
 export PORT="${PORT:-8080}"

@@ -25,6 +25,10 @@ export const OpCode = {
   OPEN_DB: 0x07,
   SAVE_AS: 0x08,
   SCHEMA_INFO: 0x09,
+  DB_USER_UPSERT: 0x0a,
+  DB_USER_SWITCH: 0x0b,
+  DB_USER_LIST: 0x0c,
+  PARENT_USER_CREATE: 0x0d,
 
   // Responses
   PONG: 0x81,
@@ -34,6 +38,7 @@ export const OpCode = {
   FOLDER_LIST: 0x85,
   DB_OPENED: 0x86,
   SCHEMA_INFO_RESPONSE: 0x87,
+  DB_USERS_RESPONSE: 0x88,
   ERROR: 0xff,
 } as const;
 
@@ -66,6 +71,10 @@ export type WireResponse =
   | {
       type: "SCHEMA_INFO";
       schema: SchemaInfo;
+    }
+  | {
+      type: "DB_USERS";
+      usersJson: string;
     }
   | {
       type: "ERROR";
@@ -141,6 +150,55 @@ export function buildSaveAsFrame(targetDbPath: string): Buffer {
 
 export function buildSchemaInfoFrame(): Buffer {
   return encodeFrame(OpCode.SCHEMA_INFO);
+}
+
+export function buildDbUserUpsertFrame(
+  username: string,
+  password: string,
+  role: string,
+  allowedTablesCsv = ""
+): Buffer {
+  return encodeFrame(
+    OpCode.DB_USER_UPSERT,
+    Buffer.concat([
+      encodeString(username),
+      encodeString(password),
+      encodeString(role),
+      encodeString(allowedTablesCsv),
+    ])
+  );
+}
+
+export function buildDbUserSwitchFrame(
+  username: string,
+  password: string,
+  resetToParent = false,
+  parentRole = ""
+): Buffer {
+  return encodeFrame(
+    OpCode.DB_USER_SWITCH,
+    Buffer.concat([
+      encodeString(username),
+      encodeString(password),
+      Buffer.from([resetToParent ? 1 : 0]),
+      encodeString(parentRole),
+    ])
+  );
+}
+
+export function buildDbUserListFrame(): Buffer {
+  return encodeFrame(OpCode.DB_USER_LIST);
+}
+
+export function buildParentUserCreateFrame(
+  username: string,
+  password: string,
+  role: string
+): Buffer {
+  return encodeFrame(
+    OpCode.PARENT_USER_CREATE,
+    Buffer.concat([encodeString(username), encodeString(password), encodeString(role)])
+  );
 }
 
 class PayloadReader {
@@ -371,6 +429,11 @@ export function decodeResponseFrame(opCode: number, payload: Buffer): WireRespon
         type: "SCHEMA_INFO",
         schema: { activePath, isTemporary, sizeBytes, tables, indexes, views },
       };
+    }
+    case OpCode.DB_USERS_RESPONSE: {
+      const usersJson = reader.readString();
+      reader.ensureConsumed("DB_USERS_RESPONSE");
+      return { type: "DB_USERS", usersJson };
     }
     case OpCode.ERROR: {
       const errorCode = reader.readInt32();

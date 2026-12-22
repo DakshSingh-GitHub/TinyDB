@@ -59,8 +59,26 @@ Database::~Database()
         active_txn_ = nullptr;
         default_session_.active_txn_ = nullptr;
     }
+    bool remove_wal = false;
+    std::filesystem::path wal_path_to_remove;
     if (txn_manager_ != nullptr) {
-        (void)txn_manager_->checkpoint();
+        if (txn_manager_->checkpoint() && !txn_manager_->has_pending_transactions() &&
+            wal_manager_ != nullptr && disk_manager_ != nullptr) {
+            if (wal_manager_->truncate()) {
+                remove_wal = true;
+                wal_path_to_remove = disk_manager_->wal_path();
+            }
+        }
+    }
+    query_engine_.reset();
+    catalog_.reset();
+    txn_manager_.reset();
+    buffer_pool_.reset();
+    wal_manager_.reset();
+    disk_manager_.reset();
+    if (remove_wal && !wal_path_to_remove.empty()) {
+        std::error_code ec;
+        std::filesystem::remove(wal_path_to_remove, ec);
     }
 }
 
@@ -648,6 +666,9 @@ Result<void> Database::upsert_user(const Session& actor, std::string_view userna
             return std::unexpected(upd_res.error());
         }
     }
+    if (txn_manager_ != nullptr) {
+        (void)txn_manager_->checkpoint();
+    }
     return {};
 }
 
@@ -805,6 +826,9 @@ Result<void> Database::alter_user(const Session& actor, std::string_view usernam
     auto upd_res = execute_internal_locked(query::Statement{std::move(upd)});
     if (!upd_res) {
         return std::unexpected(upd_res.error());
+    }
+    if (txn_manager_ != nullptr) {
+        (void)txn_manager_->checkpoint();
     }
     return {};
 }

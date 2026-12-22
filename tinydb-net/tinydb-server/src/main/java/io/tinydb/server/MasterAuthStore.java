@@ -55,6 +55,69 @@ final class MasterAuthStore {
         return resolveAuthDir().resolve("master.auth");
     }
 
+    static synchronized AuthResult upsertParentUser(String username, String password, String role) {
+        if (username == null || username.isBlank()) {
+            return AuthResult.failure("Username cannot be empty");
+        }
+        String trimmedUser = username.trim();
+        for (int i = 0; i < trimmedUser.length(); i++) {
+            char c = trimmedUser.charAt(i);
+            if (Character.isWhitespace(c) || c == ':') {
+                return AuthResult.failure("Username cannot contain whitespace or ':'");
+            }
+        }
+        if (MASTER_USERNAME.equals(trimmedUser)) {
+            return AuthResult.failure("Cannot overwrite master user 'tdb' via Create User");
+        }
+        if (password == null || password.isEmpty()) {
+            return AuthResult.failure("Password cannot be empty");
+        }
+        Optional<String> normRole = normalizeRole(role == null ? "" : role);
+        if (normRole.isEmpty() || "parent_superuser".equals(normRole.get())) {
+            return AuthResult.failure("Role must be admin, editor, or viewer");
+        }
+
+        Path authFile = masterAuthPath();
+        if (!Files.isRegularFile(authFile)) {
+            return AuthResult.failure("Master auth file does not exist; initialize 'tdb' first");
+        }
+
+        try {
+            String hash = hashPassword(password);
+            String newEntry = trimmedUser + ":" + hash + ":" + normRole.get();
+            List<String> lines = Files.readAllLines(authFile, StandardCharsets.UTF_8);
+            List<String> updated = new ArrayList<>();
+            boolean replaced = false;
+            for (String raw : lines) {
+                String line = raw.trim();
+                if (line.isEmpty()) {
+                    continue;
+                }
+                int colon = line.indexOf(':');
+                String existingUser = (colon >= 0) ? line.substring(0, colon) : MASTER_USERNAME;
+                if (existingUser.equals(trimmedUser)) {
+                    updated.add(newEntry);
+                    replaced = true;
+                } else {
+                    updated.add(line);
+                }
+            }
+            if (!replaced) {
+                updated.add(newEntry);
+            }
+            String payload = String.join("\n", updated) + "\n";
+            Files.writeString(authFile, payload, StandardCharsets.UTF_8,
+                    StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE);
+            setPosixPermissionsQuietly(authFile, EnumSet.of(
+                    PosixFilePermission.OWNER_READ,
+                    PosixFilePermission.OWNER_WRITE
+            ));
+            return AuthResult.success(normRole.get());
+        } catch (IOException | GeneralSecurityException e) {
+            return AuthResult.failure("Failed to update master.auth: " + e.getMessage());
+        }
+    }
+
     record AuthResult(boolean ok, String role, String errorMessage) {
         static AuthResult success(String role) {
             return new AuthResult(true, role, "");

@@ -95,6 +95,10 @@ final class NativeBindings {
     private final MethodHandle sessionInTransactionHandle;
     private final MethodHandle sessionCloseHandle;
     private final MethodHandle schemaJsonHandle;
+    private final MethodHandle sessionUpsertUserHandle;
+    private final MethodHandle sessionAuthenticateHandle;
+    private final MethodHandle sessionSetParentPrincipalHandle;
+    private final MethodHandle sessionListUsersJsonHandle;
 
     @SuppressWarnings("restricted")
     private NativeBindings(Path libraryPath) {
@@ -131,6 +135,29 @@ final class NativeBindings {
         this.sessionCloseHandle = downcall(linker, lookup, "tinydb_session_close",
                 FunctionDescriptor.ofVoid(ValueLayout.ADDRESS));
         this.schemaJsonHandle = lookup.find("tinydb_schema_json")
+                .map(sym -> linker.downcallHandle(sym, FunctionDescriptor.of(
+                        ValueLayout.JAVA_INT,
+                        ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS)))
+                .orElse(null);
+        this.sessionUpsertUserHandle = lookup.find("tinydb_session_upsert_user")
+                .map(sym -> linker.downcallHandle(sym, FunctionDescriptor.of(
+                        ValueLayout.JAVA_INT,
+                        ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS,
+                        ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS)))
+                .orElse(null);
+        this.sessionAuthenticateHandle = lookup.find("tinydb_session_authenticate")
+                .map(sym -> linker.downcallHandle(sym, FunctionDescriptor.of(
+                        ValueLayout.JAVA_INT,
+                        ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS,
+                        ValueLayout.ADDRESS, ValueLayout.ADDRESS)))
+                .orElse(null);
+        this.sessionSetParentPrincipalHandle = lookup.find("tinydb_session_set_parent_principal")
+                .map(sym -> linker.downcallHandle(sym, FunctionDescriptor.of(
+                        ValueLayout.JAVA_INT,
+                        ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS,
+                        ValueLayout.ADDRESS)))
+                .orElse(null);
+        this.sessionListUsersJsonHandle = lookup.find("tinydb_session_list_users_json")
                 .map(sym -> linker.downcallHandle(sym, FunctionDescriptor.of(
                         ValueLayout.JAVA_INT,
                         ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS)))
@@ -347,6 +374,56 @@ final class NativeBindings {
             return (int) schemaJsonHandle.invokeExact(handle, outJson, outErr);
         } catch (Throwable t) {
             throw new TinyDBNativeException("Failed to invoke tinydb_schema_json", t);
+        }
+    }
+
+    int sessionUpsertUser(MemorySegment session, MemorySegment username, MemorySegment password,
+                          MemorySegment role, MemorySegment allowedTablesCsv, MemorySegment outErr) {
+        if (sessionUpsertUserHandle == null) {
+            throw new UnsupportedOperationException("tinydb_session_upsert_user symbol not available");
+        }
+        try {
+            return (int) sessionUpsertUserHandle.invokeExact(
+                    session, username, password, role, allowedTablesCsv, outErr);
+        } catch (Throwable t) {
+            throw new TinyDBNativeException("Failed to invoke tinydb_session_upsert_user", t);
+        }
+    }
+
+    int sessionAuthenticate(MemorySegment session, MemorySegment username, MemorySegment password,
+                            MemorySegment outRole, MemorySegment outErr) {
+        if (sessionAuthenticateHandle == null) {
+            throw new UnsupportedOperationException("tinydb_session_authenticate symbol not available");
+        }
+        try {
+            return (int) sessionAuthenticateHandle.invokeExact(
+                    session, username, password, outRole, outErr);
+        } catch (Throwable t) {
+            throw new TinyDBNativeException("Failed to invoke tinydb_session_authenticate", t);
+        }
+    }
+
+    int sessionSetParentPrincipal(MemorySegment session, MemorySegment username, MemorySegment role,
+                                  MemorySegment outErr) {
+        if (sessionSetParentPrincipalHandle == null) {
+            throw new UnsupportedOperationException("tinydb_session_set_parent_principal symbol not available");
+        }
+        try {
+            return (int) sessionSetParentPrincipalHandle.invokeExact(
+                    session, username, role, outErr);
+        } catch (Throwable t) {
+            throw new TinyDBNativeException("Failed to invoke tinydb_session_set_parent_principal", t);
+        }
+    }
+
+    int sessionListUsersJson(MemorySegment session, MemorySegment outJson, MemorySegment outErr) {
+        if (sessionListUsersJsonHandle == null) {
+            throw new UnsupportedOperationException("tinydb_session_list_users_json symbol not available");
+        }
+        try {
+            return (int) sessionListUsersJsonHandle.invokeExact(session, outJson, outErr);
+        } catch (Throwable t) {
+            throw new TinyDBNativeException("Failed to invoke tinydb_session_list_users_json", t);
         }
     }
 

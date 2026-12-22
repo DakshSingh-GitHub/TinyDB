@@ -154,6 +154,49 @@ TINYDB_API int32_t tinydb_schema_json(tinydb_handle_t* handle,
                                       char** out_json,
                                       char** out_err);
 
+/*
+ * Creates or updates a database-scoped user in __tinydb_users using session as actor.
+ * role must be "admin", "editor", or "viewer".
+ * allowed_tables_csv may be NULL or empty for unrestricted access.
+ * Returns 0 on success, non-zero on failure with optional *out_err.
+ */
+TINYDB_API int32_t tinydb_session_upsert_user(tinydb_session_t* session,
+                                              const char* username,
+                                              const char* password,
+                                              const char* role,
+                                              const char* allowed_tables_csv,
+                                              char** out_err);
+
+/*
+ * Authenticates session as a database-scoped user from __tinydb_users.
+ * On success returns 0 and allocates the user's role string in *out_role (caller frees
+ * with tinydb_free_string). Returns non-zero on failure with optional *out_err.
+ */
+TINYDB_API int32_t tinydb_session_authenticate(tinydb_session_t* session,
+                                               const char* username,
+                                               const char* password,
+                                               char** out_role,
+                                               char** out_err);
+
+/*
+ * Sets session's active principal to a parent/server-level user (e.g. "tdb" / "parent_superuser").
+ * Returns 0 on success, non-zero on failure with optional *out_err.
+ */
+TINYDB_API int32_t tinydb_session_set_parent_principal(tinydb_session_t* session,
+                                                       const char* username,
+                                                       const char* role,
+                                                       char** out_err);
+
+/*
+ * Lists database-scoped users as a JSON array:
+ * [{"username":"...","role":"...","allowedTables":["..."]}]
+ * Returns 0 on success and allocates UTF-8 JSON in *out_json (caller frees with
+ * tinydb_free_string). Returns non-zero on failure with optional *out_err.
+ */
+TINYDB_API int32_t tinydb_session_list_users_json(tinydb_session_t* session,
+                                                  char** out_json,
+                                                  char** out_err);
+
 #ifdef __cplusplus
 }
 #endif

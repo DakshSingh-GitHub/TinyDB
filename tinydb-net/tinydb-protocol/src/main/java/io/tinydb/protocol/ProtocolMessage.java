@@ -11,12 +11,14 @@ public sealed interface ProtocolMessage permits
 
     sealed interface Request extends ProtocolMessage permits
             PingRequest, QueryRequest, CheckpointRequest, CloseRequest,
-            AuthRequest, ListFolderRequest, OpenDbRequest, SaveAsRequest, SchemaInfoRequest {
+            AuthRequest, ListFolderRequest, OpenDbRequest, SaveAsRequest, SchemaInfoRequest,
+            DbUserUpsertRequest, DbUserSwitchRequest, DbUserListRequest, ParentUserCreateRequest {
     }
 
     sealed interface Response extends ProtocolMessage permits
             PongResponse, ResultSetResponse, UpdateOkResponse, ErrorResponse,
-            AuthOkResponse, FolderListResponse, DbOpenedResponse, SchemaInfoResponse {
+            AuthOkResponse, FolderListResponse, DbOpenedResponse, SchemaInfoResponse,
+            DbUsersResponse {
     }
 
     record PingRequest() implements Request {
@@ -99,6 +101,55 @@ public sealed interface ProtocolMessage permits
 
     record SchemaInfoRequest() implements Request {
         public static final SchemaInfoRequest INSTANCE = new SchemaInfoRequest();
+    }
+
+    record DbUserUpsertRequest(
+            String username,
+            String password,
+            String role,
+            String allowedTablesCsv
+    ) implements Request {
+        public DbUserUpsertRequest {
+            Objects.requireNonNull(username, "username must not be null");
+            Objects.requireNonNull(password, "password must not be null");
+            Objects.requireNonNull(role, "role must not be null");
+            allowedTablesCsv = Objects.requireNonNullElse(allowedTablesCsv, "");
+        }
+    }
+
+    record DbUserSwitchRequest(
+            String username,
+            String password,
+            boolean resetToParent,
+            String parentRole
+    ) implements Request {
+        public DbUserSwitchRequest {
+            Objects.requireNonNull(username, "username must not be null");
+            password = Objects.requireNonNullElse(password, "");
+            parentRole = Objects.requireNonNullElse(parentRole, "");
+        }
+    }
+
+    record DbUserListRequest() implements Request {
+        public static final DbUserListRequest INSTANCE = new DbUserListRequest();
+    }
+
+    record ParentUserCreateRequest(
+            String username,
+            String password,
+            String role
+    ) implements Request {
+        public ParentUserCreateRequest {
+            Objects.requireNonNull(username, "username must not be null");
+            Objects.requireNonNull(password, "password must not be null");
+            Objects.requireNonNull(role, "role must not be null");
+        }
+    }
+
+    record DbUsersResponse(String usersJson) implements Response {
+        public DbUsersResponse {
+            usersJson = Objects.requireNonNullElse(usersJson, "[]");
+        }
     }
 
     record AuthOkResponse(String role) implements Response {
