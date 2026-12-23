@@ -14,7 +14,9 @@ import {
   saveDeviceAuthBackup,
   saveTarget,
   type ClientSessionState,
+  type GoogleAccountInfo,
 } from "@/lib/client-api";
+import { signInWithGooglePopup } from "@/lib/firebase-client";
 
 interface LoginScreenProps {
   onAuthenticated: (session: ClientSessionState) => void;
@@ -43,6 +45,7 @@ export function LoginScreen({ onAuthenticated }: LoginScreenProps) {
     initialized: false,
   });
   const [submitting, setSubmitting] = useState(false);
+  const [googleSubmitting, setGoogleSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const checkAuthStatus = useCallback(async (targetStr: string) => {
@@ -127,7 +130,77 @@ export function LoginScreen({ onAuthenticated }: LoginScreenProps) {
     void checkAuthStatus(saved);
   }, [runPing, checkAuthStatus]);
 
-  const isFirstTimeSetup = !authMode.checking && !authMode.initialized;
+  const isFirstTimeSetup = !authMode.checking && !authMode.hosted && !authMode.initialized;
+
+  const handleGoogleSignIn = async () => {
+    setError(null);
+    const parsed = parseTargetString(target);
+    if (!parsed) {
+      setError("Server Target must be in host:port format (e.g. 127.0.0.1:9090).");
+      return;
+    }
+
+    saveTarget(target);
+    setGoogleSubmitting(true);
+    try {
+      const popupResult = await signInWithGooglePopup();
+      const res = await fetch("/api/auth/google", {
+        method: "POST",
+        headers: buildApiHeaders({ host: parsed.host, port: parsed.port }),
+        body: JSON.stringify({
+          idToken: popupResult.idToken,
+          host: parsed.host,
+          port: parsed.port,
+        }),
+      });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        hosted?: boolean;
+        sessionId?: string;
+        user?: string;
+        role?: string;
+        host?: string;
+        port?: number;
+        googleUser?: GoogleAccountInfo;
+        error?: string;
+      };
+      if (!data.ok || !data.sessionId) {
+        setError(data.error || "Google authentication failed.");
+        return;
+      }
+
+      onAuthenticated({
+        sessionId: data.sessionId,
+        user: data.user || "tdb",
+        role: data.role || "parent_superuser",
+        host: data.host || parsed.host,
+        port: data.port || parsed.port,
+        activeDb: "",
+        isTemporary: false,
+        hosted: true,
+        authProvider: "google",
+        googleUser: data.googleUser ?? {
+          uid: popupResult.uid,
+          email: popupResult.email ?? undefined,
+          name: popupResult.displayName ?? undefined,
+          picture: popupResult.photoURL ?? undefined,
+        },
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Google sign-in failed.";
+      if (msg.includes("auth/popup-closed-by-user")) {
+        setError("Google sign-in popup was closed before completing.");
+      } else if (msg.includes("auth/unauthorized-domain")) {
+        setError(
+          "This domain is not yet authorized in Firebase Authentication (add tinydb-net.web.app under Authentication → Settings → Authorized domains)."
+        );
+      } else {
+        setError(msg);
+      }
+    } finally {
+      setGoogleSubmitting(false);
+    }
+  };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -255,10 +328,18 @@ export function LoginScreen({ onAuthenticated }: LoginScreenProps) {
             }}
           >
             <span className="text-[12px] font-semibold">
-              {isFirstTimeSetup ? "Create Master Password" : "Connect to TinyDB Server"}
+              {authMode.hosted
+                ? "Sign in to Tdb Net"
+                : isFirstTimeSetup
+                  ? "Create Master Password"
+                  : "Connect to TinyDB Server"}
             </span>
             <span className="font-mono text-[11px]" style={{ color: "var(--text-muted)" }}>
-              {isFirstTimeSetup ? "First-Time Setup" : "TCP Binary Wire v1"}
+              {authMode.hosted
+                ? "Cloud Workspace"
+                : isFirstTimeSetup
+                  ? "First-Time Setup"
+                  : "TCP Binary Wire v1"}
             </span>
           </div>
 
@@ -376,118 +457,186 @@ export function LoginScreen({ onAuthenticated }: LoginScreenProps) {
               </div>
             )}
 
-            {/* Username */}
-            <div>
-              <label
-                htmlFor="tdb-username"
-                className="mb-1 block text-[12px] font-medium"
-                style={{ color: "var(--text-secondary)" }}
-              >
-                Username
-              </label>
-              <input
-                id="tdb-username"
-                type="text"
-                value={isFirstTimeSetup ? "tdb" : username}
-                onChange={(e) => setUsername(e.target.value)}
-                readOnly={isFirstTimeSetup}
-                className="tdb-input w-full font-mono"
-                autoComplete="username"
-              />
-            </div>
-
-            {/* Password */}
-            <div>
-              <label
-                htmlFor="tdb-password"
-                className="mb-1 block text-[12px] font-medium"
-                style={{ color: "var(--text-secondary)" }}
-              >
-                {isFirstTimeSetup ? "New Master Password" : "Password"}
-              </label>
-              <input
-                id="tdb-password"
-                type="password"
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                placeholder={
-                  isFirstTimeSetup
-                    ? "Create a master password for tdb"
-                    : "Enter password"
-                }
-                className="tdb-input w-full font-mono"
-                autoComplete={isFirstTimeSetup ? "new-password" : "current-password"}
-              />
-            </div>
-
-            {/* Confirm Password on First-Time Setup */}
-            {isFirstTimeSetup && (
-              <div>
-                <label
-                  htmlFor="tdb-password-confirm"
-                  className="mb-1 block text-[12px] font-medium"
-                  style={{ color: "var(--text-secondary)" }}
+            {/* Hosted Mode: 1-Step Google Sign-In */}
+            {authMode.hosted ? (
+              <div className="space-y-3 pt-1">
+                <div
+                  className="rounded-[6px] p-3 text-[12px]"
+                  style={{
+                    backgroundColor: "var(--bg-subtle)",
+                    border: "1px solid var(--border)",
+                    color: "var(--text-secondary)",
+                  }}
                 >
-                  Confirm Password
-                </label>
-                <input
-                  id="tdb-password-confirm"
-                  type="password"
-                  value={confirmPassword}
-                  onChange={(e) => setConfirmPassword(e.target.value)}
-                  placeholder="Re-enter your new master password"
-                  className="tdb-input w-full font-mono"
-                  autoComplete="new-password"
-                />
+                  <div className="font-semibold" style={{ color: "var(--text-primary)" }}>
+                    Access your TinyDB databases from anywhere
+                  </div>
+                  <p className="mt-1 mb-0 text-[11.5px] leading-relaxed">
+                    Sign in with Google to sign directly into your private{" "}
+                    <code className="font-mono">tdb</code> workspace. Your{" "}
+                    <code className="font-mono">master.auth</code> and{" "}
+                    <code className="font-mono">.db</code> files stay synced across all your devices.
+                  </p>
+                </div>
+
+                {error && (
+                  <div
+                    className="rounded-[6px] p-2.5 text-[12px]"
+                    style={{
+                      backgroundColor: "var(--status-err-bg)",
+                      border: "1px solid var(--status-err-border)",
+                      color: "var(--status-err-text)",
+                    }}
+                  >
+                    {error}
+                  </div>
+                )}
+
+                <button
+                  type="button"
+                  disabled={googleSubmitting || authMode.checking}
+                  onClick={() => void handleGoogleSignIn()}
+                  className="tdb-btn tdb-btn-primary flex h-[36px] w-full items-center justify-center gap-2 text-[13px] font-medium"
+                >
+                  <svg className="h-4 w-4 shrink-0" viewBox="0 0 24 24" aria-hidden="true">
+                    <path
+                      fill="currentColor"
+                      d="M21.35 11.1h-9.18v2.92h5.27c-.23 1.5-1.74 4.4-5.27 4.4-3.17 0-5.76-2.62-5.76-5.85s2.59-5.85 5.76-5.85c1.81 0 3.02.77 3.71 1.43l2.53-2.44C16.79 4.2 14.69 3.3 12.17 3.3 7.21 3.3 3.2 7.31 3.2 12.27s4.01 8.97 8.97 8.97c5.18 0 8.61-3.64 8.61-8.77 0-.59-.06-1.04-.14-1.37z"
+                    />
+                  </svg>
+                  {googleSubmitting ? "Signing in with Google..." : "Continue with Google"}
+                </button>
+
+                <div
+                  className="flex items-center justify-between pt-2"
+                  style={{ borderTop: "1px solid var(--border)" }}
+                >
+                  <Link
+                    href="/install"
+                    className="text-[12px] underline"
+                    style={{ color: "var(--text-secondary)" }}
+                  >
+                    Installation &amp; Setup Guide
+                  </Link>
+                  <span className="font-mono text-[11px]" style={{ color: "var(--text-muted)" }}>
+                    Firebase Auth + Cloud Sync
+                  </span>
+                </div>
               </div>
-            )}
+            ) : (
+              <>
+                {/* Username */}
+                <div>
+                  <label
+                    htmlFor="tdb-username"
+                    className="mb-1 block text-[12px] font-medium"
+                    style={{ color: "var(--text-secondary)" }}
+                  >
+                    Username
+                  </label>
+                  <input
+                    id="tdb-username"
+                    type="text"
+                    value={isFirstTimeSetup ? "tdb" : username}
+                    onChange={(e) => setUsername(e.target.value)}
+                    readOnly={isFirstTimeSetup}
+                    className="tdb-input w-full font-mono"
+                    autoComplete="username"
+                  />
+                </div>
 
-            {!isFirstTimeSetup && (
-              <p className="mt-1 text-[11px]" style={{ color: "var(--text-muted)" }}>
-                {authMode.hosted
-                  ? "Credentials are isolated to this device's master.auth store."
-                  : "Authenticates against ~/.tinydb/master.auth on the target server."}
-              </p>
-            )}
+                {/* Password */}
+                <div>
+                  <label
+                    htmlFor="tdb-password"
+                    className="mb-1 block text-[12px] font-medium"
+                    style={{ color: "var(--text-secondary)" }}
+                  >
+                    {isFirstTimeSetup ? "New Master Password" : "Password"}
+                  </label>
+                  <input
+                    id="tdb-password"
+                    type="password"
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    placeholder={
+                      isFirstTimeSetup
+                        ? "Create a master password for tdb"
+                        : "Enter password"
+                    }
+                    className="tdb-input w-full font-mono"
+                    autoComplete={isFirstTimeSetup ? "new-password" : "current-password"}
+                  />
+                </div>
 
-            {error && (
-              <div
-                className="rounded-[6px] p-2.5 text-[12px]"
-                style={{
-                  backgroundColor: "var(--status-err-bg)",
-                  border: "1px solid var(--status-err-border)",
-                  color: "var(--status-err-text)",
-                }}
-              >
-                {error}
-              </div>
-            )}
+                {/* Confirm Password on First-Time Setup */}
+                {isFirstTimeSetup && (
+                  <div>
+                    <label
+                      htmlFor="tdb-password-confirm"
+                      className="mb-1 block text-[12px] font-medium"
+                      style={{ color: "var(--text-secondary)" }}
+                    >
+                      Confirm Password
+                    </label>
+                    <input
+                      id="tdb-password-confirm"
+                      type="password"
+                      value={confirmPassword}
+                      onChange={(e) => setConfirmPassword(e.target.value)}
+                      placeholder="Re-enter your new master password"
+                      className="tdb-input w-full font-mono"
+                      autoComplete="new-password"
+                    />
+                  </div>
+                )}
 
-            <div
-              className="flex items-center justify-between pt-2"
-              style={{ borderTop: "1px solid var(--border)" }}
-            >
-              <Link
-                href="/install"
-                className="text-[12px] underline"
-                style={{ color: "var(--text-secondary)" }}
-              >
-                Installation &amp; Setup Guide
-              </Link>
-              <button
-                type="submit"
-                disabled={submitting || authMode.checking}
-                className="tdb-btn tdb-btn-primary h-[28px] px-4"
-              >
-                {submitting
-                  ? isFirstTimeSetup
-                    ? "Creating..."
-                    : "Connecting..."
-                  : isFirstTimeSetup
-                    ? "Create Password & Connect"
-                    : "Connect"}
-              </button>
-            </div>
+                {!isFirstTimeSetup && (
+                  <p className="mt-1 text-[11px]" style={{ color: "var(--text-muted)" }}>
+                    Authenticates against ~/.tinydb/master.auth on the target server.
+                  </p>
+                )}
+
+                {error && (
+                  <div
+                    className="rounded-[6px] p-2.5 text-[12px]"
+                    style={{
+                      backgroundColor: "var(--status-err-bg)",
+                      border: "1px solid var(--status-err-border)",
+                      color: "var(--status-err-text)",
+                    }}
+                  >
+                    {error}
+                  </div>
+                )}
+
+                <div
+                  className="flex items-center justify-between pt-2"
+                  style={{ borderTop: "1px solid var(--border)" }}
+                >
+                  <Link
+                    href="/install"
+                    className="text-[12px] underline"
+                    style={{ color: "var(--text-secondary)" }}
+                  >
+                    Installation &amp; Setup Guide
+                  </Link>
+                  <button
+                    type="submit"
+                    disabled={submitting || authMode.checking}
+                    className="tdb-btn tdb-btn-primary h-[28px] px-4"
+                  >
+                    {submitting
+                      ? isFirstTimeSetup
+                        ? "Creating..."
+                        : "Connecting..."
+                      : isFirstTimeSetup
+                        ? "Create Password & Connect"
+                        : "Connect"}
+                  </button>
+                </div>
+              </>
+            )}
           </form>
         </div>
       </main>

@@ -1,6 +1,13 @@
 import { NextResponse } from "next/server";
 import { buildQueryFrame } from "@/lib/tinydb-wire";
-import { sendOnSession } from "@/lib/session-pool";
+import { isHostedBuiltInTarget } from "@/lib/device-auth";
+import { verifyGoogleSessionFromRequest } from "@/lib/firebase-admin";
+import { scheduleDebouncedDbCloudSync } from "@/lib/cloud-storage";
+import {
+  checkpointSessionById,
+  resolveServerTarget,
+  sendOnSession,
+} from "@/lib/session-pool";
 import { splitSqlStatements } from "@/lib/sql-splitter";
 import type { QueryResultPayload } from "@/lib/types";
 
@@ -23,10 +30,17 @@ export async function POST(req: Request) {
 
     const results: QueryResultPayload[] = [];
     let failed = false;
+    let hadMutation = false;
+    let lastSessionId = "";
+    let lastActiveDb = "";
+    let lastUid = "";
 
     for (const stmt of statements) {
       const stmtStart = performance.now();
-      const { response, wireBytes } = await sendOnSession(req, buildQueryFrame(stmt));
+      const { response, wireBytes, session } = await sendOnSession(req, buildQueryFrame(stmt));
+      lastSessionId = session.id;
+      lastActiveDb = session.activeDb;
+      if (session.uid) lastUid = session.uid;
       const stmtWallMs = Number((performance.now() - stmtStart).toFixed(2));
 
       if (response.type === "RESULT_SET") {
@@ -40,6 +54,7 @@ export async function POST(req: Request) {
           wireBytes,
         });
       } else if (response.type === "UPDATE_OK") {
+        hadMutation = true;
         results.push({
           kind: "update_ok",
           sql: stmt,
@@ -60,6 +75,18 @@ export async function POST(req: Request) {
         failed = true;
         if (stopOnError) {
           break;
+        }
+      }
+    }
+
+    if (hadMutation && lastActiveDb) {
+      const target = resolveServerTarget(req);
+      if (isHostedBuiltInTarget(target.host, target.port)) {
+        const uid = lastUid || (await verifyGoogleSessionFromRequest(req))?.uid;
+        if (uid) {
+          scheduleDebouncedDbCloudSync(uid, lastActiveDb, () =>
+            checkpointSessionById(lastSessionId)
+          );
         }
       }
     }

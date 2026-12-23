@@ -4,7 +4,10 @@ import {
   buildDbUserSwitchFrame,
   buildDbUserUpsertFrame,
 } from "@/lib/tinydb-wire";
-import { sendOnSession } from "@/lib/session-pool";
+import { isHostedBuiltInTarget } from "@/lib/device-auth";
+import { verifyGoogleSessionFromRequest } from "@/lib/firebase-admin";
+import { uploadUserDbToCloud } from "@/lib/cloud-storage";
+import { resolveServerTarget, sendOnSession } from "@/lib/session-pool";
 
 export const runtime = "nodejs";
 
@@ -70,7 +73,7 @@ export async function POST(req: Request) {
       );
     }
 
-    const { response, wireBytes } = await sendOnSession(
+    const { response, wireBytes, session } = await sendOnSession(
       req,
       buildDbUserUpsertFrame(username, password, role, allowedTables)
     );
@@ -87,6 +90,15 @@ export async function POST(req: Request) {
         { ok: false, error: "Unexpected response to DB_USER_UPSERT", elapsedMs },
         { status: 502 }
       );
+    }
+
+    const target = resolveServerTarget(req);
+    if (isHostedBuiltInTarget(target.host, target.port) && session.activeDb) {
+      const uid = session.uid || (await verifyGoogleSessionFromRequest(req))?.uid;
+      if (uid) {
+        session.uid = uid;
+        await uploadUserDbToCloud(uid, session.activeDb);
+      }
     }
 
     return NextResponse.json({

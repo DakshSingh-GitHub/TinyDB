@@ -584,6 +584,49 @@ export function Workbench({ session, onSessionChange, onLogout }: WorkbenchProps
     }
   }, [session.host, session.port, session.sessionId, session.user, session.role]);
 
+  const handleSwitchBackToGoogleOwner = async () => {
+    setSwitchParentError(null);
+    setSwitchingParentUser(true);
+    try {
+      const res = await fetch("/api/auth/google", {
+        method: "POST",
+        headers: buildApiHeaders({ host: session.host, port: session.port }),
+        body: JSON.stringify({
+          switchToOwner: true,
+          host: session.host,
+          port: session.port,
+        }),
+      });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        sessionId?: string;
+        user?: string;
+        role?: string;
+        error?: string;
+      };
+      if (!data.ok || !data.sessionId) {
+        setSwitchParentError(data.error || "Failed to switch back to Google owner.");
+        return;
+      }
+      onSessionChange({
+        ...session,
+        sessionId: data.sessionId,
+        user: data.user || "tdb",
+        role: data.role || "parent_superuser",
+        dbUser: undefined,
+        dbRole: undefined,
+      });
+      setStatusNote("Switched back to workspace owner tdb (parent_superuser)");
+      setSwitchParentUsername("");
+      setSwitchParentPassword("");
+      setActiveModal(null);
+    } catch (err) {
+      setSwitchParentError(err instanceof Error ? err.message : "Failed to switch user.");
+    } finally {
+      setSwitchingParentUser(false);
+    }
+  };
+
   const handleSwitchParentUserSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setSwitchParentError(null);
@@ -3001,6 +3044,10 @@ export function Workbench({ session, onSessionChange, onLogout }: WorkbenchProps
                           type="button"
                           onClick={() => {
                             if (isCurrent) return;
+                            if (session.authProvider === "google" && u.username === "tdb") {
+                              void handleSwitchBackToGoogleOwner();
+                              return;
+                            }
                             setSwitchParentUsername(u.username);
                             setSwitchParentPassword("");
                             setSwitchParentError(null);

@@ -3,7 +3,10 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { buildOpenDbFrame } from "@/lib/tinydb-wire";
-import { sendOnSession } from "@/lib/session-pool";
+import { isHostedBuiltInTarget } from "@/lib/device-auth";
+import { verifyGoogleSessionFromRequest } from "@/lib/firebase-admin";
+import { getUserLocalDbDir, uploadUserDbToCloud } from "@/lib/cloud-storage";
+import { resolveServerTarget, sendOnSession } from "@/lib/session-pool";
 
 export const runtime = "nodejs";
 
@@ -47,8 +50,24 @@ export async function POST(req: Request) {
       );
     }
 
-    const uploadDir = resolveUploadDir();
-    await fs.mkdir(uploadDir, { recursive: true });
+    const target = resolveServerTarget(req);
+    const hosted = isHostedBuiltInTarget(target.host, target.port);
+    let hostedUid: string | null = null;
+    let uploadDir = resolveUploadDir();
+
+    if (hosted) {
+      const googleUser = await verifyGoogleSessionFromRequest(req);
+      if (!googleUser) {
+        return NextResponse.json(
+          { ok: false, error: "Please sign in with Google to upload databases." },
+          { status: 401 }
+        );
+      }
+      hostedUid = googleUser.uid;
+      uploadDir = getUserLocalDbDir(hostedUid);
+    }
+
+    await fs.mkdir(uploadDir, { recursive: true, mode: 0o700 });
 
     const savedDbPaths: string[] = [];
     const savedAllPaths: string[] = [];
@@ -84,6 +103,9 @@ export async function POST(req: Request) {
         savedDbPaths.push(destPath);
         if (!uploadedWalNames.has(`${safeName.toLowerCase()}.wal`)) {
           await fs.unlink(`${destPath}.wal`).catch(() => {});
+        }
+        if (hostedUid) {
+          await uploadUserDbToCloud(hostedUid, destPath);
         }
       }
     }

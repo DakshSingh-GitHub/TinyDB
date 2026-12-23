@@ -1,6 +1,7 @@
 import net from "node:net";
 import crypto from "node:crypto";
 import {
+  buildCheckpointFrame,
   buildCloseFrame,
   decodeResponseFrame,
   MAX_PAYLOAD_LENGTH,
@@ -23,6 +24,7 @@ export interface PooledSession {
   port: number;
   user: string;
   role: string;
+  uid?: string;
   activeDb: string;
   isTemporary: boolean;
   lastUsedAt: number;
@@ -208,6 +210,7 @@ export function registerSession(params: {
   port: number;
   user: string;
   role: string;
+  uid?: string;
   activeDb?: string;
   isTemporary?: boolean;
 }): PooledSession {
@@ -219,6 +222,7 @@ export function registerSession(params: {
     port: params.port,
     user: params.user,
     role: params.role,
+    uid: params.uid,
     activeDb: params.activeDb ?? "",
     isTemporary: params.isTemporary ?? false,
     lastUsedAt: Date.now(),
@@ -307,4 +311,20 @@ export async function sendOnSession(
   current.pending = run.catch(() => {});
   await run;
   return { ...result, session: current };
+}
+
+/**
+ * Queues a CHECKPOINT frame on an existing pooled session if still alive.
+ * Used by debounced Cloud Storage sync without retaining an HTTP Request object.
+ */
+export async function checkpointSessionById(sessionId: string): Promise<void> {
+  const entry = getSession(sessionId);
+  if (!entry) return;
+  const run = entry.pending.then(async () => {
+    if (entry.socket.destroyed || !entry.socket.writable) return;
+    entry.lastUsedAt = Date.now();
+    await sendFrameOnSocket(entry.socket, buildCheckpointFrame());
+  });
+  entry.pending = run.catch(() => {});
+  await run;
 }

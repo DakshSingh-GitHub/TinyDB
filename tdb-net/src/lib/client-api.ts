@@ -1,3 +1,10 @@
+export interface GoogleAccountInfo {
+  uid: string;
+  email?: string;
+  name?: string;
+  picture?: string;
+}
+
 export interface ClientSessionState {
   sessionId: string;
   user: string;
@@ -9,6 +16,8 @@ export interface ClientSessionState {
   dbUser?: string;
   dbRole?: string;
   hosted?: boolean;
+  authProvider?: "google" | "password";
+  googleUser?: GoogleAccountInfo;
 }
 
 const TARGET_STORAGE_KEY = "tdb-net-target";

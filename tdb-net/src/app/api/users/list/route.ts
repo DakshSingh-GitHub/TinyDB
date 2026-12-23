@@ -1,28 +1,26 @@
 import { NextResponse } from "next/server";
 import {
   isHostedBuiltInTarget,
-  listDeviceUsers,
+  listCloudAccountUsers,
   listLocalServerUsers,
-  sanitizeDeviceId,
 } from "@/lib/device-auth";
+import { verifyGoogleSessionFromRequest } from "@/lib/firebase-admin";
 import { resolveServerTarget } from "@/lib/session-pool";
 
 export const runtime = "nodejs";
 
 export async function POST(req: Request) {
   try {
-    const body = (await req.json().catch(() => ({}))) as {
-      deviceId?: string;
-      authBackup?: string;
-    };
-
     const target = resolveServerTarget(req);
     if (isHostedBuiltInTarget(target.host, target.port)) {
-      const deviceId = sanitizeDeviceId(body.deviceId || req.headers.get("x-tinydb-device"));
-      if (!deviceId) {
-        return NextResponse.json({ ok: true, users: [] });
+      const googleUser = await verifyGoogleSessionFromRequest(req);
+      if (!googleUser) {
+        return NextResponse.json(
+          { ok: false, error: "Please sign in with Google first." },
+          { status: 401 }
+        );
       }
-      const users = await listDeviceUsers(deviceId, body.authBackup);
+      const users = await listCloudAccountUsers(googleUser.uid);
       return NextResponse.json({ ok: true, hosted: true, users });
     }
 

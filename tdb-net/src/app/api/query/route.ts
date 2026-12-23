@@ -1,6 +1,13 @@
 import { NextResponse } from "next/server";
 import { buildQueryFrame } from "@/lib/tinydb-wire";
-import { sendOnSession } from "@/lib/session-pool";
+import { isHostedBuiltInTarget } from "@/lib/device-auth";
+import { verifyGoogleSessionFromRequest } from "@/lib/firebase-admin";
+import { scheduleDebouncedDbCloudSync } from "@/lib/cloud-storage";
+import {
+  checkpointSessionById,
+  resolveServerTarget,
+  sendOnSession,
+} from "@/lib/session-pool";
 import type { QueryResultPayload } from "@/lib/types";
 
 export const runtime = "nodejs";
@@ -14,7 +21,7 @@ export async function POST(req: Request) {
       return NextResponse.json({ ok: false, error: "SQL query is empty." }, { status: 400 });
     }
 
-    const { response, wireBytes } = await sendOnSession(req, buildQueryFrame(sql));
+    const { response, wireBytes, session } = await sendOnSession(req, buildQueryFrame(sql));
     const wallMs = Number((performance.now() - started).toFixed(2));
 
     let result: QueryResultPayload;
@@ -51,6 +58,19 @@ export async function POST(req: Request) {
         { ok: false, error: `Unexpected wire response: ${response.type}` },
         { status: 502 }
       );
+    }
+
+    if (result.kind === "update_ok") {
+      const target = resolveServerTarget(req);
+      if (isHostedBuiltInTarget(target.host, target.port) && session.activeDb) {
+        const uid = session.uid || (await verifyGoogleSessionFromRequest(req))?.uid;
+        if (uid) {
+          session.uid = uid;
+          scheduleDebouncedDbCloudSync(uid, session.activeDb, () =>
+            checkpointSessionById(session.id)
+          );
+        }
+      }
     }
 
     return NextResponse.json({ ok: result.kind !== "error", result, wallMs });

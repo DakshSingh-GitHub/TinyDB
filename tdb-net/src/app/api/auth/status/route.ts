@@ -1,10 +1,9 @@
 import { NextResponse } from "next/server";
 import {
-  isDeviceAuthInitialized,
   isHostedBuiltInTarget,
   isLocalServerAuthInitialized,
-  sanitizeDeviceId,
 } from "@/lib/device-auth";
+import { verifyGoogleSessionFromRequest } from "@/lib/firebase-admin";
 import { resolveServerTarget } from "@/lib/session-pool";
 
 export const runtime = "nodejs";
@@ -14,29 +13,20 @@ export async function POST(req: Request) {
     const body = (await req.json().catch(() => ({}))) as {
       host?: string;
       port?: number | string;
-      deviceId?: string;
-      authBackup?: string;
     };
 
     const target = resolveServerTarget(req, { host: body.host, port: body.port });
     const hosted = isHostedBuiltInTarget(target.host, target.port);
 
     if (hosted) {
-      const deviceId = sanitizeDeviceId(body.deviceId || req.headers.get("x-tinydb-device"));
-      if (!deviceId) {
-        return NextResponse.json({
-          ok: true,
-          hosted: true,
-          mode: "device",
-          initialized: false,
-        });
-      }
-      const initialized = await isDeviceAuthInitialized(deviceId, body.authBackup);
+      const googleUser = await verifyGoogleSessionFromRequest(req);
       return NextResponse.json({
         ok: true,
         hosted: true,
-        mode: "device",
-        initialized,
+        mode: "google",
+        authenticated: Boolean(googleUser),
+        initialized: Boolean(googleUser),
+        googleUser: googleUser ?? undefined,
       });
     }
 

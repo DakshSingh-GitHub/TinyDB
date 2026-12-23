@@ -8,12 +8,14 @@ import { ThemeToggleButton } from "@/components/ThemeProvider";
 import { TinyDBLogo } from "@/components/TinyDBLogo";
 import {
   buildApiHeaders,
-  getOrCreateDeviceId,
-  loadDeviceAuthBackup,
   loadSavedSession,
+  loadSavedTarget,
+  parseTargetString,
   saveSession,
   type ClientSessionState,
+  type GoogleAccountInfo,
 } from "@/lib/client-api";
+import { signOutFirebaseClient } from "@/lib/firebase-client";
 import { LogOut } from "lucide-react";
 
 export default function DashboardPage() {
@@ -24,33 +26,88 @@ export default function DashboardPage() {
     let cancelled = false;
     const hydrate = async () => {
       const saved = loadSavedSession();
-      if (!saved) {
-        if (!cancelled) setHydrated(true);
-        return;
-      }
+      const targetParsed = saved
+        ? { host: saved.host, port: saved.port }
+        : parseTargetString(loadSavedTarget()) || { host: "127.0.0.1", port: 9090 };
 
       try {
         const res = await fetch("/api/auth/status", {
           method: "POST",
-          headers: buildApiHeaders({ host: saved.host, port: saved.port }),
+          headers: buildApiHeaders({ host: targetParsed.host, port: targetParsed.port }),
           body: JSON.stringify({
-            host: saved.host,
-            port: saved.port,
-            deviceId: getOrCreateDeviceId(),
-            authBackup: loadDeviceAuthBackup(),
+            host: targetParsed.host,
+            port: targetParsed.port,
           }),
           cache: "no-store",
         });
         const data = (await res.json()) as {
           ok?: boolean;
           hosted?: boolean;
+          mode?: string;
+          authenticated?: boolean;
           initialized?: boolean;
+          googleUser?: GoogleAccountInfo;
         };
         if (cancelled) return;
 
-        if (data.ok && !data.initialized) {
-          // Stale cached session from before per-device master.auth was initialized:
-          // clear it so the user is cleanly prompted to create their master password.
+        if (data.ok && data.hosted && data.mode === "google") {
+          if (!data.authenticated || !data.googleUser) {
+            // Hosted Google session cookie missing or expired: prompt for Google Sign-In.
+            saveSession(null);
+            setSession(null);
+          } else if (saved && saved.googleUser?.uid === data.googleUser.uid) {
+            const upgraded: ClientSessionState = {
+              ...saved,
+              hosted: true,
+              authProvider: "google",
+              googleUser: data.googleUser,
+            };
+            saveSession(upgraded);
+            setSession(upgraded);
+          } else {
+            // Valid Google __session cookie exists (e.g., new tab or another browser window):
+            // auto-restore the owner 'tdb' workspace session.
+            const restoreRes = await fetch("/api/auth/google", {
+              method: "POST",
+              headers: buildApiHeaders({ host: targetParsed.host, port: targetParsed.port }),
+              body: JSON.stringify({
+                switchToOwner: true,
+                host: targetParsed.host,
+                port: targetParsed.port,
+              }),
+            });
+            const restoreData = (await restoreRes.json()) as {
+              ok?: boolean;
+              sessionId?: string;
+              user?: string;
+              role?: string;
+              host?: string;
+              port?: number;
+              googleUser?: GoogleAccountInfo;
+            };
+            if (!cancelled && restoreData.ok && restoreData.sessionId) {
+              const restored: ClientSessionState = {
+                sessionId: restoreData.sessionId,
+                user: restoreData.user || "tdb",
+                role: restoreData.role || "parent_superuser",
+                host: restoreData.host || targetParsed.host,
+                port: restoreData.port || targetParsed.port,
+                activeDb: "",
+                isTemporary: false,
+                hosted: true,
+                authProvider: "google",
+                googleUser: restoreData.googleUser ?? data.googleUser,
+              };
+              saveSession(restored);
+              setSession(restored);
+            } else if (!cancelled) {
+              saveSession(null);
+              setSession(null);
+            }
+          }
+        } else if (!saved) {
+          setSession(null);
+        } else if (data.ok && !data.initialized) {
           saveSession(null);
           setSession(null);
         } else {
@@ -99,6 +156,7 @@ export default function DashboardPage() {
         // Ignore network errors on logout.
       }
     }
+    await signOutFirebaseClient();
     setSession(null);
     saveSession(null);
   };
@@ -133,7 +191,9 @@ export default function DashboardPage() {
             <TinyDBLogo size={18} />
             <span className="text-[12.5px] font-semibold">Tdb Net</span>
             <span className="font-mono text-[11px]" style={{ color: "var(--text-muted)" }}>
-              {session.user}@{session.host}:{session.port}
+              {session.googleUser?.email
+                ? `${session.user} (${session.googleUser.email})`
+                : `${session.user}@${session.host}:${session.port}`}
             </span>
           </div>
           <div className="flex items-center gap-2">

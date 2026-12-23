@@ -3,6 +3,14 @@ import type { NextConfig } from "next";
 const nextConfig: NextConfig = {
   reactStrictMode: true,
   output: "standalone",
+  serverExternalPackages: ["firebase-admin", "@google-cloud/storage"],
+  outputFileTracingIncludes: {
+    "/api/**": [
+      "./node_modules/lru-cache/**/*",
+      "./node_modules/firebase-admin/**/*",
+      "./node_modules/@google-cloud/**/*",
+    ],
+  },
   async headers() {
     return [
       {

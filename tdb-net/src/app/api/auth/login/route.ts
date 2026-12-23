@@ -1,10 +1,10 @@
 import { NextResponse } from "next/server";
 import { buildAuthFrame, buildPingFrame } from "@/lib/tinydb-wire";
 import {
-  authenticateOrInitDevice,
+  authenticateCloudAccountUser,
   isHostedBuiltInTarget,
-  sanitizeDeviceId,
 } from "@/lib/device-auth";
+import { verifyGoogleSessionFromRequest } from "@/lib/firebase-admin";
 import {
   openTcpSocket,
   registerSession,
@@ -40,20 +40,18 @@ export async function POST(req: Request) {
     const hosted = isHostedBuiltInTarget(target.host, target.port);
 
     if (hosted) {
-      const deviceId = sanitizeDeviceId(body.deviceId || req.headers.get("x-tinydb-device"));
-      if (!deviceId) {
+      const googleUser = await verifyGoogleSessionFromRequest(req);
+      if (!googleUser) {
         return NextResponse.json(
-          { ok: false, error: "Missing or invalid device identifier. Please refresh the page." },
-          { status: 400 }
+          { ok: false, error: "Please sign in with Google first." },
+          { status: 401 }
         );
       }
 
-      const authRes = await authenticateOrInitDevice({
-        deviceId,
+      const authRes = await authenticateCloudAccountUser({
+        uid: googleUser.uid,
         username,
         password,
-        mode: body.mode,
-        authBackup: body.authBackup,
       });
 
       if (!authRes.ok) {
@@ -81,18 +79,20 @@ export async function POST(req: Request) {
           port: target.port,
           user: authRes.user,
           role: authRes.role,
+          uid: googleUser.uid,
         });
 
         const elapsedMs = Number((performance.now() - started).toFixed(2));
         return NextResponse.json({
           ok: true,
           hosted: true,
+          authProvider: "google",
           sessionId: session.id,
           user: session.user,
           role: session.role,
           host: session.host,
           port: session.port,
-          authSnapshot: authRes.authSnapshot,
+          googleUser,
           elapsedMs,
           wireBytes: ping.wireBytes,
         });

@@ -2,12 +2,29 @@ import { NextResponse } from "next/server";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { buildCheckpointFrame, buildSchemaInfoFrame } from "@/lib/tinydb-wire";
-import { sendOnSession } from "@/lib/session-pool";
+import { isHostedBuiltInTarget } from "@/lib/device-auth";
+import { verifyGoogleSessionFromRequest } from "@/lib/firebase-admin";
+import { isPathInsideUserDbDir } from "@/lib/cloud-storage";
+import { resolveServerTarget, sendOnSession } from "@/lib/session-pool";
 
 export const runtime = "nodejs";
 
 export async function GET(req: Request) {
   try {
+    const target = resolveServerTarget(req);
+    const hosted = isHostedBuiltInTarget(target.host, target.port);
+    let hostedUid: string | null = null;
+    if (hosted) {
+      const googleUser = await verifyGoogleSessionFromRequest(req);
+      if (!googleUser) {
+        return NextResponse.json(
+          { ok: false, error: "Please sign in with Google to download databases." },
+          { status: 401 }
+        );
+      }
+      hostedUid = googleUser.uid;
+    }
+
     // Flush WAL into the .db file first so the downloaded file is self-contained and consistent.
     const checkpointRes = await sendOnSession(req, buildCheckpointFrame());
     if (checkpointRes.response.type === "ERROR") {
@@ -36,6 +53,12 @@ export async function GET(req: Request) {
       return NextResponse.json(
         { ok: false, error: "Active database path is not a .db file." },
         { status: 400 }
+      );
+    }
+    if (hostedUid && !isPathInsideUserDbDir(hostedUid, resolved)) {
+      return NextResponse.json(
+        { ok: false, error: "Access denied for this database path." },
+        { status: 403 }
       );
     }
 

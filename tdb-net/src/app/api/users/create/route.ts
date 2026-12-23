@@ -1,9 +1,9 @@
 import { NextResponse } from "next/server";
 import {
   isHostedBuiltInTarget,
-  sanitizeDeviceId,
-  upsertDeviceUser,
+  upsertCloudAccountUser,
 } from "@/lib/device-auth";
+import { verifyGoogleSessionFromRequest } from "@/lib/firebase-admin";
 import { buildParentUserCreateFrame } from "@/lib/tinydb-wire";
 import { resolveServerTarget, sendOnSession } from "@/lib/session-pool";
 
@@ -33,19 +33,18 @@ export async function POST(req: Request) {
 
     const target = resolveServerTarget(req);
     if (isHostedBuiltInTarget(target.host, target.port)) {
-      const deviceId = sanitizeDeviceId(body.deviceId || req.headers.get("x-tinydb-device"));
-      if (!deviceId) {
+      const googleUser = await verifyGoogleSessionFromRequest(req);
+      if (!googleUser) {
         return NextResponse.json(
-          { ok: false, error: "Missing or invalid device identifier." },
-          { status: 400 }
+          { ok: false, error: "Please sign in with Google first." },
+          { status: 401 }
         );
       }
-      const res = await upsertDeviceUser({
-        deviceId,
+      const res = await upsertCloudAccountUser({
+        uid: googleUser.uid,
         username,
         password,
         role,
-        authBackup: body.authBackup,
       });
       const elapsedMs = Number((performance.now() - started).toFixed(2));
       if (!res.ok) {
@@ -55,8 +54,7 @@ export async function POST(req: Request) {
         ok: true,
         username: res.username,
         role: res.role,
-        authSnapshot: res.authSnapshot,
-        message: `Created user '${res.username}' (${res.role}) in this device's auth store.`,
+        message: `Created user '${res.username}' (${res.role}) in your cloud master.auth.`,
         elapsedMs,
       });
     }

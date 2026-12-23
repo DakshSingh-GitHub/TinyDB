@@ -55,6 +55,8 @@ ENV NODE_ENV=production \
     TINYDB_HOST=127.0.0.1 \
     TINYDB_PORT=9090 \
     TINYDB_AUTH_DIR=/data/.tinydb \
+    FIREBASE_PROJECT_ID=vlyxir-96a0b \
+    TINYDB_STORAGE_BUCKET=vlyxir-96a0b.firebasestorage.app \
     PORT=8080
 
 EXPOSE 8080

@@ -2,8 +2,13 @@ import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import {
+  downloadUserMasterAuthFromCloud,
+  uploadUserMasterAuthToCloud,
+} from "./cloud-storage";
 
 const MASTER_USERNAME = "tdb";
+const GOOGLE_OWNER_HASH_SENTINEL = "google_oauth_owner";
 const PBKDF2_ITERATIONS = 100_000;
 const SALT_BYTES = 16;
 const DK_BYTES = 32;
@@ -108,7 +113,9 @@ function parseAuthLines(content: string): ParsedAuthEntry[] {
       }
     }
 
-    if (!hash.startsWith("pbkdf2_sha256$")) continue;
+    const isGoogleOwnerLine =
+      username === MASTER_USERNAME && hash === GOOGLE_OWNER_HASH_SENTINEL;
+    if (!hash.startsWith("pbkdf2_sha256$") && !isGoogleOwnerLine) continue;
     entries.push({ username, hash, role, rawLine: line });
   }
   return entries;
@@ -294,4 +301,111 @@ export async function listLocalServerUsers(): Promise<Array<{ username: string; 
     username: e.username,
     role: e.role,
   }));
+}
+
+export async function ensureCloudAccountMasterAuth(uid: string): Promise<string> {
+  const existing = await downloadUserMasterAuthFromCloud(uid);
+  if (existing && parseAuthLines(existing).length > 0) {
+    return existing;
+  }
+  const initial = `${MASTER_USERNAME}:${GOOGLE_OWNER_HASH_SENTINEL}:parent_superuser\n`;
+  await uploadUserMasterAuthToCloud(uid, initial);
+  return initial;
+}
+
+export async function listCloudAccountUsers(
+  uid: string
+): Promise<Array<{ username: string; role: string }>> {
+  const content = await ensureCloudAccountMasterAuth(uid);
+  return parseAuthLines(content).map((e) => ({
+    username: e.username,
+    role: e.role,
+  }));
+}
+
+export async function authenticateCloudAccountUser(params: {
+  uid: string;
+  username: string;
+  password: string;
+}): Promise<
+  | { ok: true; user: string; role: string }
+  | { ok: false; error: string; status: number }
+> {
+  const username = params.username.trim();
+  const password = params.password;
+  if (!username) {
+    return { ok: false, error: "Username cannot be empty.", status: 400 };
+  }
+  if (!password) {
+    return { ok: false, error: "Password cannot be empty.", status: 400 };
+  }
+
+  const content = await ensureCloudAccountMasterAuth(params.uid);
+  const entries = parseAuthLines(content);
+  const match = entries.find((e) => e.username === username);
+  if (!match) {
+    return { ok: false, error: "Invalid username or password.", status: 401 };
+  }
+  if (match.hash === GOOGLE_OWNER_HASH_SENTINEL) {
+    return {
+      ok: false,
+      error: "User 'tdb' is linked to your Google account. Switch to 'tdb' directly without a password.",
+      status: 400,
+    };
+  }
+  if (!verifyPassword(password, match.hash)) {
+    return { ok: false, error: "Invalid username or password.", status: 401 };
+  }
+  return { ok: true, user: match.username, role: match.role };
+}
+
+export async function upsertCloudAccountUser(params: {
+  uid: string;
+  username: string;
+  password: string;
+  role: string;
+}): Promise<
+  | { ok: true; username: string; role: string }
+  | { ok: false; error: string; status: number }
+> {
+  const username = params.username.trim();
+  const password = params.password;
+  const role = params.role.trim().toLowerCase();
+
+  if (!username) {
+    return { ok: false, error: "Username cannot be empty.", status: 400 };
+  }
+  if (/[\s:]/.test(username)) {
+    return { ok: false, error: "Username cannot contain whitespace or ':'.", status: 400 };
+  }
+  if (username === MASTER_USERNAME) {
+    return { ok: false, error: "Cannot overwrite master user 'tdb' here.", status: 400 };
+  }
+  if (!password) {
+    return { ok: false, error: "Password cannot be empty.", status: 400 };
+  }
+  if (!CREATABLE_ROLES.has(role)) {
+    return { ok: false, error: "Role must be admin, editor, or viewer.", status: 400 };
+  }
+
+  const existing = await ensureCloudAccountMasterAuth(params.uid);
+  const entries = parseAuthLines(existing);
+  const hash = hashPassword(password);
+  const newLine = `${username}:${hash}:${role}`;
+
+  let replaced = false;
+  const lines = entries.map((e) => {
+    if (e.username === username) {
+      replaced = true;
+      return newLine;
+    }
+    return e.rawLine;
+  });
+  if (!replaced) {
+    lines.push(newLine);
+  }
+
+  const snapshot = lines.join("\n") + "\n";
+  await uploadUserMasterAuthToCloud(params.uid, snapshot);
+  return { ok: true, username, role };
 }
