@@ -3,8 +3,8 @@
 import React, { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
 import { RefreshCw, Terminal, AlertCircle, CheckCircle2 } from "lucide-react";
-import { ThemeToggleButton } from "./ThemeProvider";
 import { TinyDBLogo } from "./TinyDBLogo";
+import { UserMenu } from "./UserMenu";
 import {
   buildApiHeaders,
   getOrCreateDeviceId,
@@ -312,7 +312,7 @@ export function LoginScreen({ onAuthenticated }: LoginScreenProps) {
             <span className="sm:hidden">Guide</span>
             <span className="hidden sm:inline">Server &amp; Tunnel Guide</span>
           </Link>
-          <ThemeToggleButton />
+          <UserMenu session={null} />
         </div>
       </header>
 

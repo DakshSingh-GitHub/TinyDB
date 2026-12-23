@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import Link from "next/link";
 import {
   ArrowRight,
@@ -8,12 +8,20 @@ import {
   Check,
   Copy,
   Cpu,
-  Database,
   ShieldCheck,
   Terminal,
 } from "lucide-react";
-import { ThemeToggleButton } from "@/components/ThemeProvider";
 import { TinyDBLogo } from "@/components/TinyDBLogo";
+import { UserMenu } from "@/components/UserMenu";
+import {
+  buildApiHeaders,
+  loadSavedSession,
+  loadSavedTarget,
+  parseTargetString,
+  saveSession,
+  type ClientSessionState,
+  type GoogleAccountInfo,
+} from "@/lib/client-api";
 import {
   BentoCapabilitiesGrid,
   ConnectedPipeline,
@@ -67,6 +75,62 @@ const SERVER_CMD = "./tinydb-server --port 9090";
 export default function LandingPage() {
   const [copiedHeroCmd, setCopiedHeroCmd] = useState(false);
   const [copiedNavCmd, setCopiedNavCmd] = useState(false);
+  const [session, setSession] = useState<ClientSessionState | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    const checkSession = async () => {
+      const saved = loadSavedSession();
+      const parsed = saved
+        ? { host: saved.host, port: saved.port }
+        : parseTargetString(loadSavedTarget()) || { host: "127.0.0.1", port: 9090 };
+      try {
+        const res = await fetch("/api/auth/status", {
+          method: "POST",
+          headers: buildApiHeaders({ host: parsed.host, port: parsed.port }),
+          body: JSON.stringify({ host: parsed.host, port: parsed.port }),
+          cache: "no-store",
+        });
+        const data = (await res.json()) as {
+          ok?: boolean;
+          hosted?: boolean;
+          mode?: string;
+          authenticated?: boolean;
+          googleUser?: GoogleAccountInfo;
+        };
+        if (cancelled) return;
+        if (data.ok && data.hosted && data.mode === "google") {
+          if (!data.authenticated || !data.googleUser) {
+            setSession(null);
+          } else {
+            const active: ClientSessionState = saved
+              ? { ...saved, hosted: true, authProvider: "google", googleUser: data.googleUser }
+              : {
+                  sessionId: "",
+                  user: "tdb",
+                  role: "parent_superuser",
+                  host: parsed.host,
+                  port: parsed.port,
+                  activeDb: "",
+                  isTemporary: false,
+                  hosted: true,
+                  authProvider: "google",
+                  googleUser: data.googleUser,
+                };
+            setSession(active);
+          }
+        } else {
+          setSession(saved);
+        }
+      } catch {
+        if (!cancelled) setSession(saved);
+      }
+    };
+    void checkSession();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const copyCommand = async (which: "hero" | "nav") => {
     try {
@@ -169,9 +233,22 @@ export default function LandingPage() {
                 <ArrowRight className="h-3.5 w-3.5" />
               </Link>
 
-              <div className="opacity-75 transition-opacity duration-150 hover:opacity-100">
-                <ThemeToggleButton />
-              </div>
+              <UserMenu
+                session={session}
+                onLogout={
+                  session
+                    ? async () => {
+                        try {
+                          await fetch("/api/auth/logout", { method: "POST" });
+                        } catch {
+                          // Ignore network errors.
+                        }
+                        saveSession(null);
+                        setSession(null);
+                      }
+                    : undefined
+                }
+              />
             </div>
           </header>
         </div>

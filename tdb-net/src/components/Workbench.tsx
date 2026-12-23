@@ -13,8 +13,15 @@ import {
   Plus,
   X,
 } from "lucide-react";
-import { ThemeToggleButton, useTheme } from "./ThemeProvider";
+import { useTheme } from "./ThemeProvider";
 import { TinyDBLogo } from "./TinyDBLogo";
+import { UserMenu } from "./UserMenu";
+import {
+  DEFAULT_USER_SETTINGS,
+  loadUserSettings,
+  SETTINGS_CHANGED_EVENT,
+  type UserSettings,
+} from "@/lib/user-settings";
 import { SchemaExplorer } from "./SchemaExplorer";
 import { SqlEditor } from "./SqlEditor";
 import { ResultsPane, type OutputTab } from "./ResultsPane";
@@ -78,6 +85,20 @@ SELECT 1 AS status;
 export function Workbench({ session, onSessionChange, onLogout }: WorkbenchProps) {
   const router = useRouter();
   const { theme, toggleTheme } = useTheme();
+  const [userSettings, setUserSettings] = useState<UserSettings>(DEFAULT_USER_SETTINGS);
+
+  useEffect(() => {
+    setUserSettings(loadUserSettings());
+    const syncSettings = () => setUserSettings(loadUserSettings());
+    window.addEventListener(SETTINGS_CHANGED_EVENT, syncSettings);
+    window.addEventListener("storage", syncSettings);
+    return () => {
+      window.removeEventListener(SETTINGS_CHANGED_EVENT, syncSettings);
+      window.removeEventListener("storage", syncSettings);
+    };
+  }, []);
+
+  const [showLeaveConfirm, setShowLeaveConfirm] = useState(false);
 
   // Menus & Modals
   const [openMenu, setOpenMenu] = useState<MenuKey>(null);
@@ -1153,13 +1174,22 @@ export function Workbench({ session, onSessionChange, onLogout }: WorkbenchProps
   // Run All statements sequentially via /api/query/batch
   const handleRunAll = useCallback(async () => {
     if (!sql.trim()) return;
+    if (
+      userSettings.confirmDestructiveSql &&
+      (/\bDROP\s+TABLE\b/i.test(sql) ||
+        (/\bDELETE\s+FROM\b/i.test(sql) && !/\bWHERE\b/i.test(sql)))
+    ) {
+      if (!window.confirm("This script contains a destructive SQL statement (DROP TABLE or DELETE without WHERE). Continue?")) {
+        return;
+      }
+    }
     setExecuting(true);
     setStatusNote("Executing script...");
     try {
       const res = await fetch("/api/query/batch", {
         method: "POST",
         headers: buildApiHeaders(session),
-        body: JSON.stringify({ sql, stopOnError: true }),
+        body: JSON.stringify({ sql, stopOnError: userSettings.stopOnError }),
       });
       const data = (await res.json()) as {
         ok?: boolean;
@@ -1312,12 +1342,20 @@ export function Workbench({ session, onSessionChange, onLogout }: WorkbenchProps
           >
             <PanelLeft className="h-4 w-4" style={{ color: "var(--text-primary)" }} />
           </button>
-          <div className="mr-1 flex shrink-0 items-center gap-1.5 px-1 sm:mr-2">
+          <button
+            type="button"
+            onClick={() => {
+              setOpenMenu(null);
+              setShowLeaveConfirm(true);
+            }}
+            className="mr-1 flex shrink-0 cursor-pointer items-center gap-1.5 rounded-[6px] px-1.5 py-1 transition-colors hover:bg-[var(--bg-hover)] sm:mr-2"
+            title="Return to Dashboard"
+          >
             <TinyDBLogo size={18} />
             <span className="hidden text-[12.5px] font-semibold tracking-tight sm:inline">
               Tdb Net
             </span>
-          </div>
+          </button>
 
           {/* File Menu */}
           <div className="relative">
@@ -1700,35 +1738,9 @@ export function Workbench({ session, onSessionChange, onLogout }: WorkbenchProps
           </div>
         </div>
 
-        {/* Right: Single Connection Pill + Theme Segmented Toggle */}
+        {/* Right: User Account Dropdown */}
         <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
-          <button
-            type="button"
-            onClick={() => setActiveModal("connInfo")}
-            className="inline-flex h-[26px] items-center gap-1.5 rounded-[6px] px-2 font-mono text-[11px] transition-colors hover:bg-[var(--bg-hover)] sm:px-2.5"
-            style={{
-              backgroundColor: "var(--bg-surface)",
-              border: "1px solid var(--border)",
-              color: "var(--text-secondary)",
-            }}
-            title="Inspect connection target and latency"
-          >
-            <span
-              className="h-2 w-2 shrink-0 rounded-full"
-              style={{
-                backgroundColor:
-                  connStatus === "CONNECTED" ? "var(--status-ok)" : "var(--status-err)",
-              }}
-            />
-            <span className="max-w-[72px] truncate md:hidden">
-              {session.dbUser || session.user}
-            </span>
-            <span className="hidden md:inline">
-              {session.dbUser ? `${session.dbUser} (${session.dbRole})` : session.user}@
-              {session.host}:{session.port}
-            </span>
-          </button>
-          <ThemeToggleButton />
+          <UserMenu session={session} onLogout={onLogout} />
         </div>
       </header>
 
@@ -2006,6 +2018,10 @@ export function Workbench({ session, onSessionChange, onLogout }: WorkbenchProps
               onRunSelected={(sel) => void executeSingleSql(sel)}
               textareaRef={textareaRef}
               schema={schema}
+              autocompleteEnabled={userSettings.autocompleteEnabled}
+              fontSize={userSettings.editorFontSize}
+              tabSize={userSettings.tabSize}
+              showLineNumbers={userSettings.showLineNumbers}
             />
           </div>
 
@@ -2152,6 +2168,66 @@ export function Workbench({ session, onSessionChange, onLogout }: WorkbenchProps
       )}
 
       {/* Modal: Open Database */}
+      {showLeaveConfirm && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4"
+          style={{ backgroundColor: "rgba(0, 0, 0, 0.5)" }}
+          onClick={() => setShowLeaveConfirm(false)}
+        >
+          <div
+            className="tdb-panel w-full max-w-[380px] overflow-hidden shadow-lg"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div
+              className="flex items-center justify-between px-4 py-2.5"
+              style={{
+                backgroundColor: "var(--bg-subtle)",
+                borderBottom: "1px solid var(--border)",
+              }}
+            >
+              <span className="text-[12.5px] font-semibold">Go back to Dashboard?</span>
+              <button
+                type="button"
+                onClick={() => setShowLeaveConfirm(false)}
+                className="tdb-btn tdb-btn-ghost h-[22px] w-[22px] p-0"
+                aria-label="Close"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+            <div className="space-y-4 p-4">
+              <p className="m-0 text-[12.5px] leading-relaxed" style={{ color: "var(--text-secondary)" }}>
+                Are you sure you want to leave{" "}
+                <code className="font-mono font-semibold" style={{ color: "var(--text-primary)" }}>
+                  {basenameOfPath(session.activeDb)}
+                </code>{" "}
+                and return to the dashboard?
+              </p>
+              <div className="flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setShowLeaveConfirm(false)}
+                  className="tdb-btn h-[28px] px-3"
+                >
+                  Stay on DB
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowLeaveConfirm(false);
+                    onSessionChange({ ...session, activeDb: "", isTemporary: false });
+                    router.push("/dashboard");
+                  }}
+                  className="tdb-btn tdb-btn-primary h-[28px] px-3.5"
+                >
+                  Yes, Go Back
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
       {activeModal === "openDb" && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center p-4"

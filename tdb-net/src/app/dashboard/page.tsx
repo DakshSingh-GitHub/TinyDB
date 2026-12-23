@@ -1,13 +1,13 @@
 "use client";
 
 import React, { useEffect, useState } from "react";
+import { useRouter } from "next/navigation";
 import { LoginScreen } from "@/components/LoginScreen";
 import { FolderDbPicker } from "@/components/FolderDbPicker";
-import { Workbench } from "@/components/Workbench";
-import { ThemeToggleButton } from "@/components/ThemeProvider";
 import { TinyDBLogo } from "@/components/TinyDBLogo";
 import {
   buildApiHeaders,
+  buildDbWorkbenchRoute,
   loadSavedSession,
   loadSavedTarget,
   parseTargetString,
@@ -16,9 +16,9 @@ import {
   type GoogleAccountInfo,
 } from "@/lib/client-api";
 import { signOutFirebaseClient } from "@/lib/firebase-client";
-import { LogOut } from "lucide-react";
 
 export default function DashboardPage() {
+  const router = useRouter();
   const [hydrated, setHydrated] = useState(false);
   const [session, setSession] = useState<ClientSessionState | null>(null);
 
@@ -177,50 +177,15 @@ export default function DashboardPage() {
     return <LoginScreen onAuthenticated={handleAuthenticated} />;
   }
 
-  if (!session.activeDb) {
-    return (
-      <div className="flex h-full flex-col" style={{ backgroundColor: "var(--bg-frame)" }}>
-        <header
-          className="flex h-9 shrink-0 items-center justify-between px-3"
-          style={{
-            backgroundColor: "var(--bg-menubar)",
-            borderBottom: "1px solid var(--border)",
-          }}
-        >
-          <div className="flex items-center gap-2">
-            <TinyDBLogo size={18} />
-            <span className="text-[12.5px] font-semibold">Tdb Net</span>
-            <span className="font-mono text-[11px]" style={{ color: "var(--text-muted)" }}>
-              {session.googleUser?.email
-                ? `${session.user} (${session.googleUser.email})`
-                : `${session.user}@${session.host}:${session.port}`}
-            </span>
-          </div>
-          <div className="flex items-center gap-2">
-            <ThemeToggleButton />
-            <button type="button" onClick={() => void handleLogout()} className="tdb-btn">
-              <LogOut className="h-3.5 w-3.5" />
-              Logout
-            </button>
-          </div>
-        </header>
-        <div className="min-h-0 flex-1 overflow-auto">
-          <FolderDbPicker
-            session={session}
-            onOpened={(activePath, isTemporary) => {
-              handleSessionUpdate({ ...session, activeDb: activePath, isTemporary });
-            }}
-          />
-        </div>
-      </div>
-    );
-  }
-
   return (
-    <Workbench
+    <FolderDbPicker
       session={session}
-      onSessionChange={handleSessionUpdate}
       onLogout={() => void handleLogout()}
+      onOpened={(activePath, isTemporary) => {
+        const next: ClientSessionState = { ...session, activeDb: activePath, isTemporary };
+        handleSessionUpdate(next);
+        router.push(buildDbWorkbenchRoute(next, activePath));
+      }}
     />
   );
 }

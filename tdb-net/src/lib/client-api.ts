@@ -247,3 +247,17 @@ export function basenameOfPath(fullPath: string): string {
   const idx = normalized.lastIndexOf("/");
   return idx >= 0 ? normalized.slice(idx + 1) : normalized;
 }
+
+export function dbSlugFromPath(fullPath: string): string {
+  const base = basenameOfPath(fullPath);
+  return base.replace(/\.db$/i, "");
+}
+
+export function buildDbWorkbenchRoute(
+  session: Pick<ClientSessionState, "user" | "googleUser">,
+  activePath: string
+): string {
+  const userId = session.googleUser?.uid || session.user || "local";
+  const dbSlug = dbSlugFromPath(activePath);
+  return `/dashboard/${encodeURIComponent(userId)}/${encodeURIComponent(dbSlug)}`;
+}

@@ -16,6 +16,10 @@ interface SqlEditorProps {
   onRunSelected: (selectedText: string) => void;
   textareaRef: React.RefObject<HTMLTextAreaElement | null>;
   schema?: SchemaInfo | null;
+  autocompleteEnabled?: boolean;
+  fontSize?: number;
+  tabSize?: number;
+  showLineNumbers?: boolean;
 }
 
 interface CompletionItem {
@@ -175,6 +179,10 @@ export function SqlEditor({
   onRunSelected,
   textareaRef,
   schema,
+  autocompleteEnabled = true,
+  fontSize = 12.5,
+  tabSize = 2,
+  showLineNumbers = true,
 }: SqlEditorProps) {
   const gutterRef = useRef<HTMLDivElement>(null);
   const highlightRef = useRef<HTMLPreElement>(null);
@@ -195,8 +203,14 @@ export function SqlEditor({
 
   const tokens = useMemo(() => tokenizeSql(value), [value]);
 
+  const lineHeightPx = fontSize * 1.55;
+
   const updateCompletionForCursor = useCallback(
     (nextValue: string, cursor: number, forceOpen = false) => {
+      if (!autocompleteEnabled) {
+        setCompletion(null);
+        return;
+      }
       const result = computeCompletions(nextValue, cursor, schema, forceOpen);
       if (!result) {
         setCompletion(null);
@@ -209,9 +223,8 @@ export function SqlEditor({
       const lineIdx = lines.length - 1;
       const colIdx = lines[lineIdx].length;
 
-      // 12.5px * 1.55 = 19.375px line height; ~7.5px char width for monospace 12.5px
-      const lineHeight = 19.375;
-      const charWidth = 7.52;
+      const lineHeight = lineHeightPx;
+      const charWidth = fontSize * 0.602;
       const rawTop = 8 + (lineIdx + 1) * lineHeight - (ta?.scrollTop ?? 0);
       const rawLeft = 12 + colIdx * charWidth - (ta?.scrollLeft ?? 0);
 
@@ -225,8 +238,14 @@ export function SqlEditor({
         left: Math.max(8, Math.min(rawLeft, Math.max(8, maxWidth))),
       });
     },
-    [schema, textareaRef]
+    [autocompleteEnabled, fontSize, lineHeightPx, schema, textareaRef]
   );
+
+  useEffect(() => {
+    if (!autocompleteEnabled) {
+      setCompletion(null);
+    }
+  }, [autocompleteEnabled]);
 
   const acceptCompletion = useCallback(
     (item: CompletionItem) => {
@@ -338,16 +357,17 @@ export function SqlEditor({
       }
     }
 
-    // Tab inserts 2 spaces when autocomplete is closed
+    // Tab inserts configured spaces when autocomplete is closed
     if (e.key === "Tab") {
       e.preventDefault();
       const el = e.currentTarget;
       const start = el.selectionStart;
       const end = el.selectionEnd;
-      const next = value.slice(0, start) + "  " + value.slice(end);
+      const indent = " ".repeat(tabSize);
+      const next = value.slice(0, start) + indent + value.slice(end);
       onChange(next);
       requestAnimationFrame(() => {
-        el.selectionStart = el.selectionEnd = start + 2;
+        el.selectionStart = el.selectionEnd = start + indent.length;
       });
     }
   };
@@ -358,28 +378,31 @@ export function SqlEditor({
       style={{ backgroundColor: "var(--bg-surface)" }}
     >
       {/* Line Number Gutter */}
-      <div
-        ref={gutterRef}
-        aria-hidden="true"
-        className="w-11 shrink-0 select-none overflow-hidden py-2 pr-2.5 text-right font-mono text-[12px] leading-[1.55]"
-        style={{
-          backgroundColor: "var(--bg-subtle)",
-          borderRight: "1px solid var(--border)",
-          color: "var(--text-muted)",
-        }}
-      >
-        {Array.from({ length: lineCount }, (_, idx) => (
-          <div
-            key={idx}
-            style={{
-              color: idx === activeLine ? "var(--text-primary)" : "var(--text-muted)",
-              fontWeight: idx === activeLine ? 600 : 400,
-            }}
-          >
-            {idx + 1}
-          </div>
-        ))}
-      </div>
+      {showLineNumbers && (
+        <div
+          ref={gutterRef}
+          aria-hidden="true"
+          className="w-11 shrink-0 select-none overflow-hidden py-2 pr-2.5 text-right font-mono leading-[1.55]"
+          style={{
+            fontSize: `${fontSize}px`,
+            backgroundColor: "var(--bg-subtle)",
+            borderRight: "1px solid var(--border)",
+            color: "var(--text-muted)",
+          }}
+        >
+          {Array.from({ length: lineCount }, (_, idx) => (
+            <div
+              key={idx}
+              style={{
+                color: idx === activeLine ? "var(--text-primary)" : "var(--text-muted)",
+                fontWeight: idx === activeLine ? 600 : 400,
+              }}
+            >
+              {idx + 1}
+            </div>
+          ))}
+        </div>
+      )}
 
       {/* Synchronized Highlight + Input + Autocomplete Stack */}
       <div ref={containerRef} className="relative h-full min-h-0 flex-1 overflow-hidden">
@@ -388,8 +411,8 @@ export function SqlEditor({
           aria-hidden="true"
           className="pointer-events-none absolute left-0 right-0"
           style={{
-            top: `${8 + activeLine * 19.375 - scrollTop}px`,
-            height: "19.375px",
+            top: `${8 + activeLine * lineHeightPx - scrollTop}px`,
+            height: `${lineHeightPx}px`,
             backgroundColor: "var(--bg-subtle)",
           }}
         />
@@ -398,8 +421,8 @@ export function SqlEditor({
         <pre
           ref={highlightRef}
           aria-hidden="true"
-          className="pointer-events-none relative z-[1] m-0 h-full w-full overflow-hidden whitespace-pre px-3 py-2 font-mono text-[12.5px] leading-[1.55]"
-          style={{ tabSize: 2 }}
+          className="pointer-events-none relative z-[1] m-0 h-full w-full overflow-hidden whitespace-pre px-3 py-2 font-mono leading-[1.55]"
+          style={{ tabSize, fontSize: `${fontSize}px` }}
         >
           {tokens.map((tok, idx) => (
             <span key={idx} style={TOKEN_STYLE[tok.kind]}>
@@ -433,10 +456,11 @@ export function SqlEditor({
           autoCapitalize="off"
           autoCorrect="off"
           placeholder="-- Write SQL statements here. Press Cmd/Ctrl+Enter to execute."
-          className="absolute inset-0 z-[2] h-full w-full resize-none overflow-auto border-0 bg-transparent px-3 py-2 font-mono text-[12.5px] leading-[1.55] text-transparent outline-none"
+          className="absolute inset-0 z-[2] h-full w-full resize-none overflow-auto border-0 bg-transparent px-3 py-2 font-mono leading-[1.55] text-transparent outline-none"
           style={{
             caretColor: "var(--text-primary)",
-            tabSize: 2,
+            tabSize,
+            fontSize: `${fontSize}px`,
           }}
         />
 

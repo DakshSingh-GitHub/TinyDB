@@ -252,6 +252,23 @@ export async function uploadUserDbToCloud(uid: string, localDbPath: string): Pro
   }
 }
 
+export async function deleteUserDbFromCloudAndLocal(
+  uid: string,
+  rawDbPath: string
+): Promise<{ fileName: string; localPath: string }> {
+  const { fileName, localPath } = resolveScopedUserDbPath(uid, rawDbPath);
+  await fs.unlink(localPath).catch(() => {});
+  await fs.unlink(`${localPath}.wal`).catch(() => {});
+  try {
+    const bucket = getAdminBucket();
+    const cf = bucket.file(getUserCloudDbKey(uid, fileName));
+    await cf.delete({ ignoreNotFound: true });
+  } catch (err) {
+    console.warn(`[cloud-storage] deleteUserDbFromCloudAndLocal(${fileName}) failed:`, err);
+  }
+  return { fileName, localPath };
+}
+
 declare global {
   // eslint-disable-next-line no-var
   var __tdbNetCloudSyncTimers: Map<string, ReturnType<typeof setTimeout>> | undefined;
