@@ -6,6 +6,7 @@
 #include <array>
 #include <cctype>
 #include <cstring>
+#include <unordered_set>
 
 #include "tinydb/common/serializer.hpp"
 #include "tinydb/storage/slotted_page.hpp"
@@ -240,6 +241,20 @@ Result<void> Catalog::reload()
         return make_error(ErrorCode::CorruptPage, "Unsupported TinyDB file format version");
     }
 
+    constexpr uint32_t kMaxCatalogBytes = 64U * 1024U * 1024U;
+    if (*total_len > kMaxCatalogBytes) {
+        return make_error(ErrorCode::CorruptPage,
+                          "Catalog payload size exceeds safety limit");
+    }
+    if (auto* dm = buffer_pool_->disk_manager(); dm != nullptr) {
+        const uint64_t max_file_bytes =
+            static_cast<uint64_t>(std::max<PageID>(dm->num_pages(), 1)) * PAGE_SIZE;
+        if (*total_len > max_file_bytes) {
+            return make_error(ErrorCode::CorruptPage,
+                              "Catalog payload size exceeds database file size");
+        }
+    }
+
     std::vector<std::byte> payload;
     payload.reserve(*total_len);
 
@@ -250,10 +265,16 @@ Result<void> Catalog::reload()
     g0->drop();
 
     PageID cur_overflow = *next_pid;
+    std::unordered_set<PageID> visited_overflow;
+    visited_overflow.insert(CATALOG_PAGE_ID);
     while (payload.size() < *total_len) {
         if (cur_overflow == INVALID_PAGE_ID) {
             return make_error(ErrorCode::CorruptPage,
                               "Truncated catalog overflow page chain");
+        }
+        if (!visited_overflow.insert(cur_overflow).second) {
+            return make_error(ErrorCode::CorruptPage,
+                              "Cycle detected in catalog overflow page chain");
         }
         auto og = buffer_pool_->fetch_page_read(cur_overflow);
         if (!og) {

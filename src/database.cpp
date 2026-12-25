@@ -12,12 +12,38 @@ namespace tinydb {
 
 Session::~Session()
 {
-    if (active_txn_ != nullptr && db_ != nullptr && !db_->crashed_ &&
-        db_->txn_manager_ != nullptr) {
+    if (active_txn_ != nullptr && db_ != nullptr &&
+        (db_alive_ == nullptr || db_alive_->load(std::memory_order_acquire)) &&
+        !db_->crashed_ && db_->txn_manager_ != nullptr) {
         std::lock_guard<std::mutex> lock(db_->mutex_);
         (void)db_->txn_manager_->abort(*active_txn_);
         active_txn_ = nullptr;
     }
+}
+
+void Session::set_principal(AuthPrincipal principal)
+{
+    if (db_ != nullptr && (db_alive_ == nullptr || db_alive_->load(std::memory_order_acquire))) {
+        std::lock_guard<std::mutex> lock(db_->mutex_);
+        principal_ = std::move(principal);
+    } else {
+        principal_ = std::move(principal);
+    }
+}
+
+bool Session::in_transaction() const noexcept
+{
+    if (db_ != nullptr && (db_alive_ == nullptr || db_alive_->load(std::memory_order_acquire))) {
+        std::lock_guard<std::mutex> lock(db_->mutex_);
+        return active_txn_ != nullptr;
+    }
+    return active_txn_ != nullptr;
+}
+
+bool Database::in_transaction() const noexcept
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    return active_txn_ != nullptr;
 }
 
 Result<void> Session::authenticate(std::string_view username, std::string_view password)
@@ -47,6 +73,9 @@ Result<void> Session::checkpoint()
 
 Database::~Database()
 {
+    if (alive_) {
+        alive_->store(false, std::memory_order_release);
+    }
     if (txn_manager_ != nullptr) {
         txn_manager_->mvcc_manager().stop_vacuum_worker();
     }
@@ -118,7 +147,7 @@ Result<std::unique_ptr<Database>> Database::open(const std::filesystem::path& db
 
 std::unique_ptr<Session> Database::create_session()
 {
-    return std::unique_ptr<Session>(new Session(this));
+    return std::unique_ptr<Session>(new Session(this, alive_));
 }
 
 void Database::start_vacuum_worker(std::chrono::milliseconds interval)
@@ -128,7 +157,10 @@ void Database::start_vacuum_worker(std::chrono::milliseconds interval)
     }
     txn_manager_->mvcc_manager().start_vacuum_worker(
         [this]() {
-            (void)query_engine_->execute_statement(query::VacuumStmt{}, nullptr);
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (query_engine_ != nullptr) {
+                (void)query_engine_->execute_statement(query::VacuumStmt{}, nullptr);
+            }
         },
         interval);
 }
@@ -154,11 +186,15 @@ Result<QueryResult> Database::execute_on_session(Session& session, std::string_v
         return empty;
     }
 
-    QueryResult last_result{};
+    // Authorize all statements in the batch upfront before executing any.
     for (const auto& stmt : *stmts) {
         if (auto auth_res = auth::authorize_statement(session.principal(), stmt); !auth_res) {
             return std::unexpected(auth_res.error());
         }
+    }
+
+    QueryResult last_result{};
+    for (const auto& stmt : *stmts) {
 
         if (const auto* begin_stmt = std::get_if<query::BeginStmt>(&stmt)) {
             if (session.active_txn_ != nullptr) {
@@ -180,6 +216,8 @@ Result<QueryResult> Database::execute_on_session(Session& session, std::string_v
             session.isolation_level_ = set_iso->isolation_level;
             if (session.active_txn_ != nullptr) {
                 session.active_txn_->isolation_level = set_iso->isolation_level;
+                txn_manager_->mvcc_manager().update_isolation(session.active_txn_->txn_id,
+                                                              set_iso->isolation_level);
             }
             last_result = QueryResult{};
             last_result.message = "Isolation level updated";
@@ -190,9 +228,13 @@ Result<QueryResult> Database::execute_on_session(Session& session, std::string_v
             if (session.active_txn_ == nullptr) {
                 return make_error(ErrorCode::InvalidArgument, "No active transaction to COMMIT");
             }
+            const bool need_reload_on_abort = session.active_txn_->touched_catalog;
             auto res = txn_manager_->commit(*session.active_txn_);
             session.active_txn_ = nullptr;
             if (!res) {
+                if (need_reload_on_abort) {
+                    (void)catalog_->reload();
+                }
                 return std::unexpected(res.error());
             }
             last_result = QueryResult{};
@@ -252,9 +294,15 @@ Result<QueryResult> Database::execute_on_session(Session& session, std::string_v
                 return make_error(ErrorCode::InvalidArgument,
                                   "ROLLBACK TO SAVEPOINT requires an active transaction");
             }
+            const bool need_reload = session.active_txn_->touched_catalog;
             if (auto res = txn_manager_->rollback_to_savepoint(*session.active_txn_, rb_to->name);
                 !res) {
                 return std::unexpected(res.error());
+            }
+            if (need_reload) {
+                if (auto reload_res = catalog_->reload(); !reload_res) {
+                    return std::unexpected(reload_res.error());
+                }
             }
             last_result = QueryResult{};
             last_result.message = "Rolled back to savepoint '" + rb_to->name + "'";
@@ -267,10 +315,10 @@ Result<QueryResult> Database::execute_on_session(Session& session, std::string_v
                                   "PREPARE TRANSACTION requires an active transaction");
             }
             auto res = txn_manager_->prepare(*session.active_txn_, prep->gid);
-            session.active_txn_ = nullptr;
             if (!res) {
                 return std::unexpected(res.error());
             }
+            session.active_txn_ = nullptr;
             last_result = QueryResult{};
             last_result.message = "Transaction prepared: " + prep->gid;
             continue;
@@ -527,6 +575,11 @@ Result<void> Database::authenticate_session(Session& session, std::string_view u
         return std::unexpected(res.error());
     }
     if (res->rows.empty()) {
+        // Constant-time mitigation for DB username enumeration.
+        static constexpr std::string_view kDummyHash =
+            "pbkdf2_sha256$100000$000102030405060708090a0b0c0d0e0f$"
+            "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
+        (void)crypto::verify_password(password, kDummyHash);
         return make_error(ErrorCode::PermissionDenied, "Invalid username or password");
     }
 

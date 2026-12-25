@@ -107,11 +107,27 @@ void LockManager::rehash_locked(std::size_t new_bucket_count)
 bool LockManager::can_grant_locked(const LockRequestQueue& queue, LockMode mode,
                                    TxnID requester) const noexcept
 {
+    bool requester_is_holder = false;
+    for (const auto& req : queue.requests) {
+        if (req.txn_id == requester && req.granted) {
+            requester_is_holder = true;
+            break;
+        }
+    }
     for (const auto& req : queue.requests) {
         if (req.txn_id == requester) {
+            // Only earlier ungranted waiters block new requests (FIFO fairness).
+            if (!requester_is_holder) {
+                break;
+            }
             continue;
         }
         if (req.granted && !is_compatible(req.mode, mode)) {
+            return false;
+        }
+        // Prevent writer starvation: a new request cannot jump ahead of an
+        // incompatible queued waiter (upgrades are exempt to avoid upgrade deadlock).
+        if (!requester_is_holder && !req.granted && !is_compatible(req.mode, mode)) {
             return false;
         }
     }
@@ -196,11 +212,12 @@ Result<void> LockManager::lock(TxnID txn_id, const LockResource& resource, LockM
             }
         };
 
+        const auto deadline = std::chrono::steady_clock::now() + timeout;
         while (!can_grant_locked(queue, target_mode, txn_id)) {
             update_wait_edges();
             if (auto victim = detect_deadlock_victim_locked(txn_id)) {
-                waits_for_.erase(txn_id);
                 if (*victim == txn_id) {
+                    waits_for_.erase(txn_id);
                     queue.upgrading = false;
                     queue.cv.notify_all();
                     return make_error(ErrorCode::Deadlock, "Deadlock detected during lock upgrade");
@@ -219,7 +236,7 @@ Result<void> LockManager::lock(TxnID txn_id, const LockResource& resource, LockM
                 queue.cv.notify_all();
                 return make_error(ErrorCode::Deadlock, "Transaction aborted as deadlock victim");
             }
-            if (queue.cv.wait_for(lk, timeout) == std::cv_status::timeout) {
+            if (queue.cv.wait_until(lk, deadline) == std::cv_status::timeout) {
                 if (!can_grant_locked(queue, target_mode, txn_id)) {
                     waits_for_.erase(txn_id);
                     queue.upgrading = false;
@@ -250,6 +267,7 @@ Result<void> LockManager::lock(TxnID txn_id, const LockResource& resource, LockM
         }
     };
 
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
     while (!can_grant_locked(queue, mode, txn_id)) {
         update_wait_edges();
         if (auto victim = detect_deadlock_victim_locked(txn_id)) {
@@ -272,7 +290,7 @@ Result<void> LockManager::lock(TxnID txn_id, const LockResource& resource, LockM
             erase_queue_if_empty_locked(resource);
             return make_error(ErrorCode::Deadlock, "Transaction aborted as deadlock victim");
         }
-        if (queue.cv.wait_for(lk, timeout) == std::cv_status::timeout) {
+        if (queue.cv.wait_until(lk, deadline) == std::cv_status::timeout) {
             if (!can_grant_locked(queue, mode, txn_id)) {
                 waits_for_.erase(txn_id);
                 queue.requests.erase(req_it);

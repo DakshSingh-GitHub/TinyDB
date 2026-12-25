@@ -46,11 +46,19 @@ TransactionManager::TransactionManager(storage::BufferPool* buffer_pool, WALMana
 
 Result<Transaction*> TransactionManager::begin(IsolationLevel iso)
 {
-    const TxnID tid = next_txn_id_.fetch_add(1, std::memory_order_relaxed);
     auto txn = std::make_unique<Transaction>();
-    txn->txn_id = tid;
     txn->state = TxnState::ACTIVE;
     txn->isolation_level = iso;
+
+    TxnID tid = INVALID_TXN_ID;
+    {
+        std::lock_guard lock(mutex_);
+        tid = next_txn_id_.fetch_add(1, std::memory_order_acq_rel);
+        txn->txn_id = tid;
+        mvcc_manager_.register_txn(tid, iso);
+        txn->snapshot = mvcc_manager_.take_snapshot(
+            tid, next_txn_id_.load(std::memory_order_acquire));
+    }
 
     LogRecord rec{};
     rec.txn_id = tid;
@@ -59,12 +67,10 @@ Result<Transaction*> TransactionManager::begin(IsolationLevel iso)
 
     auto lsn = wal_manager_->append_record(rec);
     if (!lsn) {
+        mvcc_manager_.mark_aborted(tid);
         return std::unexpected(lsn.error());
     }
     txn->last_lsn = *lsn;
-
-    mvcc_manager_.register_txn(tid, iso);
-    txn->snapshot = mvcc_manager_.take_snapshot(tid, next_txn_id_.load(std::memory_order_acquire));
 
     Transaction* raw = txn.get();
     {
@@ -220,8 +226,8 @@ Result<void> TransactionManager::commit(Transaction& txn)
         return make_error(ErrorCode::TxAborted, "Cannot commit non-active transaction");
     }
 
-    if (auto ssi_res = mvcc_manager_.mark_committed(txn.txn_id); !ssi_res) {
-        // SSI dangerous structure detected: abort and return SerializationFailure.
+    // Validate SSI before writing WAL COMMIT, without exposing COMMITTED prematurely.
+    if (auto ssi_res = mvcc_manager_.check_ssi_commit(txn.txn_id); !ssi_res) {
         (void)abort(txn);
         return ssi_res;
     }
@@ -233,13 +239,20 @@ Result<void> TransactionManager::commit(Transaction& txn)
 
     auto commit_lsn = wal_manager_->append_record(rec);
     if (!commit_lsn) {
+        (void)abort(txn);
         return std::unexpected(commit_lsn.error());
     }
     txn.last_lsn = *commit_lsn;
 
-    // Force WAL up to commit LSN for Durability.
+    // Force WAL up to commit LSN for Durability BEFORE making commit visible in MVCC.
     if (auto res = wal_manager_->flush_to(*commit_lsn); !res) {
+        (void)abort(txn);
         return res;
+    }
+
+    if (auto ssi_res = mvcc_manager_.mark_committed(txn.txn_id); !ssi_res) {
+        (void)abort(txn);
+        return ssi_res;
     }
 
     txn.state = TxnState::COMMITTED;
@@ -485,7 +498,7 @@ Result<void> TransactionManager::commit_prepared(std::string_view gid)
         prepared_txns_.erase(it);
     }
 
-    if (auto ssi_res = mvcc_manager_.mark_committed(txn->txn_id); !ssi_res) {
+    if (auto ssi_res = mvcc_manager_.check_ssi_commit(txn->txn_id); !ssi_res) {
         (void)abort(*txn);
         return ssi_res;
     }
@@ -497,12 +510,19 @@ Result<void> TransactionManager::commit_prepared(std::string_view gid)
 
     auto commit_lsn = wal_manager_->append_record(rec);
     if (!commit_lsn) {
+        (void)abort(*txn);
         return std::unexpected(commit_lsn.error());
     }
     txn->last_lsn = *commit_lsn;
 
     if (auto res = wal_manager_->flush_to(*commit_lsn); !res) {
+        (void)abort(*txn);
         return res;
+    }
+
+    if (auto ssi_res = mvcc_manager_.mark_committed(txn->txn_id); !ssi_res) {
+        (void)abort(*txn);
+        return ssi_res;
     }
 
     txn->state = TxnState::COMMITTED;
@@ -603,6 +623,12 @@ Result<void> TransactionManager::apply_redo_record(const LogRecord& rec)
     }
 
     storage::SlottedPage page(guard->data());
+    // If replaying onto a newly allocated zeroed page that never reached disk,
+    // initialize its slotted-page header so page_id, flags, and links are valid.
+    if (page.free_space_offset() == 0 && page.slot_count() == 0 &&
+        page.page_id() == 0 && rec.page_id != 0) {
+        page.init(rec.page_id, storage::PAGE_FLAG_HEAP);
+    }
     switch (rec.type) {
     case LogRecordType::INSERT:
     case LogRecordType::UPDATE:
@@ -720,6 +746,7 @@ Result<RecoveryStats> TransactionManager::recover()
             if (!prepared_txns_.empty()) {
                 for (auto pit = prepared_txns_.begin(); pit != prepared_txns_.end(); ++pit) {
                     if (pit->second->txn_id == rec.txn_id) {
+                        (void)mvcc_manager_.mark_committed(rec.txn_id);
                         prepared_txns_.erase(pit);
                         break;
                     }
@@ -732,6 +759,7 @@ Result<RecoveryStats> TransactionManager::recover()
             if (!prepared_txns_.empty()) {
                 for (auto pit = prepared_txns_.begin(); pit != prepared_txns_.end(); ++pit) {
                     if (pit->second->txn_id == rec.txn_id) {
+                        mvcc_manager_.mark_aborted(rec.txn_id);
                         prepared_txns_.erase(pit);
                         break;
                     }
@@ -740,8 +768,8 @@ Result<RecoveryStats> TransactionManager::recover()
             ++stats.aborted_txns;
             break;
         case LogRecordType::CHECKPOINT:
-            // Checkpoint flushed all dirty pages prior to writing CHECKPOINT.
-            dirty_page_table.clear();
+            // Do not blindly clear dirty_page_table on a fuzzy checkpoint; Redo
+            // skips already-flushed pages via page_lsn >= rec.lsn.
             break;
         }
     }
@@ -822,6 +850,14 @@ Result<RecoveryStats> TransactionManager::recover()
         }
         std::reverse(reversed_ops.begin(), reversed_ops.end());
         ptxn->write_set = std::move(reversed_ops);
+        // Re-acquire exclusive tuple locks for surviving in-doubt 2PC transactions
+        // so concurrent transactions cannot overwrite their uncommitted writes.
+        for (const auto& op : ptxn->write_set) {
+            if (op.page_id != INVALID_PAGE_ID && op.slot_id != FULL_PAGE_SLOT) {
+                (void)lock_manager_.lock(
+                    ptxn->txn_id, LockResource::tuple(RID{op.page_id, op.slot_id}), LockMode::X);
+            }
+        }
     }
 
     // ---- Phase 2: Redo ----

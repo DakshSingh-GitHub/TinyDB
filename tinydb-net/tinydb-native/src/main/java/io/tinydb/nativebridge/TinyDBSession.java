@@ -27,8 +27,15 @@ public final class TinyDBSession implements AutoCloseable {
         this.sessionHandle = Objects.requireNonNull(sessionHandle, "sessionHandle must not be null");
     }
 
+    private static void requireNoNul(String value, String fieldName) {
+        if (value.indexOf('\0') >= 0) {
+            throw new IllegalArgumentException(fieldName + " must not contain NUL characters");
+        }
+    }
+
     public QueryResponse execute(String sql) {
         Objects.requireNonNull(sql, "sql must not be null");
+        requireNoNul(sql, "sql");
         ensureOpenFastPath();
 
         lock.lock();

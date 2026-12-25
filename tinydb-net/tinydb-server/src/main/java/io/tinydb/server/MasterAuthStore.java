@@ -6,6 +6,7 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.PosixFilePermission;
 import java.security.GeneralSecurityException;
@@ -106,12 +107,7 @@ final class MasterAuthStore {
                 updated.add(newEntry);
             }
             String payload = String.join("\n", updated) + "\n";
-            Files.writeString(authFile, payload, StandardCharsets.UTF_8,
-                    StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE);
-            setPosixPermissionsQuietly(authFile, EnumSet.of(
-                    PosixFilePermission.OWNER_READ,
-                    PosixFilePermission.OWNER_WRITE
-            ));
+            writeAuthFileAtomically(authFile, payload);
             return AuthResult.success(normRole.get());
         } catch (IOException | GeneralSecurityException e) {
             return AuthResult.failure("Failed to update master.auth: " + e.getMessage());
@@ -201,14 +197,17 @@ final class MasterAuthStore {
                 }
                 return AuthResult.failure("Master auth file is empty");
             }
+            // Constant-time mitigation against username enumeration.
+            verifyPassword(password,
+                    "pbkdf2_sha256$100000$000102030405060708090a0b0c0d0e0f$"
+                            + "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f");
             return AuthResult.failure("Invalid username or password");
         } catch (IOException | GeneralSecurityException e) {
             return AuthResult.failure("Failed to verify credentials: " + e.getMessage());
         }
     }
 
-    private static void initializeMasterUser(Path authFile, String password)
-            throws IOException, GeneralSecurityException {
+    private static void writeAuthFileAtomically(Path authFile, String content) throws IOException {
         Path dir = authFile.getParent();
         if (dir != null) {
             Files.createDirectories(dir);
@@ -218,15 +217,34 @@ final class MasterAuthStore {
                     PosixFilePermission.OWNER_EXECUTE
             ));
         }
+        Path tmp = Files.createTempFile(dir != null ? dir : Path.of("."), "master.auth.", ".tmp");
+        try {
+            setPosixPermissionsQuietly(tmp, EnumSet.of(
+                    PosixFilePermission.OWNER_READ,
+                    PosixFilePermission.OWNER_WRITE
+            ));
+            Files.writeString(tmp, content, StandardCharsets.UTF_8,
+                    StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE);
+            try {
+                Files.move(tmp, authFile, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            } catch (IOException e) {
+                Files.move(tmp, authFile, StandardCopyOption.REPLACE_EXISTING);
+            }
+            setPosixPermissionsQuietly(authFile, EnumSet.of(
+                    PosixFilePermission.OWNER_READ,
+                    PosixFilePermission.OWNER_WRITE
+            ));
+        } catch (IOException e) {
+            Files.deleteIfExists(tmp);
+            throw e;
+        }
+    }
 
+    private static void initializeMasterUser(Path authFile, String password)
+            throws IOException, GeneralSecurityException {
         String hash = hashPassword(password);
         String content = MASTER_USERNAME + ":" + hash + "\n";
-        Files.writeString(authFile, content, StandardCharsets.UTF_8,
-                StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE);
-        setPosixPermissionsQuietly(authFile, EnumSet.of(
-                PosixFilePermission.OWNER_READ,
-                PosixFilePermission.OWNER_WRITE
-        ));
+        writeAuthFileAtomically(authFile, content);
     }
 
     static String hashPassword(String password) throws GeneralSecurityException {

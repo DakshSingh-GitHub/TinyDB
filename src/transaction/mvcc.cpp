@@ -125,12 +125,47 @@ void MvccManager::register_txn(TxnID txn_id, IsolationLevel iso)
     }
 }
 
+void MvccManager::update_isolation(TxnID txn_id, IsolationLevel iso)
+{
+    std::lock_guard lock(mutex_);
+    auto it = txns_.find(txn_id);
+    if (it == txns_.end() || it->second.isolation == iso) {
+        return;
+    }
+    const bool is_live = (it->second.status == CommitStatus::ACTIVE ||
+                          it->second.status == CommitStatus::PREPARED);
+    if (is_live) {
+        if (it->second.isolation == IsolationLevel::SERIALIZABLE &&
+            iso != IsolationLevel::SERIALIZABLE && active_serializable_count_ > 0) {
+            --active_serializable_count_;
+        } else if (it->second.isolation != IsolationLevel::SERIALIZABLE &&
+                   iso == IsolationLevel::SERIALIZABLE) {
+            ++active_serializable_count_;
+        }
+    }
+    it->second.isolation = iso;
+    cleanup_siread_if_idle_locked();
+}
+
 void MvccManager::mark_prepared(TxnID txn_id)
 {
     std::lock_guard lock(mutex_);
     if (auto it = txns_.find(txn_id); it != txns_.end()) {
         it->second.status = CommitStatus::PREPARED;
     }
+}
+
+Result<void> MvccManager::check_ssi_commit(TxnID txn_id) const
+{
+    std::lock_guard lock(mutex_);
+    auto it = txns_.find(txn_id);
+    if (it != txns_.end() &&
+        it->second.isolation == IsolationLevel::SERIALIZABLE &&
+        it->second.in_conflict && it->second.out_conflict) {
+        return make_error(ErrorCode::SerializationFailure,
+                          "SSI dangerous rw-antidependency structure detected on commit");
+    }
+    return {};
 }
 
 Result<void> MvccManager::mark_committed(TxnID txn_id)
@@ -315,11 +350,34 @@ void MvccManager::prune_history(TxnID oldest_active)
 Result<void> MvccManager::check_write_conflict(const MvccHeader& hdr, const Snapshot& snap,
                                                IsolationLevel iso, TxnID writer_txn_id)
 {
+    std::lock_guard lock(mutex_);
+
+    // Check if the head version itself was created/updated in place by another
+    // transaction after our snapshot (lost-update / first-committer-wins check).
+    if (iso != IsolationLevel::READ_COMMITTED &&
+        hdr.xmin != 0 && hdr.xmin != INVALID_TXN_ID && hdr.xmin != writer_txn_id) {
+        auto xmin_it = txns_.find(hdr.xmin);
+        if (xmin_it != txns_.end()) {
+            if (xmin_it->second.status == CommitStatus::ACTIVE ||
+                xmin_it->second.status == CommitStatus::PREPARED) {
+                return make_error(ErrorCode::SerializationFailure,
+                                  "Write-write conflict: tuple modified by active transaction");
+            }
+            if (xmin_it->second.status == CommitStatus::COMMITTED &&
+                !is_txn_visible_to_snapshot_locked(hdr.xmin, snap)) {
+                return make_error(ErrorCode::SerializationFailure,
+                                  "Concurrent update conflict under snapshot isolation");
+            }
+        } else if (!is_txn_visible_to_snapshot_locked(hdr.xmin, snap)) {
+            return make_error(ErrorCode::SerializationFailure,
+                              "Concurrent update conflict under snapshot isolation");
+        }
+    }
+
     if (hdr.xmax == INVALID_TXN_ID || hdr.xmax == writer_txn_id) {
         return {};
     }
 
-    std::lock_guard lock(mutex_);
     auto it = txns_.find(hdr.xmax);
     if (it == txns_.end()) {
         // Historical committed delete.
@@ -372,7 +430,7 @@ void MvccManager::record_siread_table(TxnID reader_txn_id, uint64_t table_oid)
     }
 }
 
-Result<void> MvccManager::on_tuple_write(TxnID writer_txn_id, const Snapshot& /*writer_snap*/,
+Result<void> MvccManager::on_tuple_write(TxnID writer_txn_id, const Snapshot& writer_snap,
                                          uint64_t table_oid, RID rid, bool is_insert)
 {
     std::lock_guard lock(mutex_);
@@ -386,6 +444,12 @@ Result<void> MvccManager::on_tuple_write(TxnID writer_txn_id, const Snapshot& /*
         if (r_it == txns_.end() || r_it->second.status == CommitStatus::ABORTED) {
             return false;
         }
+        // Skip non-concurrent readers that committed before our snapshot.
+        if (r_it->second.status == CommitStatus::COMMITTED &&
+            writer_snap.xmax != 0 &&
+            is_txn_visible_to_snapshot_locked(reader_id, writer_snap)) {
+            return false;
+        }
         r_it->second.out_conflict = true;
         if (w_it != txns_.end()) {
             w_it->second.in_conflict = true;
@@ -394,10 +458,12 @@ Result<void> MvccManager::on_tuple_write(TxnID writer_txn_id, const Snapshot& /*
                 return true;
             }
         }
+        // Dangerous structure T0 -rw-> T1(committed) -rw-> writer: T1 already
+        // committed, so writer must abort to prevent write-skew.
         if (r_it->second.isolation == IsolationLevel::SERIALIZABLE &&
-            r_it->second.status == CommitStatus::ACTIVE &&
+            r_it->second.status == CommitStatus::COMMITTED &&
             r_it->second.in_conflict && r_it->second.out_conflict) {
-            // Mark reader doomed on commit, or abort writer if writer is the pivot.
+            return true;
         }
         return false;
     };
@@ -411,13 +477,12 @@ Result<void> MvccManager::on_tuple_write(TxnID writer_txn_id, const Snapshot& /*
                 }
             }
         }
-    } else {
-        if (auto sit = siread_tables_.find(table_oid); sit != siread_tables_.end()) {
-            for (TxnID reader_id : sit->second) {
-                if (mark_rw(reader_id)) {
-                    return make_error(ErrorCode::SerializationFailure,
-                                      "SSI predicate rw-antidependency cycle detected on insert");
-                }
+    }
+    if (auto sit = siread_tables_.find(table_oid); sit != siread_tables_.end()) {
+        for (TxnID reader_id : sit->second) {
+            if (mark_rw(reader_id)) {
+                return make_error(ErrorCode::SerializationFailure,
+                                  "SSI predicate rw-antidependency cycle detected");
             }
         }
     }

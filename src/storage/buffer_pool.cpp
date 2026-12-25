@@ -196,15 +196,17 @@ Result<FrameID> BufferPool::acquire_free_or_evict(std::unique_lock<std::mutex>& 
         auto flush_res = flush_frame_unlocked(candidate);
         lock.lock();
 
-        page_table_.erase(old_pid);
         if (!flush_res) {
-            candidate.page_id = INVALID_PAGE_ID;
-            candidate.state = FrameState::FREE;
+            // Preserve the dirty page in page_table_ so unflushed changes are not lost.
+            candidate.state = FrameState::READY;
             candidate.pin_count.store(0, std::memory_order_release);
-            free_list_.push_back(fid);
+            if (policy_ == ReplacementPolicy::ARC) {
+                arc_replacer_.set_evictable(fid, true);
+            }
             io_cv_.notify_all();
             return std::unexpected(flush_res.error());
         }
+        page_table_.erase(old_pid);
         eviction_count_.fetch_add(1, std::memory_order_relaxed);
     } else if (old_pid != INVALID_PAGE_ID) {
         page_table_.erase(old_pid);
@@ -383,6 +385,9 @@ Result<WritePageGuard> BufferPool::new_page(PageID& out_page_id)
     frame.is_dirty.store(true, std::memory_order_release);
     frame.ref_bit = true;
     frame.io_failed = false;
+    // Acquire frame.latch before publishing READY in page_table_ so no concurrent
+    // reader can observe an uninitialized zeroed page before the caller populates it.
+    frame.latch.lock();
     frame.state = FrameState::READY;
     page_table_[pid] = fid;
 
@@ -395,7 +400,6 @@ Result<WritePageGuard> BufferPool::new_page(PageID& out_page_id)
     io_cv_.notify_all();
     lock.unlock();
 
-    frame.latch.lock();
     return WritePageGuard(this, fid, pid);
 }
 
@@ -404,22 +408,21 @@ Result<void> BufferPool::flush_page(PageID page_id)
     FrameID fid = 0;
     {
         std::unique_lock lock(mutex_);
-        auto it = page_table_.find(page_id);
-        if (it == page_table_.end()) {
-            return {};
-        }
-        fid = it->second;
-        Frame& frame = frames_[fid];
-        if (frame.state == FrameState::LOADING || frame.state == FrameState::EVICTING) {
-            io_cv_.wait(lock, [&] {
-                return frame.state != FrameState::LOADING &&
-                       frame.state != FrameState::EVICTING;
-            });
-            it = page_table_.find(page_id);
+        while (true) {
+            auto it = page_table_.find(page_id);
             if (it == page_table_.end()) {
                 return {};
             }
             fid = it->second;
+            Frame& frame = frames_[fid];
+            if (frame.state == FrameState::LOADING || frame.state == FrameState::EVICTING) {
+                io_cv_.wait(lock, [&] {
+                    return frame.state != FrameState::LOADING &&
+                           frame.state != FrameState::EVICTING;
+                });
+                continue;
+            }
+            break;
         }
         frames_[fid].pin_count.fetch_add(1, std::memory_order_acq_rel);
         if (policy_ == ReplacementPolicy::ARC) {

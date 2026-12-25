@@ -3,6 +3,8 @@ import crypto from "node:crypto";
 import {
   buildCheckpointFrame,
   buildCloseFrame,
+  buildDbUserSwitchFrame,
+  buildOpenDbFrame,
   decodeResponseFrame,
   MAX_PAYLOAD_LENGTH,
   WIRE_HEADER_SIZE,
@@ -11,6 +13,16 @@ import {
   WireProtocolError,
   type WireResponse,
 } from "./tinydb-wire";
+import { verifyGoogleSessionFromRequest } from "./firebase-admin";
+
+export class SessionAuthError extends Error {
+  readonly status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = "SessionAuthError";
+    this.status = status;
+  }
+}
 
 export interface ServerTarget {
   host: string;
@@ -34,6 +46,7 @@ export interface PooledSession {
 const IDLE_TTL_MS = 15 * 60 * 1000;
 const CONNECT_TIMEOUT_MS = 6000;
 const REQUEST_TIMEOUT_MS = 20000;
+const MAX_POOL_SIZE = 512;
 
 declare global {
   // eslint-disable-next-line no-var
@@ -61,6 +74,14 @@ function getPool(): Map<string, PooledSession> {
 }
 
 export function resolveServerTarget(req: Request, bodyOverride?: { host?: string; port?: number | string }): ServerTarget {
+  // In hosted mode, always lock to the built-in TinyDB server to prevent
+  // host/port header spoofing, tenant-isolation bypass, and SSRF.
+  if (process.env.TINYDB_HOSTED === "true") {
+    const builtInHost = process.env.TINYDB_HOST || "127.0.0.1";
+    const builtInPort = Number(process.env.TINYDB_PORT || 9090);
+    return { host: builtInHost, port: builtInPort };
+  }
+
   const headerHost = req.headers.get("x-tinydb-host")?.trim();
   const headerPort = req.headers.get("x-tinydb-port")?.trim();
 
@@ -129,6 +150,8 @@ export function sendFrameOnSocket(
     };
 
     const timer = setTimeout(() => {
+      // Destroy timed-out socket so late response bytes cannot desync subsequent frames.
+      socket.destroy();
       fail(new Error(`TinyDB server response timed out after ${timeoutMs}ms`));
     }, timeoutMs);
 
@@ -148,14 +171,17 @@ export function sendFrameOnSocket(
         const payloadLen = merged.readInt32BE(3);
 
         if (magic !== WIRE_MAGIC) {
+          socket.destroy();
           fail(new WireProtocolError(`Invalid protocol magic byte: 0x${magic.toString(16)}`));
           return;
         }
         if (version !== WIRE_VERSION) {
+          socket.destroy();
           fail(new WireProtocolError(`Unsupported protocol version: ${version}`));
           return;
         }
         if (payloadLen < 0 || payloadLen > MAX_PAYLOAD_LENGTH) {
+          socket.destroy();
           fail(new WireProtocolError(`Invalid payload length: ${payloadLen}`));
           return;
         }
@@ -204,6 +230,21 @@ export async function runOneShot(
   }
 }
 
+function evictOldestIfFull(pool: Map<string, PooledSession>): void {
+  if (pool.size < MAX_POOL_SIZE) return;
+  let oldestId: string | null = null;
+  let oldestAt = Infinity;
+  for (const [id, entry] of pool.entries()) {
+    if (entry.lastUsedAt < oldestAt) {
+      oldestAt = entry.lastUsedAt;
+      oldestId = id;
+    }
+  }
+  if (oldestId) {
+    destroySession(oldestId);
+  }
+}
+
 export function registerSession(params: {
   socket: net.Socket;
   host: string;
@@ -214,6 +255,8 @@ export function registerSession(params: {
   activeDb?: string;
   isTemporary?: boolean;
 }): PooledSession {
+  const pool = getPool();
+  evictOldestIfFull(pool);
   const id = crypto.randomUUID();
   const entry: PooledSession = {
     id,
@@ -228,7 +271,7 @@ export function registerSession(params: {
     lastUsedAt: Date.now(),
     pending: Promise.resolve(),
   };
-  getPool().set(id, entry);
+  pool.set(id, entry);
   return entry;
 }
 
@@ -271,11 +314,27 @@ export async function sendOnSession(
 ): Promise<{ response: WireResponse; wireBytes: number; session: PooledSession }> {
   const sessionId = req.headers.get("x-tinydb-session")?.trim();
   const target = resolveServerTarget(req);
+  const isHosted = process.env.TINYDB_HOSTED === "true";
+
+  let verifiedUid: string | undefined;
+  if (isHosted) {
+    const googleUser = await verifyGoogleSessionFromRequest(req);
+    if (!googleUser) {
+      throw new SessionAuthError(401, "Authentication required. Please sign in with Google.");
+    }
+    verifiedUid = googleUser.uid;
+  }
+
   let entry = getSession(sessionId);
+  if (entry && isHosted && entry.uid && entry.uid !== verifiedUid) {
+    throw new SessionAuthError(403, "Session does not belong to the authenticated user.");
+  }
 
   if (!entry || entry.host !== target.host || entry.port !== target.port) {
+    const pool = getPool();
+    evictOldestIfFull(pool);
     const socket = await openTcpSocket(target);
-    const id = sessionId || crypto.randomUUID();
+    const id = sessionId && !pool.has(sessionId) ? sessionId : crypto.randomUUID();
     entry = {
       id,
       socket,
@@ -283,12 +342,15 @@ export async function sendOnSession(
       port: target.port,
       user: req.headers.get("x-tinydb-user")?.trim() || "tdb",
       role: "parent_superuser",
+      uid: verifiedUid,
       activeDb: "",
       isTemporary: false,
       lastUsedAt: Date.now(),
       pending: Promise.resolve(),
     };
-    getPool().set(id, entry);
+    pool.set(id, entry);
+  } else if (verifiedUid && !entry.uid) {
+    entry.uid = verifiedUid;
   }
 
   const current = entry;
@@ -302,6 +364,15 @@ export async function sendOnSession(
       if (current.socket.destroyed || !current.socket.writable) {
         const freshSocket = await openTcpSocket({ host: current.host, port: current.port });
         current.socket = freshSocket;
+        if (current.activeDb) {
+          await sendFrameOnSocket(current.socket, buildOpenDbFrame(current.activeDb, false));
+        }
+        if (current.role && current.role !== "parent_superuser") {
+          await sendFrameOnSocket(
+            current.socket,
+            buildDbUserSwitchFrame(current.user, "", true, current.role)
+          );
+        }
         result = await sendFrameOnSocket(current.socket, frame);
       } else {
         throw err;

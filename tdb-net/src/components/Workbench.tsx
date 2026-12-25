@@ -1099,6 +1099,15 @@ export function Workbench({ session, onSessionChange, onLogout }: WorkbenchProps
     async (statement: string) => {
       const trimmed = statement.trim();
       if (!trimmed) return;
+      if (
+        userSettings.confirmDestructiveSql &&
+        (/\bDROP\s+TABLE\b/i.test(trimmed) ||
+          (/\bDELETE\s+FROM\b/i.test(trimmed) && !/\bWHERE\b/i.test(trimmed)))
+      ) {
+        if (!window.confirm("This statement is destructive (DROP TABLE or DELETE without WHERE). Continue?")) {
+          return;
+        }
+      }
       setExecuting(true);
       setStatusNote("Executing query...");
       try {
@@ -1168,19 +1177,23 @@ export function Workbench({ session, onSessionChange, onLogout }: WorkbenchProps
         setExecuting(false);
       }
     },
-    [session, pushWireLog, refreshSchema]
+    [session, pushWireLog, refreshSchema, userSettings.confirmDestructiveSql]
   );
 
   // Run All statements sequentially via /api/query/batch
   const handleRunAll = useCallback(async () => {
     if (!sql.trim()) return;
-    if (
-      userSettings.confirmDestructiveSql &&
-      (/\bDROP\s+TABLE\b/i.test(sql) ||
-        (/\bDELETE\s+FROM\b/i.test(sql) && !/\bWHERE\b/i.test(sql)))
-    ) {
-      if (!window.confirm("This script contains a destructive SQL statement (DROP TABLE or DELETE without WHERE). Continue?")) {
-        return;
+    if (userSettings.confirmDestructiveSql) {
+      const stmts = sql.split(";").map((s) => s.trim()).filter(Boolean);
+      const hasDestructive = stmts.some(
+        (s) =>
+          /\bDROP\s+TABLE\b/i.test(s) ||
+          (/\bDELETE\s+FROM\b/i.test(s) && !/\bWHERE\b/i.test(s))
+      );
+      if (hasDestructive) {
+        if (!window.confirm("This script contains a destructive SQL statement (DROP TABLE or DELETE without WHERE). Continue?")) {
+          return;
+        }
       }
     }
     setExecuting(true);
@@ -1249,7 +1262,7 @@ export function Workbench({ session, onSessionChange, onLogout }: WorkbenchProps
     } finally {
       setExecuting(false);
     }
-  }, [sql, session, pushWireLog, refreshSchema]);
+  }, [sql, session, pushWireLog, refreshSchema, userSettings.confirmDestructiveSql, userSettings.stopOnError]);
 
   const handleRunSelectedButton = () => {
     const el = textareaRef.current;

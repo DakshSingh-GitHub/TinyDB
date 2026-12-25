@@ -162,6 +162,9 @@ public final class ProtocolCodec {
         }
 
         int numRows = readNonNegativeInt(buf, "numRows");
+        if (numCols == 0 && numRows > 0) {
+            throw new ProtocolException("Declared non-zero rows (" + numRows + ") with zero columns");
+        }
         if (numCols > 0 && (long) numRows * numCols > buf.remaining()) {
             throw new ProtocolException("Declared row/cell count exceeds remaining payload: rows="
                     + numRows + ", cols=" + numCols);

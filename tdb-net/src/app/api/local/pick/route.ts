@@ -7,14 +7,32 @@ export const runtime = "nodejs";
 const execFileAsync = promisify(execFile);
 
 function isLocalRequest(req: Request): boolean {
+  if (process.env.TINYDB_HOSTED === "true") {
+    return false;
+  }
   const host = (req.headers.get("host") || "").toLowerCase();
-  return (
+  const isLocalHost =
     host.startsWith("localhost:") ||
     host === "localhost" ||
     host.startsWith("127.0.0.1:") ||
     host === "127.0.0.1" ||
-    host.startsWith("[::1]:")
-  );
+    host.startsWith("[::1]:");
+  if (!isLocalHost) {
+    return false;
+  }
+  // Enforce same-origin CSRF check when Origin header is present.
+  const origin = req.headers.get("origin");
+  if (origin) {
+    try {
+      const originHost = new URL(origin).host.toLowerCase();
+      if (originHost !== host) {
+        return false;
+      }
+    } catch {
+      return false;
+    }
+  }
+  return true;
 }
 
 export async function POST(req: Request) {

@@ -10,11 +10,11 @@ export HOSTNAME="0.0.0.0"
 
 mkdir -p /data "${TINYDB_AUTH_DIR}"
 
-# Seed sample database if not already present in /data
-if [[ ! -f /data/sample.db && -f /opt/tinydb/seed/sample.db ]]; then
-  cp /opt/tinydb/seed/sample.db /data/sample.db
+# Seed sample database if not already present in TINYDB_AUTH_DIR
+if [[ ! -f "${TINYDB_AUTH_DIR}/sample.db" && -f /opt/tinydb/seed/sample.db ]]; then
+  cp /opt/tinydb/seed/sample.db "${TINYDB_AUTH_DIR}/sample.db"
   if [[ -f /opt/tinydb/seed/sample.db.wal ]]; then
-    cp /opt/tinydb/seed/sample.db.wal /data/sample.db.wal
+    cp /opt/tinydb/seed/sample.db.wal "${TINYDB_AUTH_DIR}/sample.db.wal"
   fi
 fi
 

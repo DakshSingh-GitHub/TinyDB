@@ -5,7 +5,7 @@ import {
 } from "@/lib/device-auth";
 import { verifyGoogleSessionFromRequest } from "@/lib/firebase-admin";
 import { buildParentUserCreateFrame } from "@/lib/tinydb-wire";
-import { resolveServerTarget, sendOnSession } from "@/lib/session-pool";
+import { getSession, resolveServerTarget, sendOnSession } from "@/lib/session-pool";
 
 export const runtime = "nodejs";
 
@@ -38,6 +38,17 @@ export async function POST(req: Request) {
         return NextResponse.json(
           { ok: false, error: "Please sign in with Google first." },
           { status: 401 }
+        );
+      }
+      const activeSession = getSession(req.headers.get("x-tinydb-session")?.trim());
+      if (
+        activeSession &&
+        activeSession.role !== "parent_superuser" &&
+        activeSession.role !== "admin"
+      ) {
+        return NextResponse.json(
+          { ok: false, error: "Creating users requires admin or owner privileges." },
+          { status: 403 }
         );
       }
       const res = await upsertCloudAccountUser({

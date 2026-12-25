@@ -101,7 +101,7 @@ char Lexer::advance() noexcept
     return c;
 }
 
-void Lexer::skip_whitespace_and_comments()
+Result<void> Lexer::skip_whitespace_and_comments()
 {
     while (pos_ < input_.size()) {
         const char c = peek();
@@ -118,26 +118,38 @@ void Lexer::skip_whitespace_and_comments()
         }
         // C-style block comment: /* ... */
         if (c == '/' && peek(1) == '*') {
+            const std::size_t start_line = line_;
             advance();
             advance();
-            while (pos_ < input_.size() && !(peek() == '*' && peek(1) == '/')) {
+            bool closed = false;
+            while (pos_ < input_.size()) {
+                if (peek() == '*' && peek(1) == '/') {
+                    advance();
+                    advance();
+                    closed = true;
+                    break;
+                }
                 advance();
             }
-            if (pos_ < input_.size()) {
-                advance();
-                advance();
+            if (!closed) {
+                return make_error(ErrorCode::SyntaxError,
+                                  "Unterminated block comment starting at line " +
+                                      std::to_string(start_line));
             }
             continue;
         }
         break;
     }
+    return {};
 }
 
 Result<std::vector<Token>> Lexer::tokenize()
 {
     std::vector<Token> tokens;
     while (true) {
-        skip_whitespace_and_comments();
+        if (auto skip_res = skip_whitespace_and_comments(); !skip_res) {
+            return std::unexpected(skip_res.error());
+        }
         const std::size_t tok_line = line_;
         const std::size_t tok_col = col_;
 
@@ -177,7 +189,7 @@ Result<std::vector<Token>> Lexer::tokenize()
             continue;
         }
 
-        // Quoted identifier: "..."
+        // Quoted identifier: "..." with "" escape
         if (c == '"') {
             advance();
             std::string ident;
@@ -185,10 +197,16 @@ Result<std::vector<Token>> Lexer::tokenize()
             while (pos_ < input_.size()) {
                 const char ch = advance();
                 if (ch == '"') {
-                    closed = true;
-                    break;
+                    if (peek() == '"') {
+                        advance();
+                        ident.push_back('"');
+                    } else {
+                        closed = true;
+                        break;
+                    }
+                } else {
+                    ident.push_back(ch);
                 }
-                ident.push_back(ch);
             }
             if (!closed) {
                 return make_error(ErrorCode::SyntaxError,
@@ -199,7 +217,7 @@ Result<std::vector<Token>> Lexer::tokenize()
             continue;
         }
 
-        // Number literal
+        // Number literal (supports optional decimal and scientific notation)
         if (std::isdigit(static_cast<unsigned char>(c)) != 0) {
             std::string num;
             bool is_double = false;
@@ -211,6 +229,23 @@ Result<std::vector<Token>> Lexer::tokenize()
                 num.push_back(advance());
                 while (std::isdigit(static_cast<unsigned char>(peek())) != 0) {
                     num.push_back(advance());
+                }
+            }
+            if ((peek() == 'e' || peek() == 'E')) {
+                const char next1 = peek(1);
+                const bool has_exp_digits =
+                    std::isdigit(static_cast<unsigned char>(next1)) != 0 ||
+                    ((next1 == '+' || next1 == '-') &&
+                     std::isdigit(static_cast<unsigned char>(peek(2))) != 0);
+                if (has_exp_digits) {
+                    is_double = true;
+                    num.push_back(advance());
+                    if (peek() == '+' || peek() == '-') {
+                        num.push_back(advance());
+                    }
+                    while (std::isdigit(static_cast<unsigned char>(peek())) != 0) {
+                        num.push_back(advance());
+                    }
                 }
             }
             tokens.push_back(Token{

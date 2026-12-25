@@ -25,6 +25,7 @@ export function splitSqlStatements(sql: string): string[] {
     if (inBlockComment) {
       if (ch === "*" && next === "/") {
         inBlockComment = false;
+        current += " ";
         i++;
       }
       continue;

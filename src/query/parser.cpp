@@ -354,6 +354,10 @@ Result<Statement> Parser::parse_create_table()
                 }
                 col.nullable = false;
             } else if (match(TokenType::KW_NULL)) {
+                if (col.primary_key) {
+                    return make_error(ErrorCode::SyntaxError,
+                                      "PRIMARY KEY column cannot be NULL");
+                }
                 col.nullable = true;
             } else {
                 break;
@@ -597,7 +601,12 @@ Result<ExprPtr> Parser::parse_or()
 {
     auto lhs = parse_and();
     if (!lhs) return lhs;
+    std::size_t chain_len = 0;
     while (match(TokenType::KW_OR)) {
+        if (++chain_len > MAX_EXPR_DEPTH) {
+            return make_error(ErrorCode::SyntaxError,
+                              "Expression chain exceeds maximum depth");
+        }
         auto rhs = parse_and();
         if (!rhs) return rhs;
         lhs = std::make_unique<Expr>(
@@ -610,7 +619,12 @@ Result<ExprPtr> Parser::parse_and()
 {
     auto lhs = parse_not();
     if (!lhs) return lhs;
+    std::size_t chain_len = 0;
     while (match(TokenType::KW_AND)) {
+        if (++chain_len > MAX_EXPR_DEPTH) {
+            return make_error(ErrorCode::SyntaxError,
+                              "Expression chain exceeds maximum depth");
+        }
         auto rhs = parse_not();
         if (!rhs) return rhs;
         lhs = std::make_unique<Expr>(
@@ -686,7 +700,12 @@ Result<ExprPtr> Parser::parse_additive()
 {
     auto lhs = parse_multiplicative();
     if (!lhs) return lhs;
+    std::size_t chain_len = 0;
     while (check(TokenType::PLUS) || check(TokenType::MINUS)) {
+        if (++chain_len > MAX_EXPR_DEPTH) {
+            return make_error(ErrorCode::SyntaxError,
+                              "Expression chain exceeds maximum depth");
+        }
         const BinaryOp op = match(TokenType::PLUS) ? BinaryOp::ADD : (advance(), BinaryOp::SUB);
         auto rhs = parse_multiplicative();
         if (!rhs) return rhs;
@@ -700,7 +719,12 @@ Result<ExprPtr> Parser::parse_multiplicative()
 {
     auto lhs = parse_unary();
     if (!lhs) return lhs;
+    std::size_t chain_len = 0;
     while (check(TokenType::STAR) || check(TokenType::SLASH) || check(TokenType::PERCENT)) {
+        if (++chain_len > MAX_EXPR_DEPTH) {
+            return make_error(ErrorCode::SyntaxError,
+                              "Expression chain exceeds maximum depth");
+        }
         BinaryOp op = BinaryOp::MUL;
         if (match(TokenType::STAR)) {
             op = BinaryOp::MUL;
@@ -721,6 +745,13 @@ Result<ExprPtr> Parser::parse_multiplicative()
 Result<ExprPtr> Parser::parse_unary()
 {
     if (match(TokenType::MINUS)) {
+        // Special-case INT64_MIN (-9223372036854775808) which cannot be parsed as
+        // a positive int64_t followed by unary negate.
+        if (peek().type == TokenType::INT_LITERAL && peek().text == "9223372036854775808") {
+            advance();
+            return std::make_unique<Expr>(
+                Expr{LiteralExpr{Value{std::numeric_limits<int64_t>::min()}}});
+        }
         ExprDepthGuard guard(expr_depth_);
         if (expr_depth_ > MAX_EXPR_DEPTH) {
             return make_error(ErrorCode::SyntaxError,

@@ -222,7 +222,9 @@ export async function ensureUserDbLocal(uid: string, fileName: string): Promise<
 
     if (shouldDownload) {
       const [buf] = await cf.download();
-      await fs.writeFile(localPath, buf);
+      const tmpPath = `${localPath}.tmp.${process.pid}.${Date.now()}`;
+      await fs.writeFile(tmpPath, buf);
+      await fs.rename(tmpPath, localPath);
       // Clean any stale local WAL when pulling a fresh self-contained .db from cloud.
       await fs.unlink(`${localPath}.wal`).catch(() => {});
     }
@@ -257,6 +259,15 @@ export async function deleteUserDbFromCloudAndLocal(
   rawDbPath: string
 ): Promise<{ fileName: string; localPath: string }> {
   const { fileName, localPath } = resolveScopedUserDbPath(uid, rawDbPath);
+  // Cancel any pending debounced cloud sync timer so a recent mutation cannot
+  // race with deletion and re-upload the deleted database.
+  const timerKey = `${uid}:${path.resolve(localPath)}`;
+  const timers = getSyncTimers();
+  const pendingTimer = timers.get(timerKey);
+  if (pendingTimer) {
+    clearTimeout(pendingTimer);
+    timers.delete(timerKey);
+  }
   await fs.unlink(localPath).catch(() => {});
   await fs.unlink(`${localPath}.wal`).catch(() => {});
   try {

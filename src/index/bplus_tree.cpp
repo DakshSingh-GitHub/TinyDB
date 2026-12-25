@@ -432,9 +432,6 @@ Result<std::pair<storage::ReadPageGuard, BPlusTree::Node>> BPlusTree::find_leaf_
         }
         cur_guard = std::move(child_guard);
         cur_id = child_id;
-        if (tree_lk.owns_lock()) {
-            tree_lk.unlock();
-        }
     }
 }
 
@@ -598,14 +595,20 @@ Result<void> BPlusTree::insert(const Value& key, RID rid, transaction::Transacti
         }
         Node& leaf = *leaf_res;
 
-        // Verify leaf is still valid and target wasn't split to a right sibling.
-        const bool in_range =
-            leaf.is_leaf &&
-            (leaf.next_page_id == INVALID_PAGE_ID ||
-             (!leaf.leaf_entries.empty() &&
-              compare_composite(CompositeKey{leaf.leaf_entries.back().key,
-                                             leaf.leaf_entries.back().rid},
-                                target) >= 0));
+        // Verify leaf is still valid and target wasn't split or merged away.
+        const bool lower_ok =
+            leaf.prev_page_id == INVALID_PAGE_ID ||
+            (!leaf.leaf_entries.empty() &&
+             compare_composite(CompositeKey{leaf.leaf_entries.front().key,
+                                            leaf.leaf_entries.front().rid},
+                               target) <= 0);
+        const bool upper_ok =
+            leaf.next_page_id == INVALID_PAGE_ID ||
+            (!leaf.leaf_entries.empty() &&
+             compare_composite(CompositeKey{leaf.leaf_entries.back().key,
+                                            leaf.leaf_entries.back().rid},
+                               target) >= 0);
+        const bool in_range = leaf.is_leaf && lower_ok && upper_ok;
 
         if (in_range && is_safe_for_insert(leaf, entry_bytes)) {
             if (unique_) {
@@ -618,6 +621,24 @@ Result<void> BPlusTree::insert(const Value& key, RID rid, transaction::Transacti
                     return make_error(ErrorCode::DuplicateKey,
                                       "Duplicate key violation in unique index: " +
                                           value_to_string(key));
+                }
+                // Check split boundary: (key, existing_rid) may be the first entry of next_page_id
+                // when new_rid < existing_rid.
+                if (key_it == leaf.leaf_entries.end() && leaf.next_page_id != INVALID_PAGE_ID) {
+                    auto next_guard = buffer_pool_->fetch_page_read(leaf.next_page_id);
+                    if (!next_guard) {
+                        return std::unexpected(next_guard.error());
+                    }
+                    auto next_node = parse_node(leaf.next_page_id, next_guard->data());
+                    if (!next_node) {
+                        return std::unexpected(next_node.error());
+                    }
+                    if (next_node->is_leaf && !next_node->leaf_entries.empty() &&
+                        compare_keys(next_node->leaf_entries.front().key, key) == 0) {
+                        return make_error(ErrorCode::DuplicateKey,
+                                          "Duplicate key violation in unique index: " +
+                                              value_to_string(key));
+                    }
                 }
             }
             auto pos = std::lower_bound(
@@ -694,6 +715,17 @@ Result<void> BPlusTree::insert(const Value& key, RID rid, transaction::Transacti
         if (key_it != leaf.leaf_entries.end() && compare_keys(key_it->key, key) == 0) {
             return make_error(ErrorCode::DuplicateKey,
                               "Duplicate key violation in unique index: " + value_to_string(key));
+        }
+        if (key_it == leaf.leaf_entries.end() && leaf.next_page_id != INVALID_PAGE_ID) {
+            auto next_node = read_node(leaf.next_page_id);
+            if (!next_node) {
+                return std::unexpected(next_node.error());
+            }
+            if (next_node->is_leaf && !next_node->leaf_entries.empty() &&
+                compare_keys(next_node->leaf_entries.front().key, key) == 0) {
+                return make_error(ErrorCode::DuplicateKey,
+                                  "Duplicate key violation in unique index: " + value_to_string(key));
+            }
         }
     }
 
@@ -915,7 +947,13 @@ Result<bool> BPlusTree::remove(const Value& key, RID rid, transaction::Transacti
         }
         Node& leaf = *leaf_res;
 
-        if (leaf.is_leaf && is_safe_for_remove(leaf)) {
+        const bool lower_ok =
+            leaf.prev_page_id == INVALID_PAGE_ID ||
+            (!leaf.leaf_entries.empty() &&
+             compare_composite(CompositeKey{leaf.leaf_entries.front().key,
+                                            leaf.leaf_entries.front().rid},
+                               target) <= 0);
+        if (leaf.is_leaf && lower_ok && is_safe_for_remove(leaf)) {
             auto it = std::lower_bound(
                 leaf.leaf_entries.begin(), leaf.leaf_entries.end(), target,
                 [](const IndexEntry& e, const CompositeKey& t) {
@@ -1226,6 +1264,16 @@ Result<void> BPlusTree::handle_underflow(
                                        static_cast<std::ptrdiff_t>(idx));
             parent.children.erase(parent.children.begin() + static_cast<std::ptrdiff_t>(idx + 1));
 
+            // Mark detached right sibling invalid so concurrent optimistic passes
+            // cannot mistake the orphaned page for a live leaf.
+            right.is_leaf = false;
+            right.leaf_entries.clear();
+            right.internal_keys.clear();
+            right.children.clear();
+            right.next_page_id = INVALID_PAGE_ID;
+            right.prev_page_id = INVALID_PAGE_ID;
+
+            if (auto r = write_node(right, txn, held_latches); !r) return r;
             if (auto r = write_node(node, txn, held_latches); !r) return r;
             if (auto r = write_node(parent, txn, held_latches); !r) return r;
 

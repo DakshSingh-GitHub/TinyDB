@@ -81,7 +81,9 @@ public:
 
     // Transaction lifecycle tracking
     void register_txn(TxnID txn_id, IsolationLevel iso = IsolationLevel::READ_COMMITTED);
+    void update_isolation(TxnID txn_id, IsolationLevel iso);
     void mark_prepared(TxnID txn_id);
+    [[nodiscard]] Result<void> check_ssi_commit(TxnID txn_id) const;
     [[nodiscard]] Result<void> mark_committed(TxnID txn_id);
     void mark_aborted(TxnID txn_id);
 

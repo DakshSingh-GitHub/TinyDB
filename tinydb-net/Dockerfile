@@ -13,9 +13,12 @@ COPY tinydb-net/ .
 RUN mvn -B -DskipTests package
 
 FROM eclipse-temurin:25-jre
+RUN groupadd --system tinydb && useradd --system --gid tinydb --create-home tinydb \
+    && mkdir -p /opt/tinydb/lib /data && chown -R tinydb:tinydb /opt/tinydb /data
 WORKDIR /opt/tinydb
 COPY --from=native-builder /src/build/libtinydb.so /opt/tinydb/lib/libtinydb.so
 COPY --from=java-builder /src/tinydb-net/tinydb-server/target/tinydb-server-0.1.0-SNAPSHOT.jar /opt/tinydb/tinydb-server.jar
+USER tinydb
 VOLUME ["/data"]
 EXPOSE 9090
 ENTRYPOINT ["java", "--enable-native-access=ALL-UNNAMED", "-jar", "/opt/tinydb/tinydb-server.jar"]

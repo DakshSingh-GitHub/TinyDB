@@ -161,10 +161,12 @@ Result<void> create_master_user(std::string_view password)
     }
 
 #if !defined(_WIN32)
-    const int fd = ::open(file_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, S_IRUSR | S_IWUSR);
+    const std::filesystem::path tmp_path =
+        file_path.string() + ".tmp." + std::to_string(::getpid());
+    const int fd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, S_IRUSR | S_IWUSR);
     if (fd < 0) {
         return make_error(ErrorCode::IOError,
-                          "Failed to open master auth file '" + file_path.string() + "'");
+                          "Failed to open temp master auth file '" + tmp_path.string() + "'");
     }
     ::fchmod(fd, S_IRUSR | S_IWUSR);
     std::size_t written = 0;
@@ -172,12 +174,22 @@ Result<void> create_master_user(std::string_view password)
         const ssize_t n = ::write(fd, payload.data() + written, payload.size() - written);
         if (n <= 0) {
             ::close(fd);
+            std::error_code rm_ec;
+            std::filesystem::remove(tmp_path, rm_ec);
             return make_error(ErrorCode::IOError,
                               "Failed to write master auth file '" + file_path.string() + "'");
         }
         written += static_cast<std::size_t>(n);
     }
+    (void)::fsync(fd);
     ::close(fd);
+    if (::rename(tmp_path.c_str(), file_path.c_str()) != 0) {
+        std::error_code rm_ec;
+        std::filesystem::remove(tmp_path, rm_ec);
+        return make_error(ErrorCode::IOError,
+                          "Failed to atomically replace master auth file '" +
+                              file_path.string() + "'");
+    }
 #else
     std::ofstream out(file_path, std::ios::binary | std::ios::trunc);
     if (!out) {
@@ -278,10 +290,12 @@ Result<void> upsert_parent_user(std::string_view username, std::string_view pass
     }
 
 #if !defined(_WIN32)
-    const int fd = ::open(file_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, S_IRUSR | S_IWUSR);
+    const std::filesystem::path tmp_path =
+        file_path.string() + ".tmp." + std::to_string(::getpid());
+    const int fd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, S_IRUSR | S_IWUSR);
     if (fd < 0) {
         return make_error(ErrorCode::IOError,
-                          "Failed to open master auth file '" + file_path.string() + "'");
+                          "Failed to open temp master auth file '" + tmp_path.string() + "'");
     }
     ::fchmod(fd, S_IRUSR | S_IWUSR);
     std::size_t written = 0;
@@ -289,12 +303,22 @@ Result<void> upsert_parent_user(std::string_view username, std::string_view pass
         const ssize_t n = ::write(fd, payload.data() + written, payload.size() - written);
         if (n <= 0) {
             ::close(fd);
+            std::error_code rm_ec;
+            std::filesystem::remove(tmp_path, rm_ec);
             return make_error(ErrorCode::IOError,
                               "Failed to write master auth file '" + file_path.string() + "'");
         }
         written += static_cast<std::size_t>(n);
     }
+    (void)::fsync(fd);
     ::close(fd);
+    if (::rename(tmp_path.c_str(), file_path.c_str()) != 0) {
+        std::error_code rm_ec;
+        std::filesystem::remove(tmp_path, rm_ec);
+        return make_error(ErrorCode::IOError,
+                          "Failed to atomically replace master auth file '" +
+                              file_path.string() + "'");
+    }
 #else
     std::ofstream out(file_path, std::ios::binary | std::ios::trunc);
     if (!out) {
@@ -376,6 +400,12 @@ Result<std::optional<AuthPrincipal>> authenticate_parent_user(std::string_view u
     if (!any_line) {
         return make_error(ErrorCode::IOError, "Master auth file is empty");
     }
+    // Constant-time mitigation for username enumeration: perform a dummy PBKDF2
+    // verification with the same cost when the username was not found.
+    static constexpr std::string_view kDummyHash =
+        "pbkdf2_sha256$100000$000102030405060708090a0b0c0d0e0f$"
+        "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
+    (void)crypto::verify_password(password, kDummyHash);
     return std::optional<AuthPrincipal>{};
 }
 

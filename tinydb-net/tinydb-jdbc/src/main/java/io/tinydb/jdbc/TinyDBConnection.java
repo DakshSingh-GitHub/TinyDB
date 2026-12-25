@@ -1,5 +1,6 @@
 package io.tinydb.jdbc;
 
+import io.tinydb.protocol.ErrorCodes;
 import io.tinydb.protocol.Frame;
 import io.tinydb.protocol.FrameCodec;
 import io.tinydb.protocol.ProtocolCodec;
@@ -87,7 +88,7 @@ public final class TinyDBConnection implements Connection {
         ioLock.lock();
         try {
             ensureOpenLocked();
-            String upperTrimmed = sql.trim().toUpperCase(Locale.ROOT);
+            String upperTrimmed = stripLeadingSqlComments(sql).toUpperCase(Locale.ROOT);
             boolean isRollbackEnd = upperTrimmed.startsWith("ROLLBACK")
                     && !upperTrimmed.startsWith("ROLLBACK TO");
             boolean isTxnControl = upperTrimmed.startsWith("BEGIN")
@@ -105,6 +106,11 @@ public final class TinyDBConnection implements Connection {
 
             ProtocolMessage.Response resp = sendAndReceiveLocked(new ProtocolMessage.QueryRequest(sql));
             if (resp instanceof ProtocolMessage.ErrorResponse err) {
+                if (err.errorCode() == ErrorCodes.DEADLOCK
+                        || err.errorCode() == ErrorCodes.TX_ABORTED
+                        || err.errorCode() == ErrorCodes.SERIALIZATION_FAILURE) {
+                    inExplicitTransaction = false;
+                }
                 throw SqlStateMapper.toSqlException(err);
             }
 
@@ -119,6 +125,33 @@ public final class TinyDBConnection implements Connection {
         }
     }
 
+    private static String stripLeadingSqlComments(String sql) {
+        int i = 0;
+        int n = sql.length();
+        while (i < n) {
+            while (i < n && Character.isWhitespace(sql.charAt(i))) {
+                i++;
+            }
+            if (i + 1 < n && sql.charAt(i) == '-' && sql.charAt(i + 1) == '-') {
+                i += 2;
+                while (i < n && sql.charAt(i) != '\n') {
+                    i++;
+                }
+                continue;
+            }
+            if (i + 1 < n && sql.charAt(i) == '/' && sql.charAt(i + 1) == '*') {
+                int end = sql.indexOf("*/", i + 2);
+                if (end < 0) {
+                    return "";
+                }
+                i = end + 2;
+                continue;
+            }
+            break;
+        }
+        return sql.substring(i);
+    }
+
     private ProtocolMessage.Response sendAndReceiveLocked(ProtocolMessage.Request request) throws SQLException {
         try {
             Frame reqFrame = ProtocolCodec.encode(request);
@@ -126,6 +159,13 @@ public final class TinyDBConnection implements Connection {
             Frame respFrame = FrameCodec.readFrame(in);
             return ProtocolCodec.decodeResponse(respFrame);
         } catch (IOException e) {
+            // Poison and close socket on timeout or I/O error to prevent frame desynchronization.
+            closed = true;
+            try {
+                socket.close();
+            } catch (IOException ignored) {
+                // Best-effort close.
+            }
             throw new SQLException("I/O error communicating with TinyDB server: " + e.getMessage(), "08006", e);
         }
     }

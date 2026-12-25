@@ -110,7 +110,7 @@ public:
 private:
     [[nodiscard]] char peek(std::size_t ahead = 0) const noexcept;
     char advance() noexcept;
-    void skip_whitespace_and_comments();
+    [[nodiscard]] Result<void> skip_whitespace_and_comments();
 
     std::string_view input_;
     std::size_t pos_{0};

@@ -395,7 +395,10 @@ bool verify_password(std::string_view password, std::string_view stored_hash)
     uint32_t iterations = 0;
     const auto [ptr, ec] = std::from_chars(iter_sv.data(), iter_sv.data() + iter_sv.size(),
                                            iterations);
-    if (ec != std::errc{} || ptr != iter_sv.data() + iter_sv.size() || iterations == 0) {
+    constexpr uint32_t kMinPbkdf2Iterations = 1000;
+    constexpr uint32_t kMaxPbkdf2Iterations = 2'000'000;
+    if (ec != std::errc{} || ptr != iter_sv.data() + iter_sv.size() ||
+        iterations < kMinPbkdf2Iterations || iterations > kMaxPbkdf2Iterations) {
         return false;
     }
 

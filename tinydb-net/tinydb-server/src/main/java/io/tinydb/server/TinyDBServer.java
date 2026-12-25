@@ -141,7 +141,8 @@ public final class TinyDBServer implements AutoCloseable {
             }
 
             if (!connectionLimiter.tryAcquire()) {
-                rejectOverloadedClient(socket);
+                Socket rejected = socket;
+                Thread.ofVirtual().name("tinydb-reject").start(() -> rejectOverloadedClient(rejected));
                 continue;
             }
 
@@ -165,6 +166,14 @@ public final class TinyDBServer implements AutoCloseable {
     private static final class ClientSessionHolder implements AutoCloseable {
         TinyDBEngine boundEngine;
         TinyDBSession session;
+        boolean authenticated;
+        String parentUsername;
+        String parentRole;
+        boolean downgradedToDbUser;
+
+        boolean isPrivilegedParent() {
+            return authenticated && ("parent_superuser".equals(parentRole) || "admin".equals(parentRole));
+        }
 
         @Override
         public void close() {
@@ -178,6 +187,15 @@ public final class TinyDBServer implements AutoCloseable {
                 boundEngine = null;
             }
         }
+    }
+
+    private static boolean isAuthRequiredForSocket(Socket socket) {
+        String env = System.getenv("TINYDB_REQUIRE_AUTH");
+        if ("true".equalsIgnoreCase(env) || "1".equals(env)) {
+            return true;
+        }
+        InetAddress remote = socket.getInetAddress();
+        return remote == null || !remote.isLoopbackAddress();
     }
 
     private void handleClient(Socket socket) {
@@ -216,24 +234,38 @@ public final class TinyDBServer implements AutoCloseable {
                         break;
                     }
 
-                    ProtocolMessage.Response response = switch (request) {
-                        case ProtocolMessage.PingRequest _ -> ProtocolMessage.PongResponse.INSTANCE;
-                        case ProtocolMessage.QueryRequest q -> executeOnHolder(holder, q.sql());
-                        case ProtocolMessage.CheckpointRequest _ -> checkpointEngine();
-                        case ProtocolMessage.AuthRequest auth -> handleAuth(auth);
-                        case ProtocolMessage.ListFolderRequest lf -> handleListFolder(lf);
-                        case ProtocolMessage.OpenDbRequest openReq -> handleOpenDb(holder, openReq);
-                        case ProtocolMessage.SaveAsRequest saveAsReq -> handleSaveAs(holder, saveAsReq);
-                        case ProtocolMessage.SchemaInfoRequest _ -> handleSchemaInfo();
-                        case ProtocolMessage.DbUserUpsertRequest u -> handleDbUserUpsert(holder, u);
-                        case ProtocolMessage.DbUserSwitchRequest s -> handleDbUserSwitch(holder, s);
-                        case ProtocolMessage.DbUserListRequest _ -> handleDbUserList(holder);
-                        case ProtocolMessage.ParentUserCreateRequest p -> handleParentUserCreate(p);
-                        case ProtocolMessage.CloseRequest _ ->
-                                new ProtocolMessage.UpdateOkResponse(0L, "Session closed", 0.0);
-                    };
+                    boolean requireAuth = isAuthRequiredForSocket(socket);
+                    boolean isPublicOp = (request instanceof ProtocolMessage.PingRequest)
+                            || (request instanceof ProtocolMessage.AuthRequest);
+                    ProtocolMessage.Response response;
+                    if (requireAuth && !isPublicOp && !holder.authenticated) {
+                        response = new ProtocolMessage.ErrorResponse(
+                                ErrorCodes.PERMISSION_DENIED, "Authentication required");
+                    } else {
+                        response = switch (request) {
+                            case ProtocolMessage.PingRequest _ -> ProtocolMessage.PongResponse.INSTANCE;
+                            case ProtocolMessage.QueryRequest q -> executeOnHolder(holder, q.sql());
+                            case ProtocolMessage.CheckpointRequest _ -> checkpointEngine(holder);
+                            case ProtocolMessage.AuthRequest auth -> handleAuth(holder, auth);
+                            case ProtocolMessage.ListFolderRequest lf -> handleListFolder(socket, lf);
+                            case ProtocolMessage.OpenDbRequest openReq -> handleOpenDb(socket, holder, openReq);
+                            case ProtocolMessage.SaveAsRequest saveAsReq -> handleSaveAs(socket, holder, saveAsReq);
+                            case ProtocolMessage.SchemaInfoRequest _ -> handleSchemaInfo();
+                            case ProtocolMessage.DbUserUpsertRequest u -> handleDbUserUpsert(holder, u);
+                            case ProtocolMessage.DbUserSwitchRequest s -> handleDbUserSwitch(socket, holder, s);
+                            case ProtocolMessage.DbUserListRequest _ -> handleDbUserList(holder);
+                            case ProtocolMessage.ParentUserCreateRequest p -> handleParentUserCreate(socket, holder, p);
+                            case ProtocolMessage.CloseRequest _ ->
+                                    new ProtocolMessage.UpdateOkResponse(0L, "Session closed", 0.0);
+                        };
+                    }
 
-                    sendResponse(out, response);
+                    try {
+                        sendResponse(out, response);
+                    } catch (ProtocolException e) {
+                        sendBestEffortError(out, ErrorCodes.OUT_OF_MEMORY,
+                                "Response exceeds maximum protocol payload size: " + e.getMessage());
+                    }
                 }
             } finally {
                 if (holder.session != null) {
@@ -278,7 +310,11 @@ public final class TinyDBServer implements AutoCloseable {
         }
     }
 
-    private ProtocolMessage.Response checkpointEngine() {
+    private ProtocolMessage.Response checkpointEngine(ClientSessionHolder holder) {
+        if (holder.authenticated && !holder.isPrivilegedParent()) {
+            return new ProtocolMessage.ErrorResponse(
+                    ErrorCodes.PERMISSION_DENIED, "CHECKPOINT requires admin privileges");
+        }
         engineLock.readLock().lock();
         try {
             TinyDBEngine currentEngine = this.engine;
@@ -298,15 +334,36 @@ public final class TinyDBServer implements AutoCloseable {
         }
     }
 
-    private ProtocolMessage.Response handleAuth(ProtocolMessage.AuthRequest auth) {
+    private ProtocolMessage.Response handleAuth(ClientSessionHolder holder, ProtocolMessage.AuthRequest auth) {
         MasterAuthStore.AuthResult res = MasterAuthStore.authenticateOrInitialize(auth.username(), auth.password());
         if (!res.ok()) {
             return new ProtocolMessage.ErrorResponse(ErrorCodes.PERMISSION_DENIED, res.errorMessage());
         }
+        holder.authenticated = true;
+        holder.parentUsername = auth.username().trim();
+        holder.parentRole = res.role();
+        holder.downgradedToDbUser = false;
+        if (holder.session != null && !holder.session.isClosed()) {
+            try {
+                holder.session.setParentPrincipal(holder.parentUsername, holder.parentRole);
+            } catch (RuntimeException ignored) {
+                // Best-effort sync with existing native session.
+            }
+        }
         return new ProtocolMessage.AuthOkResponse(res.role());
     }
 
-    private ProtocolMessage.Response handleParentUserCreate(ProtocolMessage.ParentUserCreateRequest req) {
+    private ProtocolMessage.Response handleParentUserCreate(
+            Socket socket, ClientSessionHolder holder, ProtocolMessage.ParentUserCreateRequest req) {
+        if (holder.authenticated) {
+            if (!holder.isPrivilegedParent()) {
+                return new ProtocolMessage.ErrorResponse(
+                        ErrorCodes.PERMISSION_DENIED, "Creating parent users requires admin privileges");
+            }
+        } else if (isAuthRequiredForSocket(socket)) {
+            return new ProtocolMessage.ErrorResponse(
+                    ErrorCodes.PERMISSION_DENIED, "Authentication required to create parent users");
+        }
         MasterAuthStore.AuthResult res = MasterAuthStore.upsertParentUser(
                 req.username(), req.password(), req.role());
         if (!res.ok()) {
@@ -323,6 +380,9 @@ public final class TinyDBServer implements AutoCloseable {
                 holder.close();
             }
             TinyDBSession fresh = currentEngine.openSession();
+            if (holder.authenticated && holder.parentUsername != null && holder.parentRole != null) {
+                fresh.setParentPrincipal(holder.parentUsername, holder.parentRole);
+            }
             holder.boundEngine = currentEngine;
             holder.session = fresh;
             activeSessions.add(fresh);
@@ -355,7 +415,7 @@ public final class TinyDBServer implements AutoCloseable {
     }
 
     private ProtocolMessage.Response handleDbUserSwitch(
-            ClientSessionHolder holder, ProtocolMessage.DbUserSwitchRequest req) {
+            Socket socket, ClientSessionHolder holder, ProtocolMessage.DbUserSwitchRequest req) {
         engineLock.readLock().lock();
         try {
             TinyDBEngine currentEngine = this.engine;
@@ -364,11 +424,25 @@ public final class TinyDBServer implements AutoCloseable {
             }
             TinyDBSession session = ensureHolderSessionLocked(holder, currentEngine);
             if (req.resetToParent()) {
+                if (holder.authenticated && holder.parentUsername != null && holder.parentRole != null) {
+                    // Always restore server-verified parent identity, never client-supplied role.
+                    session.setParentPrincipal(holder.parentUsername, holder.parentRole);
+                    holder.downgradedToDbUser = false;
+                    return new ProtocolMessage.AuthOkResponse(holder.parentRole);
+                }
+                if (isAuthRequiredForSocket(socket)) {
+                    return new ProtocolMessage.ErrorResponse(
+                            ErrorCodes.PERMISSION_DENIED,
+                            "Parent authentication required before resetting session principal");
+                }
+                // Trusted loopback backend (e.g. hosted tdb-net) where Google auth was verified.
                 String role = req.parentRole().isBlank() ? "parent_superuser" : req.parentRole();
                 session.setParentPrincipal(req.username(), role);
+                holder.downgradedToDbUser = false;
                 return new ProtocolMessage.AuthOkResponse(role);
             }
             String role = session.authenticate(req.username(), req.password());
+            holder.downgradedToDbUser = true;
             return new ProtocolMessage.AuthOkResponse(role);
         } catch (TinyDBNativeException e) {
             return new ProtocolMessage.ErrorResponse(
@@ -399,7 +473,23 @@ public final class TinyDBServer implements AutoCloseable {
         }
     }
 
-    private ProtocolMessage.Response handleListFolder(ProtocolMessage.ListFolderRequest req) {
+    private static boolean isPathAllowedForSocket(Socket socket, Path target) {
+        Path normalized = target.toAbsolutePath().normalize();
+        String explicitRoot = System.getenv("TINYDB_ALLOWED_ROOT");
+        if (explicitRoot != null && !explicitRoot.isBlank()) {
+            Path root = Path.of(explicitRoot).toAbsolutePath().normalize();
+            return normalized.startsWith(root);
+        }
+        InetAddress remote = socket.getInetAddress();
+        boolean isLoopback = remote != null && remote.isLoopbackAddress();
+        if (!isLoopback) {
+            Path authDir = MasterAuthStore.resolveAuthDir().toAbsolutePath().normalize();
+            return normalized.startsWith(authDir);
+        }
+        return true;
+    }
+
+    private ProtocolMessage.Response handleListFolder(Socket socket, ProtocolMessage.ListFolderRequest req) {
         try {
             Path folder;
             if (req.folderPath().isBlank()) {
@@ -407,6 +497,10 @@ public final class TinyDBServer implements AutoCloseable {
                 Files.createDirectories(folder);
             } else {
                 folder = expandHomePath(req.folderPath());
+            }
+            if (!isPathAllowedForSocket(socket, folder)) {
+                return new ProtocolMessage.ErrorResponse(
+                        ErrorCodes.PERMISSION_DENIED, "Access to folder outside allowed root is denied");
             }
             if (!Files.exists(folder)) {
                 return new ProtocolMessage.ErrorResponse(
@@ -445,8 +539,10 @@ public final class TinyDBServer implements AutoCloseable {
     }
 
     private ProtocolMessage.Response handleOpenDb(
-            ClientSessionHolder callerHolder, ProtocolMessage.OpenDbRequest req) {
+            Socket socket, ClientSessionHolder callerHolder, ProtocolMessage.OpenDbRequest req) {
         engineLock.writeLock().lock();
+        Path previousPath = this.activeDbPath;
+        boolean previousTemp = this.activeDbTemporary;
         try {
             Path targetPath;
             boolean isTemp;
@@ -462,6 +558,10 @@ public final class TinyDBServer implements AutoCloseable {
                 isTemp = true;
             } else {
                 targetPath = expandHomePath(req.dbPath());
+                if (!isPathAllowedForSocket(socket, targetPath)) {
+                    return new ProtocolMessage.ErrorResponse(
+                            ErrorCodes.PERMISSION_DENIED, "Access to database outside allowed root is denied");
+                }
                 if (!req.createIfMissing() && !Files.exists(targetPath)) {
                     return new ProtocolMessage.ErrorResponse(
                             ErrorCodes.KEY_NOT_FOUND, "Database file not found: " + targetPath);
@@ -484,12 +584,27 @@ public final class TinyDBServer implements AutoCloseable {
 
             closeAllSessionsAndEngineLocked(callerHolder);
 
-            TinyDBEngine nextEngine = openEngine(targetPath);
-            this.engine = nextEngine;
-            this.activeDbPath = targetPath;
-            this.activeDbTemporary = isTemp;
-            this.activeDbMtimeMs = safeLastModifiedMillis(targetPath);
-            return new ProtocolMessage.DbOpenedResponse(targetPath.toString(), isTemp);
+            try {
+                TinyDBEngine nextEngine = openEngine(targetPath);
+                this.engine = nextEngine;
+                this.activeDbPath = targetPath;
+                this.activeDbTemporary = isTemp;
+                this.activeDbMtimeMs = safeLastModifiedMillis(targetPath);
+                return new ProtocolMessage.DbOpenedResponse(targetPath.toString(), isTemp);
+            } catch (RuntimeException openErr) {
+                // Recover previous database so a failed OPEN_DB never leaves the server bricked.
+                if (previousPath != null && Files.exists(previousPath)) {
+                    try {
+                        this.engine = openEngine(previousPath);
+                        this.activeDbPath = previousPath;
+                        this.activeDbTemporary = previousTemp;
+                        this.activeDbMtimeMs = safeLastModifiedMillis(previousPath);
+                    } catch (RuntimeException ignored) {
+                        // Best-effort recovery.
+                    }
+                }
+                throw openErr;
+            }
         } catch (TinyDBNativeException e) {
             return new ProtocolMessage.ErrorResponse(
                     e.errorCode() >= 0 ? e.errorCode() : ErrorCodes.IO_ERROR, e.getMessage());
@@ -502,16 +617,27 @@ public final class TinyDBServer implements AutoCloseable {
     }
 
     private ProtocolMessage.Response handleSaveAs(
-            ClientSessionHolder callerHolder, ProtocolMessage.SaveAsRequest req) {
+            Socket socket, ClientSessionHolder callerHolder, ProtocolMessage.SaveAsRequest req) {
         if (req.targetDbPath().isBlank()) {
             return new ProtocolMessage.ErrorResponse(
                     ErrorCodes.INVALID_ARGUMENT, "Target database path cannot be empty");
         }
         engineLock.writeLock().lock();
+        Path previousPath = this.activeDbPath;
+        boolean previousTemp = this.activeDbTemporary;
         try {
             Path targetPath = expandHomePath(req.targetDbPath());
-            if (!targetPath.getFileName().toString().toLowerCase(Locale.ROOT).endsWith(".db")) {
-                targetPath = targetPath.resolveSibling(targetPath.getFileName().toString() + ".db");
+            Path fileName = targetPath.getFileName();
+            if (fileName == null) {
+                return new ProtocolMessage.ErrorResponse(
+                        ErrorCodes.INVALID_ARGUMENT, "Target database path must include a filename");
+            }
+            if (!fileName.toString().toLowerCase(Locale.ROOT).endsWith(".db")) {
+                targetPath = targetPath.resolveSibling(fileName.toString() + ".db");
+            }
+            if (!isPathAllowedForSocket(socket, targetPath)) {
+                return new ProtocolMessage.ErrorResponse(
+                        ErrorCodes.PERMISSION_DENIED, "Target path outside allowed root is denied");
             }
             Path parent = targetPath.getParent();
             if (parent != null) {
@@ -524,25 +650,40 @@ public final class TinyDBServer implements AutoCloseable {
 
             closeAllSessionsAndEngineLocked(callerHolder);
 
-            if (!oldPath.equals(targetPath)) {
-                if (Files.exists(oldPath)) {
-                    Files.move(oldPath, targetPath, StandardCopyOption.REPLACE_EXISTING);
-                }
-                if (Files.exists(oldWal)) {
-                    if (Files.size(oldWal) > 0) {
-                        Files.move(oldWal, newWal, StandardCopyOption.REPLACE_EXISTING);
-                    } else {
-                        Files.deleteIfExists(oldWal);
+            try {
+                if (!oldPath.equals(targetPath)) {
+                    if (Files.exists(oldPath)) {
+                        Files.move(oldPath, targetPath, StandardCopyOption.REPLACE_EXISTING);
+                    }
+                    if (Files.exists(oldWal)) {
+                        if (Files.size(oldWal) > 0) {
+                            Files.move(oldWal, newWal, StandardCopyOption.REPLACE_EXISTING);
+                        } else {
+                            Files.deleteIfExists(oldWal);
+                        }
                     }
                 }
-            }
 
-            TinyDBEngine nextEngine = openEngine(targetPath);
-            this.engine = nextEngine;
-            this.activeDbPath = targetPath;
-            this.activeDbTemporary = false;
-            this.activeDbMtimeMs = safeLastModifiedMillis(targetPath);
-            return new ProtocolMessage.DbOpenedResponse(targetPath.toString(), false);
+                TinyDBEngine nextEngine = openEngine(targetPath);
+                this.engine = nextEngine;
+                this.activeDbPath = targetPath;
+                this.activeDbTemporary = false;
+                this.activeDbMtimeMs = safeLastModifiedMillis(targetPath);
+                return new ProtocolMessage.DbOpenedResponse(targetPath.toString(), false);
+            } catch (IOException | RuntimeException saveErr) {
+                Path fallback = Files.exists(targetPath) ? targetPath : previousPath;
+                if (fallback != null && Files.exists(fallback)) {
+                    try {
+                        this.engine = openEngine(fallback);
+                        this.activeDbPath = fallback;
+                        this.activeDbTemporary = fallback.equals(previousPath) && previousTemp;
+                        this.activeDbMtimeMs = safeLastModifiedMillis(fallback);
+                    } catch (RuntimeException ignored) {
+                        // Best-effort recovery.
+                    }
+                }
+                throw saveErr;
+            }
         } catch (TinyDBNativeException e) {
             return new ProtocolMessage.ErrorResponse(
                     e.errorCode() >= 0 ? e.errorCode() : ErrorCodes.IO_ERROR, e.getMessage());
@@ -736,14 +877,28 @@ public final class TinyDBServer implements AutoCloseable {
             Thread.currentThread().interrupt();
         }
 
-        TinyDBEngine currentEngine = this.engine;
-        if (currentEngine != null && !currentEngine.isClosed()) {
-            try {
-                currentEngine.checkpoint();
-            } catch (RuntimeException ignored) {
-                // Best-effort checkpoint on shutdown.
+        engineLock.writeLock().lock();
+        try {
+            for (TinyDBSession session : activeSessions) {
+                try {
+                    session.close();
+                } catch (RuntimeException ignored) {
+                    // Best-effort session close on shutdown.
+                }
             }
-            currentEngine.close();
+            activeSessions.clear();
+
+            TinyDBEngine currentEngine = this.engine;
+            if (currentEngine != null && !currentEngine.isClosed()) {
+                try {
+                    currentEngine.checkpoint();
+                } catch (RuntimeException ignored) {
+                    // Best-effort checkpoint on shutdown.
+                }
+                currentEngine.close();
+            }
+        } finally {
+            engineLock.writeLock().unlock();
         }
     }
 }

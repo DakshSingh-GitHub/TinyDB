@@ -13,6 +13,7 @@ namespace tinydb::query {
 class Parser {
 public:
     static constexpr std::size_t MAX_EXPR_DEPTH = 256;
+    static constexpr std::size_t MAX_EXPR_NODES = 1024;
 
     explicit Parser(std::vector<Token> tokens) noexcept : tokens_(std::move(tokens)) {}
 

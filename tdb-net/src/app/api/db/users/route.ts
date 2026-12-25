@@ -135,7 +135,6 @@ export async function PUT(req: Request) {
     const username = (body.username ?? "").trim();
     const password = body.password ?? "";
     const resetToParent = Boolean(body.resetToParent);
-    const parentRole = (body.parentRole ?? "").trim();
 
     if (!username) {
       return NextResponse.json(
@@ -150,9 +149,25 @@ export async function PUT(req: Request) {
       );
     }
 
+    // Never trust client-supplied parentRole; derive server-side from verified session/auth.
+    let resolvedParentRole = "";
+    if (resetToParent) {
+      const target = resolveServerTarget(req);
+      if (isHostedBuiltInTarget(target.host, target.port)) {
+        const googleUser = await verifyGoogleSessionFromRequest(req);
+        if (!googleUser) {
+          return NextResponse.json(
+            { ok: false, error: "Google authentication required to reset to owner session." },
+            { status: 401 }
+          );
+        }
+        resolvedParentRole = "parent_superuser";
+      }
+    }
+
     const { response, wireBytes } = await sendOnSession(
       req,
-      buildDbUserSwitchFrame(username, password, resetToParent, parentRole)
+      buildDbUserSwitchFrame(username, password, resetToParent, resolvedParentRole)
     );
     const elapsedMs = Number((performance.now() - started).toFixed(2));
 

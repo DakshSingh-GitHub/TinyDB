@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -45,8 +46,8 @@ public:
     [[nodiscard]] Result<std::string> explain(std::string_view sql) const;
     [[nodiscard]] Result<void> checkpoint();
     [[nodiscard]] const AuthPrincipal& principal() const noexcept { return principal_; }
-    void set_principal(AuthPrincipal principal) { principal_ = std::move(principal); }
-    [[nodiscard]] bool in_transaction() const noexcept { return active_txn_ != nullptr; }
+    void set_principal(AuthPrincipal principal);
+    [[nodiscard]] bool in_transaction() const noexcept;
     [[nodiscard]] transaction::IsolationLevel isolation_level() const noexcept
     {
         return isolation_level_;
@@ -54,9 +55,12 @@ public:
 
 private:
     friend class Database;
-    explicit Session(Database* db) noexcept : db_(db) {}
+    explicit Session(Database* db, std::shared_ptr<std::atomic<bool>> db_alive = {}) noexcept
+        : db_(db), db_alive_(std::move(db_alive))
+    {}
 
     Database* db_{nullptr};
+    std::shared_ptr<std::atomic<bool>> db_alive_;
     transaction::Transaction* active_txn_{nullptr};
     transaction::IsolationLevel isolation_level_{transaction::IsolationLevel::READ_COMMITTED};
     AuthPrincipal principal_{};
@@ -102,7 +106,7 @@ public:
     [[nodiscard]] DatabaseStats stats() const;
     [[nodiscard]] std::vector<std::string> list_tables() const;
     [[nodiscard]] std::optional<TableInfo> table_schema(std::string_view table_name) const;
-    [[nodiscard]] bool in_transaction() const noexcept { return active_txn_ != nullptr; }
+    [[nodiscard]] bool in_transaction() const noexcept;
 
     [[nodiscard]] Result<void> upsert_user(const Session& actor, std::string_view username,
                                            std::string_view password, UserRole role,
@@ -144,7 +148,8 @@ private:
     std::unique_ptr<query::Catalog> catalog_;
     std::unique_ptr<query::QueryEngine> query_engine_;
 
-    Session default_session_{this};
+    std::shared_ptr<std::atomic<bool>> alive_{std::make_shared<std::atomic<bool>>(true)};
+    Session default_session_{this, alive_};
     transaction::Transaction* active_txn_{nullptr};
     RecoveryStats last_recovery_{};
     bool crashed_{false};

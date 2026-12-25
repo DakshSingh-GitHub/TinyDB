@@ -330,15 +330,21 @@ Result<void> SlottedPage::insert_tuple_at(SlotID slot_id, std::span<const std::b
         return {};
     }
 
+    // Verify enough space exists after reclaiming old slot before mutating/compacting.
+    const std::size_t existing_len =
+        (!existing.is_tombstone() && !existing.is_forwarded()) ? existing.length() : 0;
+    if (free_space() < tuple_bytes.size() &&
+        reclaimable_free_space() + existing_len < tuple_bytes.size()) {
+        return make_error(ErrorCode::OutOfMemory, "Not enough space to restore slot");
+    }
+
     // Mark tombstone first so compaction excludes the old payload if we need to compact.
     write_slot(slot_id, SlotEntry{0, SLOT_FLAG_TOMBSTONE});
     if (free_space() < tuple_bytes.size()) {
         if (auto res = compact(); !res) {
-            write_slot(slot_id, existing);
             return res;
         }
         if (free_space() < tuple_bytes.size()) {
-            write_slot(slot_id, existing);
             return make_error(ErrorCode::OutOfMemory, "Not enough space to restore slot");
         }
     }

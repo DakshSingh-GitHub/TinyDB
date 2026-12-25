@@ -4,7 +4,7 @@ import path from "node:path";
 import { isHostedBuiltInTarget } from "@/lib/device-auth";
 import { verifyGoogleSessionFromRequest } from "@/lib/firebase-admin";
 import { deleteUserDbFromCloudAndLocal } from "@/lib/cloud-storage";
-import { resolveServerTarget } from "@/lib/session-pool";
+import { getSession, resolveServerTarget } from "@/lib/session-pool";
 
 export const runtime = "nodejs";
 
@@ -29,6 +29,17 @@ export async function POST(req: Request) {
         return NextResponse.json(
           { ok: false, error: "Please sign in with Google first." },
           { status: 401 }
+        );
+      }
+      const activeSession = getSession(req.headers.get("x-tinydb-session")?.trim());
+      if (
+        activeSession &&
+        activeSession.role !== "parent_superuser" &&
+        activeSession.role !== "admin"
+      ) {
+        return NextResponse.json(
+          { ok: false, error: "Deleting databases requires admin or owner privileges." },
+          { status: 403 }
         );
       }
       const deleted = await deleteUserDbFromCloudAndLocal(googleUser.uid, dbPath);

@@ -54,7 +54,7 @@ export function parseCookieValue(cookieHeader: string | null, name: string): str
 }
 
 export async function verifyGoogleIdToken(idToken: string): Promise<VerifiedGoogleUser> {
-  const decoded = await getAdminAuth().verifyIdToken(idToken, false);
+  const decoded = await getAdminAuth().verifyIdToken(idToken, true);
   return {
     uid: decoded.uid,
     email: decoded.email,
@@ -82,7 +82,7 @@ export async function verifyGoogleSessionFromRequest(
   const sessionCookie = parseCookieValue(req.headers.get("cookie"), SESSION_COOKIE_NAME);
   if (sessionCookie) {
     try {
-      const decoded = await getAdminAuth().verifySessionCookie(sessionCookie, false);
+      const decoded = await getAdminAuth().verifySessionCookie(sessionCookie, true);
       return {
         uid: decoded.uid,
         email: decoded.email,

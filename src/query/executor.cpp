@@ -508,26 +508,34 @@ Result<Value> evaluate_expr(const Expr& expr, const TableInfo* schema, const Tup
     }
 
     if (const auto* bin = std::get_if<BinaryExpr>(&expr.node)) {
-        // Logical AND / OR with 3-valued SQL logic.
+        // Logical AND / OR with 3-valued SQL logic and short-circuiting.
         if (bin->op == BinaryOp::AND || bin->op == BinaryOp::OR) {
-            auto lv = evaluate_expr(*bin->left, schema, tuple);
-            if (!lv) return lv;
-            auto rv = evaluate_expr(*bin->right, schema, tuple);
-            if (!rv) return rv;
-
             auto to_tribool = [](const Value& v) -> Result<std::optional<bool>> {
                 if (is_null(v)) return std::optional<bool>{std::nullopt};
                 if (const auto* b = std::get_if<bool>(&v)) return std::optional<bool>{*b};
                 return make_error(ErrorCode::SemanticError,
                                   "Logical operator requires boolean operands");
             };
+
+            auto lv = evaluate_expr(*bin->left, schema, tuple);
+            if (!lv) return lv;
             auto lb = to_tribool(*lv);
             if (!lb) return std::unexpected(lb.error());
+
+            if (bin->op == BinaryOp::AND && lb->has_value() && !**lb) {
+                return Value{false};
+            }
+            if (bin->op == BinaryOp::OR && lb->has_value() && **lb) {
+                return Value{true};
+            }
+
+            auto rv = evaluate_expr(*bin->right, schema, tuple);
+            if (!rv) return rv;
             auto rb = to_tribool(*rv);
             if (!rb) return std::unexpected(rb.error());
 
             if (bin->op == BinaryOp::AND) {
-                if ((lb->has_value() && !**lb) || (rb->has_value() && !**rb)) {
+                if (rb->has_value() && !**rb) {
                     return Value{false};
                 }
                 if (lb->has_value() && rb->has_value()) {
@@ -535,7 +543,7 @@ Result<Value> evaluate_expr(const Expr& expr, const TableInfo* schema, const Tup
                 }
                 return Value{std::monostate{}};
             } else {
-                if ((lb->has_value() && **lb) || (rb->has_value() && **rb)) {
+                if (rb->has_value() && **rb) {
                     return Value{true};
                 }
                 if (lb->has_value() && rb->has_value()) {
@@ -812,8 +820,10 @@ Result<std::optional<Tuple>> IndexScanExecutor::next()
         if (!resolved->has_value()) {
             continue;
         }
-        RID cur_rid = **resolved;
-        for (int hop = 0; hop < 64 && cur_rid.is_valid(); ++hop) {
+        const RID head_rid = **resolved;
+        RID cur_rid = head_rid;
+        std::unordered_set<RID, transaction::RIDHash> visited_versions;
+        while (cur_rid.is_valid() && visited_versions.insert(cur_rid).second) {
             auto guard = ctx_.buffer_pool->fetch_page_read(cur_rid.page_id);
             if (!guard) {
                 return std::unexpected(guard.error());
@@ -832,14 +842,15 @@ Result<std::optional<Tuple>> IndexScanExecutor::next()
                 if (ctx_.txn_manager != nullptr && ctx_.txn != nullptr &&
                     ctx_.txn->isolation_level == transaction::IsolationLevel::SERIALIZABLE) {
                     ctx_.txn_manager->mvcc_manager().record_siread_tuple(ctx_.txn->txn_id,
-                                                                         cur_rid);
+                                                                         head_rid);
                 }
                 auto payload = transaction::MvccManager::decode_payload(*raw);
                 auto tuple = deserialize_tuple(payload);
                 if (!tuple) {
                     return std::unexpected(tuple.error());
                 }
-                last_rid_ = cur_rid;
+                // Always report the head RID so parent DML executors update/delete the head slot.
+                last_rid_ = head_rid;
                 return std::move(*tuple);
             }
             if (ctx_.txn_manager != nullptr && ctx_.txn != nullptr &&
@@ -1480,8 +1491,18 @@ Result<std::optional<Tuple>> DeleteExecutor::next()
             }
         }
 
-        // Remove from all indexes first.
+        // Remove from indexes: for non-unique indexes under active concurrent MVCC
+        // snapshots, defer physical index removal to VACUUM so older snapshots still
+        // see the logically deleted row via IndexScan. Unique indexes must remove
+        // immediately so subsequent INSERTs of the same key succeed.
+        const bool has_older_active_snapshot =
+            ctx_.txn != nullptr && ctx_.txn_manager != nullptr &&
+            ctx_.txn_manager->mvcc_manager().oldest_active_xmin(
+                ctx_.txn_manager->next_txn_id()) < writer_tid;
         for (std::size_t idx_pos = 0; idx_pos < table_->indexes.size(); ++idx_pos) {
+            if (has_older_active_snapshot && !table_->indexes[idx_pos].is_unique) {
+                continue;
+            }
             const uint32_t col_idx = table_->indexes[idx_pos].column_index;
             if (is_null(tuple[col_idx])) {
                 continue;

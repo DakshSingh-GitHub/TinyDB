@@ -73,12 +73,14 @@ Result<void> WALManager::flush_locked()
     if (auto res = disk_manager_->append_wal(log_buffer_); !res) {
         return std::unexpected(res.error());
     }
+    // Clear log_buffer_ immediately after append_wal succeeds so a subsequent
+    // sync_wal() failure cannot cause duplicate WAL records on retry.
+    log_buffer_.clear();
     if (sync_on_flush_) {
         if (auto res = disk_manager_->sync_wal(); !res) {
             return res;
         }
     }
-    log_buffer_.clear();
     flushed_lsn_.store(buffered_max_lsn_, std::memory_order_release);
     return {};
 }

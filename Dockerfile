@@ -45,7 +45,10 @@ RUN npm run build
 # Stage 4: Combined runtime (Java 25 JRE + Node.js 22 + libtinydb.so + Next.js)
 FROM eclipse-temurin:25-jre
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    libstdc++6 ca-certificates && rm -rf /var/lib/apt/lists/*
+    libstdc++6 ca-certificates && rm -rf /var/lib/apt/lists/* \
+    && groupadd --system tinydb && useradd --system --gid tinydb --create-home tinydb \
+    && mkdir -p /opt/tinydb/lib /data/.tinydb /app \
+    && chown -R tinydb:tinydb /opt/tinydb /data /app
 
 COPY --from=web-builder /usr/local/bin/node /usr/local/bin/node
 
@@ -59,7 +62,9 @@ COPY --from=web-builder /src/tdb-net/.next/static ./.next/static
 COPY --from=web-builder /src/tdb-net/public ./public
 
 COPY docker/entrypoint.sh /opt/tinydb/entrypoint.sh
-RUN chmod +x /opt/tinydb/entrypoint.sh && node -v && java -version
+RUN chmod +x /opt/tinydb/entrypoint.sh && chown -R tinydb:tinydb /opt/tinydb /app /data && node -v && java -version
+
+USER tinydb
 
 ENV NODE_ENV=production \
     NEXT_TELEMETRY_DISABLED=1 \
