@@ -26,5 +26,19 @@ tinydb-studio/node_modules/
 tinydb-studio/.next/
 tinydb-studio/out/
 
-tdb-net/node_modules
-tdb-net/.next
+tdb-net/node_modules/
+tdb-net/.next/
+tdb-net/out/
+tdb-net/tsconfig.tsbuildinfo
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+**/.env
+**/.env.*
+!**/.env.example
+
+# OS files
+.DS_Store
+**/.DS_Store

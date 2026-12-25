@@ -7,6 +7,9 @@ build/
 tdb-net/node_modules
 tdb-net/.next
 tdb-net/out
+**/.env
+**/.env.*
+!**/.env.example
 tinydb-net/target
 tinydb-net/*/target
 *.log
