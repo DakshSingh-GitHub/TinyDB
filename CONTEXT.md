@@ -165,7 +165,7 @@ A full codebase audit across the C++23 core (`include/`, `src/`), Java 25 FFM/se
 
 - **GCP Project:** `vlyxir-96a0b`
 - **Cloud Run Service:** `tinydb-studio` (`us-central1`, `--max-instances 1`)
-- **Latest Deployed Revision:** `tinydb-studio-00021-hpv` (`sha256:70456480849ea81dea20261404f176d161a92646c8e62b8386e87c6cf621863c`, 100% traffic)
+- **Latest Deployed Revision:** `tinydb-studio-00022-9ng` (`sha256:d8d9698165993b026c07f34809dfe76e132e4c58047fff65679f9fed55cbb2af`, 100% traffic)
 - **Service URL:** `https://tinydb-studio-1010324864813.us-central1.run.app`
 - **Firebase Hosting Site:** `tinydb-net` (`https://tinydb-net.web.app`) rewriting `**` → Cloud Run `tinydb-studio`
 - **Container (`Dockerfile`):** Multi-stage build compiling C++23 `libtinydb.so`, Java 25 `tinydb-server.jar`, and Next.js 15 standalone `tdb-net`, launched together via `docker/entrypoint.sh`.
