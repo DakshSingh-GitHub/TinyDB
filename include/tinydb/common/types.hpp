@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <compare>
 #include <cstdint>
 #include <limits>
@@ -44,6 +45,8 @@ enum class DataType : uint8_t {
     TIMESTAMP = 6,
     DATE = 7,
     JSON = 8,
+    NUMERIC = 9,
+    UUID = 10,
 };
 
 struct BlobValue {
@@ -69,8 +72,24 @@ struct JsonValue {
     auto operator<=>(const JsonValue&) const = default;
 };
 
+// 128-bit two's-complement exact decimal: value = unscaled * 10^(-scale), scale in [0..38].
+struct NumericValue {
+    int64_t hi{0};
+    uint64_t lo{0};
+    uint8_t scale{0};
+
+    [[nodiscard]] bool operator==(const NumericValue& other) const noexcept;
+    [[nodiscard]] std::strong_ordering operator<=>(const NumericValue& other) const noexcept;
+};
+
+// RFC 4122 128-bit UUID.
+struct UuidValue {
+    std::array<uint8_t, 16> bytes{};
+    constexpr auto operator<=>(const UuidValue&) const = default;
+};
+
 using Value = std::variant<std::monostate, int64_t, double, std::string, bool, BlobValue,
-                           TimestampValue, DateValue, JsonValue>;
+                           TimestampValue, DateValue, JsonValue, NumericValue, UuidValue>;
 using Tuple = std::vector<Value>;
 
 [[nodiscard]] DataType value_type(const Value& value) noexcept;
@@ -86,6 +105,28 @@ using Tuple = std::vector<Value>;
 [[nodiscard]] std::optional<BlobValue> parse_hex_blob(std::string_view hex);
 [[nodiscard]] std::string format_hex_blob(const BlobValue& blob);
 [[nodiscard]] bool is_valid_json(std::string_view text) noexcept;
+
+// Exact decimal (NUMERIC) helpers.
+[[nodiscard]] std::optional<NumericValue> parse_numeric(std::string_view text) noexcept;
+[[nodiscard]] std::string format_numeric(const NumericValue& num);
+[[nodiscard]] std::optional<NumericValue> rescale_numeric(const NumericValue& num,
+                                                          uint8_t target_scale) noexcept;
+[[nodiscard]] std::optional<NumericValue> numeric_add(const NumericValue& a,
+                                                      const NumericValue& b) noexcept;
+[[nodiscard]] std::optional<NumericValue> numeric_sub(const NumericValue& a,
+                                                      const NumericValue& b) noexcept;
+[[nodiscard]] std::optional<NumericValue> numeric_mul(const NumericValue& a,
+                                                      const NumericValue& b) noexcept;
+[[nodiscard]] std::optional<NumericValue> numeric_div(const NumericValue& a,
+                                                      const NumericValue& b) noexcept;
+[[nodiscard]] std::optional<NumericValue> numeric_negate(const NumericValue& a) noexcept;
+[[nodiscard]] double numeric_to_double(const NumericValue& num) noexcept;
+[[nodiscard]] int compare_numeric(const NumericValue& a, const NumericValue& b) noexcept;
+
+// RFC 4122 UUID helpers.
+[[nodiscard]] std::optional<UuidValue> parse_uuid(std::string_view text) noexcept;
+[[nodiscard]] std::string format_uuid(const UuidValue& uuid);
+[[nodiscard]] UuidValue generate_random_uuid();
 
 // SQL-style comparison: returns std::nullopt if either operand is NULL or types are incompatible.
 // Supports INT64 <-> DOUBLE numeric promotion and DATE <-> TIMESTAMP comparison.

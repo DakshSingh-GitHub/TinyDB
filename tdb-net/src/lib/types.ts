@@ -7,7 +7,9 @@ export type WireDataType =
   | "BLOB"
   | "TIMESTAMP"
   | "DATE"
-  | "JSON";
+  | "JSON"
+  | "NUMERIC"
+  | "UUID";
 
 export interface WireCell {
   type: WireDataType;

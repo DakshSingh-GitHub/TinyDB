@@ -15,7 +15,9 @@ public:
     static constexpr std::size_t MAX_EXPR_DEPTH = 256;
     static constexpr std::size_t MAX_EXPR_NODES = 1024;
 
-    explicit Parser(std::vector<Token> tokens) noexcept : tokens_(std::move(tokens)) {}
+    explicit Parser(std::vector<Token> tokens, std::string_view raw_sql = {}) noexcept
+        : tokens_(std::move(tokens)), raw_sql_(raw_sql)
+    {}
 
     [[nodiscard]] static Result<std::vector<Statement>> parse_sql(std::string_view sql);
     [[nodiscard]] static Result<Statement> parse_single(std::string_view sql);
@@ -34,13 +36,16 @@ private:
     [[nodiscard]] Result<Statement> parse_statement();
     [[nodiscard]] Result<Statement> parse_create();
     [[nodiscard]] Result<Statement> parse_create_table();
-    [[nodiscard]] Result<Statement> parse_create_index(bool unique);
+    [[nodiscard]] Result<Statement> parse_create_index(bool unique, bool is_fulltext = false);
+    [[nodiscard]] Result<Statement> parse_create_view(bool or_replace);
+    [[nodiscard]] Result<Statement> parse_create_trigger();
     [[nodiscard]] Result<Statement> parse_drop();
     [[nodiscard]] Result<Statement> parse_alter();
     [[nodiscard]] Result<std::vector<SelectItem>> parse_returning_clause();
     [[nodiscard]] Result<Statement> parse_insert();
     [[nodiscard]] Result<Statement> parse_select();
     [[nodiscard]] Result<SelectStmt> parse_select_stmt();
+    [[nodiscard]] Result<SelectStmt> parse_select_core();
     [[nodiscard]] Result<TableRef> parse_table_ref();
     [[nodiscard]] Result<Statement> parse_with();
     [[nodiscard]] Result<Statement> parse_update();
@@ -62,6 +67,7 @@ private:
     [[nodiscard]] Result<ExprPtr> parse_primary();
 
     std::vector<Token> tokens_;
+    std::string_view raw_sql_{};
     std::size_t pos_{0};
     std::size_t expr_depth_{0};
     uint32_t next_qmark_param_{0};

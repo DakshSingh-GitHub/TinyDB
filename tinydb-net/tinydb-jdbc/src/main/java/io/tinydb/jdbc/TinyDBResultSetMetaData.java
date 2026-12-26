@@ -58,6 +58,8 @@ public final class TinyDBResultSetMetaData implements ResultSetMetaData {
             case TIMESTAMP -> Types.TIMESTAMP;
             case DATE -> Types.DATE;
             case JSON -> Types.VARCHAR;
+            case NUMERIC -> Types.NUMERIC;
+            case UUID -> Types.OTHER;
             case NULL -> Types.NULL;
         };
     }
@@ -73,6 +75,8 @@ public final class TinyDBResultSetMetaData implements ResultSetMetaData {
             case TIMESTAMP -> "TIMESTAMP";
             case DATE -> "DATE";
             case JSON -> "JSON";
+            case NUMERIC -> "NUMERIC";
+            case UUID -> "UUID";
             case NULL -> "NULL";
         };
     }
@@ -83,6 +87,8 @@ public final class TinyDBResultSetMetaData implements ResultSetMetaData {
             case INT64 -> Long.class.getName();
             case DOUBLE -> Double.class.getName();
             case VARCHAR, JSON -> String.class.getName();
+            case NUMERIC -> java.math.BigDecimal.class.getName();
+            case UUID -> java.util.UUID.class.getName();
             case BOOL -> Boolean.class.getName();
             case BLOB -> byte[].class.getName();
             case TIMESTAMP -> java.sql.Timestamp.class.getName();
@@ -100,7 +106,7 @@ public final class TinyDBResultSetMetaData implements ResultSetMetaData {
     @Override
     public boolean isSigned(int column) throws SQLException {
         DataType type = columnTypes[checkColumnIndex(column)];
-        return type == DataType.INT64 || type == DataType.DOUBLE;
+        return type == DataType.INT64 || type == DataType.DOUBLE || type == DataType.NUMERIC;
     }
 
     @Override
@@ -134,6 +140,8 @@ public final class TinyDBResultSetMetaData implements ResultSetMetaData {
             case DOUBLE -> 24;
             case BOOL -> 5;
             case VARCHAR, JSON, BLOB -> 255;
+            case NUMERIC -> 40;
+            case UUID -> 36;
             case TIMESTAMP -> 26;
             case DATE -> 10;
             case NULL -> 4;
@@ -155,6 +163,8 @@ public final class TinyDBResultSetMetaData implements ResultSetMetaData {
             case TIMESTAMP -> 26;
             case DATE -> 10;
             case VARCHAR, BLOB, JSON, NULL -> 0;
+            case NUMERIC -> 38;
+            case UUID -> 36;
         };
     }
 

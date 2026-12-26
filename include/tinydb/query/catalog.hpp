@@ -25,6 +25,7 @@ struct ColumnDef {
     bool primary_key{false};
     std::string table_qualifier; // transient: set for joined/aliased schemas
     std::optional<Value> default_value;
+    bool auto_increment{false};
 };
 
 struct ForeignKeyDef {
@@ -42,6 +43,7 @@ struct IndexInfo {
     DataType key_type{DataType::INT64};
     PageID root_page_id{INVALID_PAGE_ID};
     bool is_unique{false};
+    bool is_fulltext{false};
     std::shared_ptr<std::shared_mutex> tree_latch{std::make_shared<std::shared_mutex>()};
     std::vector<uint32_t> column_indices; // populated for composite indexes (size > 1)
     std::vector<std::string> column_names;
@@ -58,12 +60,37 @@ struct TableInfo {
     std::shared_ptr<std::mutex> heap_mutex{std::make_shared<std::mutex>()};
     std::vector<std::string> check_constraints;
     std::vector<ForeignKeyDef> foreign_keys;
+    int64_t next_auto_inc_id{1};
 
     [[nodiscard]] std::optional<std::size_t> find_column(std::string_view col_name) const noexcept;
     [[nodiscard]] Result<std::size_t> resolve_column(std::string_view tbl_name,
                                                      std::string_view col_name) const;
     [[nodiscard]] const IndexInfo* find_index_for_column(std::size_t col_idx) const noexcept;
     [[nodiscard]] IndexInfo* find_index_by_name(std::string_view idx_name) noexcept;
+};
+
+struct ViewInfo {
+    std::string name;
+    std::string select_sql;
+};
+
+enum class TriggerTiming : uint8_t {
+    BEFORE = 0,
+    AFTER = 1,
+};
+
+enum class TriggerEvent : uint8_t {
+    INSERT = 0,
+    UPDATE = 1,
+    DELETE = 2,
+};
+
+struct TriggerInfo {
+    std::string name;
+    std::string table_name;
+    TriggerTiming timing{TriggerTiming::BEFORE};
+    TriggerEvent event{TriggerEvent::INSERT};
+    std::string body_sql;
 };
 
 [[nodiscard]] std::string to_lower_ascii(std::string_view text);
@@ -105,6 +132,23 @@ public:
 
     [[nodiscard]] bool index_exists(std::string_view index_name) const noexcept;
 
+    [[nodiscard]] Result<void> create_view(ViewInfo view, bool or_replace,
+                                           transaction::Transaction* txn = nullptr);
+    [[nodiscard]] Result<void> drop_view(std::string_view view_name,
+                                         transaction::Transaction* txn = nullptr);
+    [[nodiscard]] std::optional<ViewInfo> get_view(std::string_view view_name) const;
+    [[nodiscard]] std::vector<ViewInfo> list_views() const;
+
+    [[nodiscard]] Result<void> create_trigger(TriggerInfo trigger,
+                                              transaction::Transaction* txn = nullptr);
+    [[nodiscard]] Result<void> drop_trigger(std::string_view trigger_name,
+                                            transaction::Transaction* txn = nullptr);
+    [[nodiscard]] std::optional<TriggerInfo> get_trigger(std::string_view trigger_name) const;
+    [[nodiscard]] std::vector<TriggerInfo> list_triggers() const;
+    [[nodiscard]] std::vector<TriggerInfo> triggers_for(std::string_view table_name,
+                                                        TriggerTiming timing,
+                                                        TriggerEvent event) const;
+
 private:
     static constexpr std::size_t PAGE0_HEADER_SIZE = 24;
     static constexpr std::size_t OVERFLOW_HEADER_SIZE = 12;
@@ -115,6 +159,8 @@ private:
     storage::BufferPool* buffer_pool_;
     transaction::TransactionManager* txn_manager_{nullptr};
     std::map<std::string, std::shared_ptr<TableInfo>> tables_;
+    std::map<std::string, ViewInfo> views_;
+    std::map<std::string, TriggerInfo> triggers_;
     mutable std::recursive_mutex mutex_;
 };
 

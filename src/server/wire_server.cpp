@@ -198,6 +198,12 @@ struct BeWriter {
         } else if (const auto* jv = std::get_if<JsonValue>(&val)) {
             u8(static_cast<uint8_t>(DataType::JSON));
             str(jv->json);
+        } else if (const auto* nv = std::get_if<NumericValue>(&val)) {
+            u8(static_cast<uint8_t>(DataType::NUMERIC));
+            str(format_numeric(*nv));
+        } else if (const auto* uv = std::get_if<UuidValue>(&val)) {
+            u8(static_cast<uint8_t>(DataType::UUID));
+            bytes(uv->bytes.data(), uv->bytes.size());
         } else {
             u8(static_cast<uint8_t>(DataType::NULL_TYPE));
         }
@@ -330,6 +336,25 @@ struct BeReader {
             std::string s;
             if (!str(s) || !is_valid_json(s)) return false;
             out = JsonValue{std::move(s)};
+            return true;
+        }
+        case DataType::NUMERIC: {
+            std::string s;
+            if (!str(s)) return false;
+            auto num = parse_numeric(s);
+            if (!num.has_value()) return false;
+            out = *num;
+            return true;
+        }
+        case DataType::UUID: {
+            int32_t len = 0;
+            if (!i32(len) || len != 16 || static_cast<std::size_t>(len) > rem()) {
+                return false;
+            }
+            UuidValue uv{};
+            std::memcpy(uv.bytes.data(), p + pos, 16);
+            pos += 16;
+            out = uv;
             return true;
         }
         }

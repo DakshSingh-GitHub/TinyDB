@@ -415,6 +415,8 @@ Result<QueryResult> Database::vacuum_full_locked(Session& session,
             table_names.emplace_back(internal_name);
         }
     }
+    const std::vector<query::ViewInfo> saved_views = catalog_->list_views();
+    const std::vector<query::TriggerInfo> saved_triggers = catalog_->list_triggers();
     dumps.reserve(table_names.size());
     uint64_t total_rows = 0;
 
@@ -463,6 +465,7 @@ Result<QueryResult> Database::vacuum_full_locked(Session& session,
             fresh.columns = dump.schema.columns;
             fresh.check_constraints = dump.schema.check_constraints;
             fresh.foreign_keys = dump.schema.foreign_keys;
+            fresh.next_auto_inc_id = dump.schema.next_auto_inc_id;
             fresh.first_heap_page_id = INVALID_PAGE_ID;
             fresh.last_heap_page_id = INVALID_PAGE_ID;
 
@@ -490,6 +493,7 @@ Result<QueryResult> Database::vacuum_full_locked(Session& session,
                 fresh_idx.key_type = idx.key_type;
                 fresh_idx.root_page_id = tree_res->root_page_id();
                 fresh_idx.is_unique = idx.is_unique;
+                fresh_idx.is_fulltext = idx.is_fulltext;
                 fresh_idx.column_indices = idx.column_indices;
                 fresh_idx.column_names = idx.column_names;
                 if (auto ar = tmp_db.catalog_->add_index(dump.schema.name, std::move(fresh_idx));
@@ -504,6 +508,21 @@ Result<QueryResult> Database::vacuum_full_locked(Session& session,
                 tmp_db_res->reset();
                 cleanup_tmp();
                 return std::unexpected(lr.error());
+            }
+        }
+
+        for (const auto& v : saved_views) {
+            if (auto vr = tmp_db.catalog_->create_view(v, true, nullptr); !vr) {
+                tmp_db_res->reset();
+                cleanup_tmp();
+                return std::unexpected(vr.error());
+            }
+        }
+        for (const auto& tr : saved_triggers) {
+            if (auto trr = tmp_db.catalog_->create_trigger(tr, nullptr); !trr) {
+                tmp_db_res->reset();
+                cleanup_tmp();
+                return std::unexpected(trr.error());
             }
         }
 
@@ -653,7 +672,11 @@ Result<QueryResult> Database::execute_statement_on_session(Session& session,
         std::holds_alternative<query::DropTableStmt>(stmt) ||
         std::holds_alternative<query::DropIndexStmt>(stmt) ||
         std::holds_alternative<query::AlterTableStmt>(stmt) ||
-        std::holds_alternative<query::CreateIndexStmt>(stmt);
+        std::holds_alternative<query::CreateIndexStmt>(stmt) ||
+        std::holds_alternative<query::CreateViewStmt>(stmt) ||
+        std::holds_alternative<query::DropViewStmt>(stmt) ||
+        std::holds_alternative<query::CreateTriggerStmt>(stmt) ||
+        std::holds_alternative<query::DropTriggerStmt>(stmt);
     const bool is_ddl_or_vacuum =
         is_ddl_stmt ||
         std::holds_alternative<query::VacuumStmt>(stmt) ||

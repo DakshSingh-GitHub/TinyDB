@@ -539,6 +539,17 @@ public final class ProtocolCodec {
                 dos.writeByte(DataType.JSON.tag());
                 writeString(dos, jv.value());
             }
+            case WireValue.NumericValue nv -> {
+                dos.writeByte(DataType.NUMERIC.tag());
+                writeString(dos, nv.value());
+            }
+            case WireValue.UuidValue uv -> {
+                dos.writeByte(DataType.UUID.tag());
+                java.util.UUID parsed = java.util.UUID.fromString(uv.value());
+                dos.writeInt(16);
+                dos.writeLong(parsed.getMostSignificantBits());
+                dos.writeLong(parsed.getLeastSignificantBits());
+            }
         }
     }
 
@@ -565,6 +576,16 @@ public final class ProtocolCodec {
             case TIMESTAMP -> new WireValue.TimestampValue(readLong(buf));
             case DATE -> new WireValue.DateValue(readInt(buf));
             case JSON -> new WireValue.JsonValue(readString(buf));
+            case NUMERIC -> new WireValue.NumericValue(readString(buf));
+            case UUID -> {
+                int len = readNonNegativeInt(buf, "uuid length");
+                if (len != 16 || len > buf.remaining()) {
+                    throw new ProtocolException("Invalid UUID wire length: " + len);
+                }
+                long msb = buf.getLong();
+                long lsb = buf.getLong();
+                yield new WireValue.UuidValue(new java.util.UUID(msb, lsb).toString());
+            }
         };
     }
 

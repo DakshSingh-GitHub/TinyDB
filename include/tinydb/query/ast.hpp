@@ -71,16 +71,29 @@ struct BinaryExpr {
     ExprPtr right;
 };
 
+struct OrderByItem {
+    std::string column_name;
+    bool ascending{true};
+    ExprPtr expr; // non-null for general ORDER BY expressions
+};
+
+struct WindowSpec {
+    std::vector<ExprPtr> partition_by;
+    std::vector<OrderByItem> order_by;
+};
+
 struct FunctionCallExpr {
     std::string name; // normalized lowercase function name
     std::vector<ExprPtr> args;
     bool distinct{false};
     bool is_star{false};
+    std::optional<WindowSpec> window_spec;
 };
 
 struct CastExpr {
     ExprPtr expr;
     DataType target_type{DataType::VARCHAR};
+    int32_t target_scale{-1};
 };
 
 struct CaseWhenBranch {
@@ -169,7 +182,21 @@ struct CreateIndexStmt {
     std::string table_name;
     std::string column_name;
     bool unique{false};
+    bool is_fulltext{false};
     std::vector<std::string> column_names; // populated for composite indexes
+};
+
+struct CreateTriggerStmt {
+    std::string trigger_name;
+    TriggerTiming timing{TriggerTiming::BEFORE};
+    TriggerEvent event{TriggerEvent::INSERT};
+    std::string table_name;
+    std::string body_sql;
+};
+
+struct DropTriggerStmt {
+    std::string trigger_name;
+    bool if_exists{false};
 };
 
 struct Assignment {
@@ -203,12 +230,6 @@ struct InsertStmt {
     std::vector<SelectItem> returning;
 };
 
-struct OrderByItem {
-    std::string column_name;
-    bool ascending{true};
-    ExprPtr expr; // non-null for general ORDER BY expressions
-};
-
 enum class JoinType : uint8_t {
     INNER,
     LEFT,
@@ -228,6 +249,20 @@ struct JoinClause {
     ExprPtr on_condition;
 };
 
+enum class SetOpKind : uint8_t {
+    UNION,
+    UNION_ALL,
+    INTERSECT,
+    INTERSECT_ALL,
+    EXCEPT,
+    EXCEPT_ALL,
+};
+
+struct SetOpClause {
+    SetOpKind op{SetOpKind::UNION};
+    std::unique_ptr<SelectStmt> rhs;
+};
+
 struct CteDef {
     std::string name;
     std::unique_ptr<SelectStmt> query;
@@ -243,9 +278,22 @@ struct SelectStmt {
     ExprPtr where_clause;
     std::vector<ExprPtr> group_by;
     ExprPtr having_clause;
+    std::vector<SetOpClause> set_ops;
     std::vector<OrderByItem> order_by;
     std::optional<uint64_t> limit;
     std::optional<uint64_t> offset;
+};
+
+struct CreateViewStmt {
+    std::string view_name;
+    std::string select_sql;
+    bool or_replace{false};
+    bool if_not_exists{false};
+};
+
+struct DropViewStmt {
+    std::string view_name;
+    bool if_exists{false};
 };
 
 struct UpdateStmt {
@@ -297,8 +345,9 @@ struct AnalyzeStmt {
 
 using Statement =
     std::variant<CreateTableStmt, DropTableStmt, DropIndexStmt, AlterTableStmt, CreateIndexStmt,
-                 InsertStmt, SelectStmt, UpdateStmt, DeleteStmt, BeginStmt, CommitStmt,
-                 RollbackStmt, SavepointStmt, ReleaseSavepointStmt, RollbackToSavepointStmt,
+                 CreateViewStmt, DropViewStmt, CreateTriggerStmt, DropTriggerStmt, InsertStmt,
+                 SelectStmt, UpdateStmt, DeleteStmt, BeginStmt, CommitStmt, RollbackStmt,
+                 SavepointStmt, ReleaseSavepointStmt, RollbackToSavepointStmt,
                  PrepareTransactionStmt, CommitPreparedStmt, RollbackPreparedStmt,
                  SetIsolationLevelStmt, VacuumStmt, AnalyzeStmt>;
 

@@ -20,6 +20,7 @@ add_library(tinydb_core STATIC
     src/common/types.cpp
     src/database.cpp
     src/index/bplus_tree.cpp
+    src/index/fts_index.cpp
     src/query/catalog.cpp
     src/query/executor.cpp
     src/query/lexer.cpp

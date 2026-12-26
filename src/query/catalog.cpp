@@ -244,7 +244,141 @@ Result<std::vector<std::byte>> Catalog::serialize_catalog() const
         }
     }
 
-    buf.resize(w.position());
+    // Format v4 tail ("TDB4"): extensible tagged TLV sections (1=views, 2=auto_inc, 3=triggers, 4=fts).
+    static constexpr uint32_t kCatalogV4Magic = 0x54444234U; // "TDB4"
+    static constexpr uint32_t kTdb4TagViews = 1U;
+    static constexpr uint32_t kTdb4TagAutoInc = 2U;
+    static constexpr uint32_t kTdb4TagTriggers = 3U;
+    static constexpr uint32_t kTdb4TagFts = 4U;
+
+    std::vector<std::byte> views_sec;
+    {
+        std::size_t vsz = 4;
+        for (const auto& [k, v] : views_) {
+            (void)k;
+            vsz += 4 + v.name.size() + 4 + v.select_sql.size();
+        }
+        views_sec.resize(vsz);
+        BinaryWriter vw(views_sec);
+        if (auto r = vw.write_u32(static_cast<uint32_t>(views_.size())); !r) {
+            return std::unexpected(r.error());
+        }
+        for (const auto& [k, v] : views_) {
+            (void)k;
+            if (auto r = vw.write_string(v.name); !r) return std::unexpected(r.error());
+            if (auto r = vw.write_string(v.select_sql); !r) return std::unexpected(r.error());
+        }
+        views_sec.resize(vw.position());
+    }
+
+    std::vector<std::byte> autoinc_sec;
+    {
+        std::size_t asz = 4;
+        for (const auto& [k, tp] : tables_) {
+            (void)k;
+            asz += 4 + tp->name.size() + 8 + 4 + tp->columns.size();
+        }
+        autoinc_sec.resize(asz);
+        BinaryWriter aw(autoinc_sec);
+        if (auto r = aw.write_u32(static_cast<uint32_t>(tables_.size())); !r) {
+            return std::unexpected(r.error());
+        }
+        for (const auto& [k, tp] : tables_) {
+            (void)k;
+            if (auto r = aw.write_string(tp->name); !r) return std::unexpected(r.error());
+            if (auto r = aw.write_i64(tp->next_auto_inc_id); !r) return std::unexpected(r.error());
+            if (auto r = aw.write_u32(static_cast<uint32_t>(tp->columns.size())); !r) {
+                return std::unexpected(r.error());
+            }
+            for (const auto& c : tp->columns) {
+                if (auto r = aw.write_bool(c.auto_increment); !r) {
+                    return std::unexpected(r.error());
+                }
+            }
+        }
+        autoinc_sec.resize(aw.position());
+    }
+
+    std::vector<std::byte> triggers_sec;
+    {
+        std::size_t tsz = 4;
+        for (const auto& [k, tr] : triggers_) {
+            (void)k;
+            tsz += 4 + tr.name.size() + 4 + tr.table_name.size() + 2 + 4 + tr.body_sql.size();
+        }
+        triggers_sec.resize(tsz);
+        BinaryWriter tw(triggers_sec);
+        if (auto r = tw.write_u32(static_cast<uint32_t>(triggers_.size())); !r) {
+            return std::unexpected(r.error());
+        }
+        for (const auto& [k, tr] : triggers_) {
+            (void)k;
+            if (auto r = tw.write_string(tr.name); !r) return std::unexpected(r.error());
+            if (auto r = tw.write_string(tr.table_name); !r) return std::unexpected(r.error());
+            if (auto r = tw.write_u8(static_cast<uint8_t>(tr.timing)); !r) {
+                return std::unexpected(r.error());
+            }
+            if (auto r = tw.write_u8(static_cast<uint8_t>(tr.event)); !r) {
+                return std::unexpected(r.error());
+            }
+            if (auto r = tw.write_string(tr.body_sql); !r) return std::unexpected(r.error());
+        }
+        triggers_sec.resize(tw.position());
+    }
+
+    std::vector<std::byte> fts_sec;
+    {
+        std::vector<std::string> fts_names;
+        for (const auto& [k, tp] : tables_) {
+            (void)k;
+            for (const auto& idx : tp->indexes) {
+                if (idx.is_fulltext) {
+                    fts_names.push_back(idx.name);
+                }
+            }
+        }
+        std::size_t fsz = 4;
+        for (const auto& fn : fts_names) fsz += 4 + fn.size();
+        fts_sec.resize(fsz);
+        BinaryWriter fw(fts_sec);
+        if (auto r = fw.write_u32(static_cast<uint32_t>(fts_names.size())); !r) {
+            return std::unexpected(r.error());
+        }
+        for (const auto& fn : fts_names) {
+            if (auto r = fw.write_string(fn); !r) return std::unexpected(r.error());
+        }
+        fts_sec.resize(fw.position());
+    }
+
+    const std::size_t pos = w.position();
+    const std::size_t extra_v4 =
+        8 + (8 + views_sec.size()) + (8 + autoinc_sec.size()) + (8 + triggers_sec.size()) +
+        (8 + fts_sec.size());
+    buf.resize(pos + extra_v4);
+    BinaryWriter w4(std::span<std::byte>(buf).subspan(pos));
+    if (auto r = w4.write_u32(kCatalogV4Magic); !r) return std::unexpected(r.error());
+    if (auto r = w4.write_u32(4U); !r) return std::unexpected(r.error());
+    if (auto r = w4.write_u32(kTdb4TagViews); !r) return std::unexpected(r.error());
+    if (auto r = w4.write_u32(static_cast<uint32_t>(views_sec.size())); !r) {
+        return std::unexpected(r.error());
+    }
+    if (auto r = w4.write_bytes(views_sec); !r) return std::unexpected(r.error());
+    if (auto r = w4.write_u32(kTdb4TagAutoInc); !r) return std::unexpected(r.error());
+    if (auto r = w4.write_u32(static_cast<uint32_t>(autoinc_sec.size())); !r) {
+        return std::unexpected(r.error());
+    }
+    if (auto r = w4.write_bytes(autoinc_sec); !r) return std::unexpected(r.error());
+    if (auto r = w4.write_u32(kTdb4TagTriggers); !r) return std::unexpected(r.error());
+    if (auto r = w4.write_u32(static_cast<uint32_t>(triggers_sec.size())); !r) {
+        return std::unexpected(r.error());
+    }
+    if (auto r = w4.write_bytes(triggers_sec); !r) return std::unexpected(r.error());
+    if (auto r = w4.write_u32(kTdb4TagFts); !r) return std::unexpected(r.error());
+    if (auto r = w4.write_u32(static_cast<uint32_t>(fts_sec.size())); !r) {
+        return std::unexpected(r.error());
+    }
+    if (auto r = w4.write_bytes(fts_sec); !r) return std::unexpected(r.error());
+    buf.resize(pos + w4.position());
     return buf;
 }
 
@@ -337,77 +471,184 @@ Result<void> Catalog::deserialize_catalog(std::span<const std::byte> data)
     }
     buffer_pool_->set_reusable_pages(std::move(free_pages));
 
-    // Optional v3 extended metadata tail ("TDB3").
+    // Optional v3 extended metadata tail ("TDB3") and v4 tail ("TDB4").
     static constexpr uint32_t kCatalogV3Magic = 0x54444233U;
+    static constexpr uint32_t kCatalogV4Magic = 0x54444234U;
+    static constexpr uint32_t kTdb4TagViews = 1U;
+    static constexpr uint32_t kTdb4TagAutoInc = 2U;
+    static constexpr uint32_t kTdb4TagTriggers = 3U;
+    static constexpr uint32_t kTdb4TagFts = 4U;
+    views_.clear();
+    triggers_.clear();
+
+    std::optional<uint32_t> pending_magic;
     if (r.remaining() >= 4) {
         auto magic = r.read_u32();
-        if (magic && *magic == kCatalogV3Magic) {
-            for (auto& [key, tp] : tables_) {
-                (void)key;
-                TableInfo& t = *tp;
-                for (auto& c : t.columns) {
-                    auto has_def = r.read_bool();
-                    if (!has_def) {
-                        return make_error(ErrorCode::CorruptPage,
-                                          "Corrupt v3 default flag in catalog");
+        if (magic) {
+            pending_magic = *magic;
+        }
+    }
+
+    if (pending_magic && *pending_magic == kCatalogV3Magic) {
+        pending_magic.reset();
+        for (auto& [key, tp] : tables_) {
+            (void)key;
+            TableInfo& t = *tp;
+            for (auto& c : t.columns) {
+                auto has_def = r.read_bool();
+                if (!has_def) {
+                    return make_error(ErrorCode::CorruptPage,
+                                      "Corrupt v3 default flag in catalog");
+                }
+                if (*has_def) {
+                    auto dv = r.read_value();
+                    if (!dv) return std::unexpected(dv.error());
+                    c.default_value = std::move(*dv);
+                }
+            }
+            auto chk_cnt = r.read_u32();
+            if (!chk_cnt) return std::unexpected(chk_cnt.error());
+            t.check_constraints.reserve(*chk_cnt);
+            for (uint32_t i = 0; i < *chk_cnt; ++i) {
+                auto s = r.read_string();
+                if (!s) return std::unexpected(s.error());
+                t.check_constraints.push_back(std::move(*s));
+            }
+            auto fk_cnt = r.read_u32();
+            if (!fk_cnt) return std::unexpected(fk_cnt.error());
+            t.foreign_keys.reserve(*fk_cnt);
+            for (uint32_t i = 0; i < *fk_cnt; ++i) {
+                ForeignKeyDef fk{};
+                auto fc_cnt = r.read_u32();
+                if (!fc_cnt) return std::unexpected(fc_cnt.error());
+                for (uint32_t j = 0; j < *fc_cnt; ++j) {
+                    auto fc = r.read_string();
+                    if (!fc) return std::unexpected(fc.error());
+                    fk.columns.push_back(std::move(*fc));
+                }
+                auto rt = r.read_string();
+                if (!rt) return std::unexpected(rt.error());
+                fk.ref_table = std::move(*rt);
+                auto rc_cnt = r.read_u32();
+                if (!rc_cnt) return std::unexpected(rc_cnt.error());
+                for (uint32_t j = 0; j < *rc_cnt; ++j) {
+                    auto rc = r.read_string();
+                    if (!rc) return std::unexpected(rc.error());
+                    fk.ref_columns.push_back(std::move(*rc));
+                }
+                auto casc = r.read_bool();
+                if (!casc) return std::unexpected(casc.error());
+                fk.on_delete_cascade = *casc;
+                t.foreign_keys.push_back(std::move(fk));
+            }
+            for (auto& idx : t.indexes) {
+                auto ci_cnt = r.read_u32();
+                if (!ci_cnt) return std::unexpected(ci_cnt.error());
+                idx.column_indices.reserve(*ci_cnt);
+                for (uint32_t j = 0; j < *ci_cnt; ++j) {
+                    auto ci = r.read_u32();
+                    if (!ci) return std::unexpected(ci.error());
+                    idx.column_indices.push_back(*ci);
+                }
+                auto cn_cnt = r.read_u32();
+                if (!cn_cnt) return std::unexpected(cn_cnt.error());
+                idx.column_names.reserve(*cn_cnt);
+                for (uint32_t j = 0; j < *cn_cnt; ++j) {
+                    auto cn = r.read_string();
+                    if (!cn) return std::unexpected(cn.error());
+                    idx.column_names.push_back(std::move(*cn));
+                }
+            }
+        }
+        if (r.remaining() >= 4) {
+            auto magic4 = r.read_u32();
+            if (magic4) {
+                pending_magic = *magic4;
+            }
+        }
+    }
+
+    if (pending_magic && *pending_magic == kCatalogV4Magic) {
+        auto sec_cnt = r.read_u32();
+        if (!sec_cnt) return std::unexpected(sec_cnt.error());
+        for (uint32_t s = 0; s < *sec_cnt; ++s) {
+            auto tag = r.read_u32();
+            auto len = r.read_u32();
+            if (!tag || !len) return make_error(ErrorCode::CorruptPage, "Corrupt TDB4 section");
+            if (*len > r.remaining()) {
+                return make_error(ErrorCode::CorruptPage, "Truncated TDB4 section payload");
+            }
+            const std::size_t sec_pos = r.position();
+            auto sec_bytes = r.read_bytes(*len);
+            if (!sec_bytes) return std::unexpected(sec_bytes.error());
+            (void)sec_pos;
+            BinaryReader sr(*sec_bytes);
+            if (*tag == kTdb4TagViews) {
+                auto vcnt = sr.read_u32();
+                if (!vcnt) return std::unexpected(vcnt.error());
+                for (uint32_t i = 0; i < *vcnt; ++i) {
+                    auto vname = sr.read_string();
+                    auto vsql = sr.read_string();
+                    if (!vname || !vsql) {
+                        return make_error(ErrorCode::CorruptPage, "Corrupt TDB4 view entry");
                     }
-                    if (*has_def) {
-                        auto dv = r.read_value();
-                        if (!dv) return std::unexpected(dv.error());
-                        c.default_value = std::move(*dv);
+                    const std::string vkey = to_lower_ascii(*vname);
+                    views_.emplace(vkey, ViewInfo{std::move(*vname), std::move(*vsql)});
+                }
+            } else if (*tag == kTdb4TagAutoInc) {
+                auto tcnt = sr.read_u32();
+                if (!tcnt) return std::unexpected(tcnt.error());
+                for (uint32_t i = 0; i < *tcnt; ++i) {
+                    auto tname = sr.read_string();
+                    auto next_id = sr.read_i64();
+                    auto ccnt = sr.read_u32();
+                    if (!tname || !next_id || !ccnt) {
+                        return make_error(ErrorCode::CorruptPage, "Corrupt TDB4 auto_inc entry");
+                    }
+                    auto it = tables_.find(to_lower_ascii(*tname));
+                    if (it != tables_.end()) {
+                        it->second->next_auto_inc_id = *next_id;
+                    }
+                    for (uint32_t c = 0; c < *ccnt; ++c) {
+                        auto ai = sr.read_bool();
+                        if (!ai) return std::unexpected(ai.error());
+                        if (it != tables_.end() && c < it->second->columns.size()) {
+                            it->second->columns[c].auto_increment = *ai;
+                        }
                     }
                 }
-                auto chk_cnt = r.read_u32();
-                if (!chk_cnt) return std::unexpected(chk_cnt.error());
-                t.check_constraints.reserve(*chk_cnt);
-                for (uint32_t i = 0; i < *chk_cnt; ++i) {
-                    auto s = r.read_string();
-                    if (!s) return std::unexpected(s.error());
-                    t.check_constraints.push_back(std::move(*s));
+            } else if (*tag == kTdb4TagTriggers) {
+                auto trcnt = sr.read_u32();
+                if (!trcnt) return std::unexpected(trcnt.error());
+                for (uint32_t i = 0; i < *trcnt; ++i) {
+                    auto trname = sr.read_string();
+                    auto tname = sr.read_string();
+                    auto timing = sr.read_u8();
+                    auto ev = sr.read_u8();
+                    auto body = sr.read_string();
+                    if (!trname || !tname || !timing || !ev || !body) {
+                        return make_error(ErrorCode::CorruptPage, "Corrupt TDB4 trigger entry");
+                    }
+                    const std::string tkey = to_lower_ascii(*trname);
+                    triggers_.emplace(
+                        tkey, TriggerInfo{std::move(*trname), std::move(*tname),
+                                          static_cast<TriggerTiming>(*timing),
+                                          static_cast<TriggerEvent>(*ev), std::move(*body)});
                 }
-                auto fk_cnt = r.read_u32();
-                if (!fk_cnt) return std::unexpected(fk_cnt.error());
-                t.foreign_keys.reserve(*fk_cnt);
-                for (uint32_t i = 0; i < *fk_cnt; ++i) {
-                    ForeignKeyDef fk{};
-                    auto fc_cnt = r.read_u32();
-                    if (!fc_cnt) return std::unexpected(fc_cnt.error());
-                    for (uint32_t j = 0; j < *fc_cnt; ++j) {
-                        auto fc = r.read_string();
-                        if (!fc) return std::unexpected(fc.error());
-                        fk.columns.push_back(std::move(*fc));
-                    }
-                    auto rt = r.read_string();
-                    if (!rt) return std::unexpected(rt.error());
-                    fk.ref_table = std::move(*rt);
-                    auto rc_cnt = r.read_u32();
-                    if (!rc_cnt) return std::unexpected(rc_cnt.error());
-                    for (uint32_t j = 0; j < *rc_cnt; ++j) {
-                        auto rc = r.read_string();
-                        if (!rc) return std::unexpected(rc.error());
-                        fk.ref_columns.push_back(std::move(*rc));
-                    }
-                    auto casc = r.read_bool();
-                    if (!casc) return std::unexpected(casc.error());
-                    fk.on_delete_cascade = *casc;
-                    t.foreign_keys.push_back(std::move(fk));
-                }
-                for (auto& idx : t.indexes) {
-                    auto ci_cnt = r.read_u32();
-                    if (!ci_cnt) return std::unexpected(ci_cnt.error());
-                    idx.column_indices.reserve(*ci_cnt);
-                    for (uint32_t j = 0; j < *ci_cnt; ++j) {
-                        auto ci = r.read_u32();
-                        if (!ci) return std::unexpected(ci.error());
-                        idx.column_indices.push_back(*ci);
-                    }
-                    auto cn_cnt = r.read_u32();
-                    if (!cn_cnt) return std::unexpected(cn_cnt.error());
-                    idx.column_names.reserve(*cn_cnt);
-                    for (uint32_t j = 0; j < *cn_cnt; ++j) {
-                        auto cn = r.read_string();
-                        if (!cn) return std::unexpected(cn.error());
-                        idx.column_names.push_back(std::move(*cn));
+            } else if (*tag == kTdb4TagFts) {
+                auto fcnt = sr.read_u32();
+                if (!fcnt) return std::unexpected(fcnt.error());
+                for (uint32_t i = 0; i < *fcnt; ++i) {
+                    auto iname = sr.read_string();
+                    if (!iname) return std::unexpected(iname.error());
+                    const std::string target = to_lower_ascii(*iname);
+                    for (auto& [tk, tp] : tables_) {
+                        (void)tk;
+                        for (auto& idx : tp->indexes) {
+                            if (to_lower_ascii(idx.name) == target) {
+                                idx.is_fulltext = true;
+                            }
+                        }
                     }
                 }
             }
@@ -888,6 +1129,144 @@ bool Catalog::index_exists(std::string_view index_name) const noexcept
         }
     }
     return false;
+}
+
+Result<void> Catalog::create_view(ViewInfo view, bool or_replace, transaction::Transaction* txn)
+{
+    std::lock_guard lock(mutex_);
+    const std::string key = to_lower_ascii(view.name);
+    if (tables_.contains(key)) {
+        return make_error(ErrorCode::SemanticError,
+                          "Cannot create view '" + view.name + "': a table with that name exists");
+    }
+    auto it = views_.find(key);
+    std::optional<ViewInfo> backup;
+    if (it != views_.end()) {
+        if (!or_replace) {
+            return make_error(ErrorCode::SemanticError, "View already exists: " + view.name);
+        }
+        backup = it->second;
+        it->second = std::move(view);
+    } else {
+        views_.emplace(key, std::move(view));
+    }
+    if (auto res = save(txn); !res) {
+        if (backup.has_value()) {
+            views_[key] = std::move(*backup);
+        } else {
+            views_.erase(key);
+        }
+        return res;
+    }
+    return {};
+}
+
+Result<void> Catalog::drop_view(std::string_view view_name, transaction::Transaction* txn)
+{
+    std::lock_guard lock(mutex_);
+    const std::string key = to_lower_ascii(view_name);
+    auto it = views_.find(key);
+    if (it == views_.end()) {
+        return make_error(ErrorCode::SemanticError,
+                          "View does not exist: " + std::string(view_name));
+    }
+    ViewInfo backup = std::move(it->second);
+    views_.erase(it);
+    if (auto res = save(txn); !res) {
+        views_.emplace(key, std::move(backup));
+        return res;
+    }
+    return {};
+}
+
+std::optional<ViewInfo> Catalog::get_view(std::string_view view_name) const
+{
+    std::lock_guard lock(mutex_);
+    auto it = views_.find(to_lower_ascii(view_name));
+    if (it == views_.end()) {
+        return std::nullopt;
+    }
+    return it->second;
+}
+
+std::vector<ViewInfo> Catalog::list_views() const
+{
+    std::lock_guard lock(mutex_);
+    std::vector<ViewInfo> out;
+    out.reserve(views_.size());
+    for (const auto& [k, v] : views_) {
+        (void)k;
+        out.push_back(v);
+    }
+    return out;
+}
+
+Result<void> Catalog::create_trigger(TriggerInfo trigger, transaction::Transaction* txn)
+{
+    std::lock_guard lock(mutex_);
+    const std::string key = to_lower_ascii(trigger.name);
+    if (triggers_.contains(key)) {
+        return make_error(ErrorCode::SemanticError, "Trigger already exists: " + trigger.name);
+    }
+    triggers_.emplace(key, std::move(trigger));
+    if (auto res = save(txn); !res) {
+        triggers_.erase(key);
+        return res;
+    }
+    return {};
+}
+
+Result<void> Catalog::drop_trigger(std::string_view trigger_name, transaction::Transaction* txn)
+{
+    std::lock_guard lock(mutex_);
+    const std::string key = to_lower_ascii(trigger_name);
+    auto it = triggers_.find(key);
+    if (it == triggers_.end()) {
+        return make_error(ErrorCode::SemanticError,
+                          "Trigger does not exist: " + std::string(trigger_name));
+    }
+    TriggerInfo backup = std::move(it->second);
+    triggers_.erase(it);
+    if (auto res = save(txn); !res) {
+        triggers_.emplace(key, std::move(backup));
+        return res;
+    }
+    return {};
+}
+
+std::optional<TriggerInfo> Catalog::get_trigger(std::string_view trigger_name) const
+{
+    std::lock_guard lock(mutex_);
+    auto it = triggers_.find(to_lower_ascii(trigger_name));
+    if (it == triggers_.end()) return std::nullopt;
+    return it->second;
+}
+
+std::vector<TriggerInfo> Catalog::list_triggers() const
+{
+    std::lock_guard lock(mutex_);
+    std::vector<TriggerInfo> out;
+    out.reserve(triggers_.size());
+    for (const auto& [k, tr] : triggers_) {
+        (void)k;
+        out.push_back(tr);
+    }
+    return out;
+}
+
+std::vector<TriggerInfo> Catalog::triggers_for(std::string_view table_name, TriggerTiming timing,
+                                               TriggerEvent event) const
+{
+    std::lock_guard lock(mutex_);
+    const std::string target = to_lower_ascii(table_name);
+    std::vector<TriggerInfo> out;
+    for (const auto& [k, tr] : triggers_) {
+        (void)k;
+        if (to_lower_ascii(tr.table_name) == target && tr.timing == timing && tr.event == event) {
+            out.push_back(tr);
+        }
+    }
+    return out;
 }
 
 } // namespace tinydb::query

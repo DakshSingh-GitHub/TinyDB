@@ -1,11 +1,16 @@
 #include "tinydb/common/types.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <iomanip>
+#include <random>
 #include <sstream>
+#if defined(__APPLE__)
+#include <stdlib.h>
+#endif
 
 namespace tinydb {
 
@@ -325,7 +330,9 @@ DataType value_type(const Value& value) noexcept
     if (std::holds_alternative<BlobValue>(value)) return DataType::BLOB;
     if (std::holds_alternative<TimestampValue>(value)) return DataType::TIMESTAMP;
     if (std::holds_alternative<DateValue>(value)) return DataType::DATE;
-    return DataType::JSON;
+    if (std::holds_alternative<JsonValue>(value)) return DataType::JSON;
+    if (std::holds_alternative<NumericValue>(value)) return DataType::NUMERIC;
+    return DataType::UUID;
 }
 
 bool is_null(const Value& value) noexcept
@@ -500,6 +507,381 @@ bool is_valid_json(std::string_view text) noexcept
     return validator.validate();
 }
 
+namespace {
+
+#if defined(__SIZEOF_INT128__)
+__extension__ using i128 = __int128;
+__extension__ using u128 = unsigned __int128;
+
+constexpr i128 num_to_i128(const NumericValue& n) noexcept
+{
+    const u128 bits = (static_cast<u128>(static_cast<uint64_t>(n.hi)) << 64U) | n.lo;
+    return static_cast<i128>(bits);
+}
+
+constexpr NumericValue i128_to_num(i128 v, uint8_t scale) noexcept
+{
+    const auto bits = static_cast<u128>(v);
+    return NumericValue{static_cast<int64_t>(bits >> 64U), static_cast<uint64_t>(bits), scale};
+}
+
+constexpr u128 kI128MaxAbs = (static_cast<u128>(1) << 127U) - 1U;
+constexpr u128 kI128MinAbs = static_cast<u128>(1) << 127U;
+
+bool mul_i128_pow10(i128 v, unsigned exp, i128& out) noexcept
+{
+    i128 cur = v;
+    for (unsigned i = 0; i < exp; ++i) {
+        if (cur > 0) {
+            const u128 uv = static_cast<u128>(cur);
+            if (uv > kI128MaxAbs / 10U) return false;
+            cur = static_cast<i128>(uv * 10U);
+        } else if (cur < 0) {
+            const u128 uv = static_cast<u128>(0) - static_cast<u128>(cur);
+            if (uv > kI128MinAbs / 10U) return false;
+            cur = static_cast<i128>(static_cast<u128>(0) - uv * 10U);
+        }
+    }
+    out = cur;
+    return true;
+}
+
+i128 div_round_i128_pow10(i128 v, unsigned exp) noexcept
+{
+    const bool neg = v < 0;
+    u128 uv = neg ? (static_cast<u128>(0) - static_cast<u128>(v)) : static_cast<u128>(v);
+    for (unsigned i = 0; i < exp; ++i) {
+        const u128 rem = uv % 10U;
+        uv /= 10U;
+        if (rem >= 5U && i + 1 == exp) {
+            uv += 1U;
+        }
+    }
+    if (neg) {
+        return static_cast<i128>(static_cast<u128>(0) - uv);
+    }
+    return static_cast<i128>(uv);
+}
+#endif
+
+} // namespace
+
+bool NumericValue::operator==(const NumericValue& other) const noexcept
+{
+    return compare_numeric(*this, other) == 0;
+}
+
+std::strong_ordering NumericValue::operator<=>(const NumericValue& other) const noexcept
+{
+    const int c = compare_numeric(*this, other);
+    if (c < 0) return std::strong_ordering::less;
+    if (c > 0) return std::strong_ordering::greater;
+    return std::strong_ordering::equal;
+}
+
+std::optional<NumericValue> parse_numeric(std::string_view text) noexcept
+{
+    while (!text.empty() && std::isspace(static_cast<unsigned char>(text.front())) != 0) {
+        text.remove_prefix(1);
+    }
+    while (!text.empty() && std::isspace(static_cast<unsigned char>(text.back())) != 0) {
+        text.remove_suffix(1);
+    }
+    if (text.empty()) return std::nullopt;
+    bool neg = false;
+    if (text.front() == '-') {
+        neg = true;
+        text.remove_prefix(1);
+    } else if (text.front() == '+') {
+        text.remove_prefix(1);
+    }
+    if (text.empty()) return std::nullopt;
+
+    bool seen_dot = false;
+    bool seen_digit = false;
+    uint8_t scale = 0;
+#if defined(__SIZEOF_INT128__)
+    u128 mag = 0;
+    for (char c : text) {
+        if (c == '.') {
+            if (seen_dot) return std::nullopt;
+            seen_dot = true;
+            continue;
+        }
+        if (c < '0' || c > '9') return std::nullopt;
+        seen_digit = true;
+        const auto d = static_cast<u128>(c - '0');
+        const u128 limit = neg ? kI128MinAbs : kI128MaxAbs;
+        if (mag > (limit - d) / 10U) return std::nullopt;
+        mag = mag * 10U + d;
+        if (seen_dot) {
+            if (scale >= 38) return std::nullopt;
+            ++scale;
+        }
+    }
+    if (!seen_digit) return std::nullopt;
+    const i128 signed_val = neg ? static_cast<i128>(static_cast<u128>(0) - mag)
+                                : static_cast<i128>(mag);
+    return i128_to_num(signed_val, scale);
+#else
+    (void)seen_dot;
+    (void)seen_digit;
+    (void)scale;
+    return std::nullopt;
+#endif
+}
+
+std::string format_numeric(const NumericValue& num)
+{
+#if defined(__SIZEOF_INT128__)
+    const i128 v = num_to_i128(num);
+    const bool neg = v < 0;
+    u128 uv = neg ? (static_cast<u128>(0) - static_cast<u128>(v)) : static_cast<u128>(v);
+    std::string digits;
+    if (uv == 0) {
+        digits = "0";
+    } else {
+        while (uv > 0) {
+            digits.push_back(static_cast<char>('0' + static_cast<int>(uv % 10U)));
+            uv /= 10U;
+        }
+        std::reverse(digits.begin(), digits.end());
+    }
+    std::string out;
+    if (neg) out.push_back('-');
+    if (num.scale == 0) {
+        out += digits;
+        return out;
+    }
+    if (digits.size() <= num.scale) {
+        out += "0.";
+        out.append(static_cast<std::size_t>(num.scale) - digits.size(), '0');
+        out += digits;
+    } else {
+        const std::size_t split = digits.size() - static_cast<std::size_t>(num.scale);
+        out.append(digits.data(), split);
+        out.push_back('.');
+        out.append(digits.data() + split, static_cast<std::size_t>(num.scale));
+    }
+    return out;
+#else
+    (void)num;
+    return "0";
+#endif
+}
+
+std::optional<NumericValue> rescale_numeric(const NumericValue& num, uint8_t target_scale) noexcept
+{
+#if defined(__SIZEOF_INT128__)
+    if (target_scale > 38) return std::nullopt;
+    const i128 v = num_to_i128(num);
+    if (num.scale == target_scale) {
+        return num;
+    }
+    if (target_scale > num.scale) {
+        i128 scaled = 0;
+        if (!mul_i128_pow10(v, static_cast<unsigned>(target_scale - num.scale), scaled)) {
+            return std::nullopt;
+        }
+        return i128_to_num(scaled, target_scale);
+    }
+    return i128_to_num(div_round_i128_pow10(v, static_cast<unsigned>(num.scale - target_scale)),
+                       target_scale);
+#else
+    (void)num;
+    (void)target_scale;
+    return std::nullopt;
+#endif
+}
+
+std::optional<NumericValue> numeric_add(const NumericValue& a, const NumericValue& b) noexcept
+{
+#if defined(__SIZEOF_INT128__)
+    const uint8_t s = std::max(a.scale, b.scale);
+    i128 av = 0;
+    i128 bv = 0;
+    if (!mul_i128_pow10(num_to_i128(a), static_cast<unsigned>(s - a.scale), av) ||
+        !mul_i128_pow10(num_to_i128(b), static_cast<unsigned>(s - b.scale), bv)) {
+        return std::nullopt;
+    }
+    if ((bv > 0 && av > static_cast<i128>(kI128MaxAbs) - bv) ||
+        (bv < 0 && av < -static_cast<i128>(kI128MaxAbs) - 1 - bv)) {
+        return std::nullopt;
+    }
+    return i128_to_num(av + bv, s);
+#else
+    (void)a;
+    (void)b;
+    return std::nullopt;
+#endif
+}
+
+std::optional<NumericValue> numeric_sub(const NumericValue& a, const NumericValue& b) noexcept
+{
+    auto nb = numeric_negate(b);
+    if (!nb.has_value()) return std::nullopt;
+    return numeric_add(a, *nb);
+}
+
+std::optional<NumericValue> numeric_negate(const NumericValue& a) noexcept
+{
+#if defined(__SIZEOF_INT128__)
+    const i128 v = num_to_i128(a);
+    if (static_cast<u128>(v) == kI128MinAbs) return std::nullopt;
+    return i128_to_num(-v, a.scale);
+#else
+    (void)a;
+    return std::nullopt;
+#endif
+}
+
+std::optional<NumericValue> numeric_mul(const NumericValue& a, const NumericValue& b) noexcept
+{
+#if defined(__SIZEOF_INT128__)
+    const i128 av = num_to_i128(a);
+    const i128 bv = num_to_i128(b);
+    const bool neg = (av < 0) != (bv < 0);
+    const u128 ua =
+        (av < 0) ? (static_cast<u128>(0) - static_cast<u128>(av)) : static_cast<u128>(av);
+    const u128 ub =
+        (bv < 0) ? (static_cast<u128>(0) - static_cast<u128>(bv)) : static_cast<u128>(bv);
+    if (ua != 0 && ub > kI128MaxAbs / ua) {
+        return std::nullopt;
+    }
+    const u128 prod = ua * ub;
+    const unsigned total_scale = static_cast<unsigned>(a.scale) + static_cast<unsigned>(b.scale);
+    if (total_scale > 38) return std::nullopt;
+    const i128 signed_p = neg ? static_cast<i128>(static_cast<u128>(0) - prod)
+                              : static_cast<i128>(prod);
+    return i128_to_num(signed_p, static_cast<uint8_t>(total_scale));
+#else
+    (void)a;
+    (void)b;
+    return std::nullopt;
+#endif
+}
+
+std::optional<NumericValue> numeric_div(const NumericValue& a, const NumericValue& b) noexcept
+{
+#if defined(__SIZEOF_INT128__)
+    const i128 bv = num_to_i128(b);
+    if (bv == 0) return std::nullopt;
+    const uint8_t target_scale = static_cast<uint8_t>(std::max<unsigned>(a.scale, 6U));
+    i128 av = num_to_i128(a);
+    const unsigned shift = static_cast<unsigned>(target_scale) + static_cast<unsigned>(b.scale) -
+                           static_cast<unsigned>(a.scale);
+    i128 scaled_num = 0;
+    if (mul_i128_pow10(av, shift, scaled_num)) {
+        return i128_to_num(scaled_num / bv, target_scale);
+    }
+    const double q = numeric_to_double(a) / numeric_to_double(b);
+    char buf[64];
+    std::snprintf(buf, sizeof(buf), "%.6f", q);
+    return parse_numeric(buf);
+#else
+    (void)a;
+    (void)b;
+    return std::nullopt;
+#endif
+}
+
+double numeric_to_double(const NumericValue& num) noexcept
+{
+#if defined(__SIZEOF_INT128__)
+    double v = static_cast<double>(num_to_i128(num));
+    for (uint8_t i = 0; i < num.scale; ++i) {
+        v /= 10.0;
+    }
+    return v;
+#else
+    (void)num;
+    return 0.0;
+#endif
+}
+
+int compare_numeric(const NumericValue& a, const NumericValue& b) noexcept
+{
+#if defined(__SIZEOF_INT128__)
+    const uint8_t s = std::max(a.scale, b.scale);
+    i128 av = 0;
+    i128 bv = 0;
+    if (mul_i128_pow10(num_to_i128(a), static_cast<unsigned>(s - a.scale), av) &&
+        mul_i128_pow10(num_to_i128(b), static_cast<unsigned>(s - b.scale), bv)) {
+        return (av < bv) ? -1 : (av > bv ? 1 : 0);
+    }
+    return compare_doubles(numeric_to_double(a), numeric_to_double(b));
+#else
+    (void)a;
+    (void)b;
+    return 0;
+#endif
+}
+
+std::optional<UuidValue> parse_uuid(std::string_view text) noexcept
+{
+    while (!text.empty() && std::isspace(static_cast<unsigned char>(text.front())) != 0) {
+        text.remove_prefix(1);
+    }
+    while (!text.empty() && std::isspace(static_cast<unsigned char>(text.back())) != 0) {
+        text.remove_suffix(1);
+    }
+    if (text.size() != 36 || text[8] != '-' || text[13] != '-' || text[18] != '-' ||
+        text[23] != '-') {
+        return std::nullopt;
+    }
+    UuidValue out{};
+    std::size_t bi = 0;
+    for (std::size_t i = 0; i < 36;) {
+        if (text[i] == '-') {
+            ++i;
+            continue;
+        }
+        const int hi = hex_nibble(text[i]);
+        const int lo = hex_nibble(text[i + 1]);
+        if (hi < 0 || lo < 0 || bi >= 16) {
+            return std::nullopt;
+        }
+        out.bytes[bi++] = static_cast<uint8_t>((hi << 4) | lo);
+        i += 2;
+    }
+    return (bi == 16) ? std::optional<UuidValue>(out) : std::nullopt;
+}
+
+std::string format_uuid(const UuidValue& uuid)
+{
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out;
+    out.reserve(36);
+    for (std::size_t i = 0; i < 16; ++i) {
+        if (i == 4 || i == 6 || i == 8 || i == 10) {
+            out.push_back('-');
+        }
+        out.push_back(kHex[(uuid.bytes[i] >> 4) & 0x0FU]);
+        out.push_back(kHex[uuid.bytes[i] & 0x0FU]);
+    }
+    return out;
+}
+
+UuidValue generate_random_uuid()
+{
+    UuidValue u{};
+#if defined(__APPLE__)
+    arc4random_buf(u.bytes.data(), u.bytes.size());
+#else
+    std::random_device rd;
+    for (std::size_t i = 0; i < 16; i += 4) {
+        const uint32_t r = rd();
+        u.bytes[i] = static_cast<uint8_t>(r & 0xFFU);
+        u.bytes[i + 1] = static_cast<uint8_t>((r >> 8U) & 0xFFU);
+        u.bytes[i + 2] = static_cast<uint8_t>((r >> 16U) & 0xFFU);
+        u.bytes[i + 3] = static_cast<uint8_t>((r >> 24U) & 0xFFU);
+    }
+#endif
+    u.bytes[6] = static_cast<uint8_t>((u.bytes[6] & 0x0FU) | 0x40U);
+    u.bytes[8] = static_cast<uint8_t>((u.bytes[8] & 0x3FU) | 0x80U);
+    return u;
+}
+
 std::string value_to_string(const Value& value)
 {
     if (std::holds_alternative<std::monostate>(value)) {
@@ -528,7 +910,13 @@ std::string value_to_string(const Value& value)
     if (const auto* dt = std::get_if<DateValue>(&value)) {
         return format_date(*dt);
     }
-    return std::get<JsonValue>(value).json;
+    if (const auto* jv = std::get_if<JsonValue>(&value)) {
+        return jv->json;
+    }
+    if (const auto* nv = std::get_if<NumericValue>(&value)) {
+        return format_numeric(*nv);
+    }
+    return format_uuid(std::get<UuidValue>(value));
 }
 
 std::string_view data_type_to_string(DataType type) noexcept
@@ -552,6 +940,10 @@ std::string_view data_type_to_string(DataType type) noexcept
         return "DATE";
     case DataType::JSON:
         return "JSON";
+    case DataType::NUMERIC:
+        return "NUMERIC";
+    case DataType::UUID:
+        return "UUID";
     }
     return "UNKNOWN";
 }
@@ -656,6 +1048,54 @@ std::optional<int> compare_values(const Value& lhs, const Value& rhs) noexcept
         const int cmp = std::get<std::string>(lhs).compare(std::get<JsonValue>(rhs).json);
         return (cmp < 0) ? -1 : (cmp > 0 ? 1 : 0);
     }
+    if (lt == DataType::NUMERIC && rt == DataType::NUMERIC) {
+        return compare_numeric(std::get<NumericValue>(lhs), std::get<NumericValue>(rhs));
+    }
+    if (lt == DataType::NUMERIC && rt == DataType::INT64) {
+        auto rn = parse_numeric(std::to_string(std::get<int64_t>(rhs)));
+        if (rn.has_value()) return compare_numeric(std::get<NumericValue>(lhs), *rn);
+        return compare_doubles(numeric_to_double(std::get<NumericValue>(lhs)),
+                               static_cast<double>(std::get<int64_t>(rhs)));
+    }
+    if (lt == DataType::INT64 && rt == DataType::NUMERIC) {
+        auto ln = parse_numeric(std::to_string(std::get<int64_t>(lhs)));
+        if (ln.has_value()) return compare_numeric(*ln, std::get<NumericValue>(rhs));
+        return compare_doubles(static_cast<double>(std::get<int64_t>(lhs)),
+                               numeric_to_double(std::get<NumericValue>(rhs)));
+    }
+    if (lt == DataType::NUMERIC && rt == DataType::DOUBLE) {
+        return compare_doubles(numeric_to_double(std::get<NumericValue>(lhs)),
+                               std::get<double>(rhs));
+    }
+    if (lt == DataType::DOUBLE && rt == DataType::NUMERIC) {
+        return compare_doubles(std::get<double>(lhs),
+                               numeric_to_double(std::get<NumericValue>(rhs)));
+    }
+    if (lt == DataType::UUID && rt == DataType::UUID) {
+        const auto& a = std::get<UuidValue>(lhs).bytes;
+        const auto& b = std::get<UuidValue>(rhs).bytes;
+        if (a < b) return -1;
+        if (a > b) return 1;
+        return 0;
+    }
+    if (lt == DataType::UUID && rt == DataType::VARCHAR) {
+        if (auto parsed = parse_uuid(std::get<std::string>(rhs)); parsed.has_value()) {
+            const auto& a = std::get<UuidValue>(lhs).bytes;
+            const auto& b = parsed->bytes;
+            if (a < b) return -1;
+            if (a > b) return 1;
+            return 0;
+        }
+    }
+    if (lt == DataType::VARCHAR && rt == DataType::UUID) {
+        if (auto parsed = parse_uuid(std::get<std::string>(lhs)); parsed.has_value()) {
+            const auto& a = parsed->bytes;
+            const auto& b = std::get<UuidValue>(rhs).bytes;
+            if (a < b) return -1;
+            if (a > b) return 1;
+            return 0;
+        }
+    }
     return std::nullopt;
 }
 
@@ -734,6 +1174,30 @@ std::optional<Value> coerce_value(const Value& value, DataType target_type)
             b.data.assign(reinterpret_cast<const uint8_t*>(s.data()),
                           reinterpret_cast<const uint8_t*>(s.data()) + s.size());
             return Value{std::move(b)};
+        }
+    }
+    if (target_type == DataType::NUMERIC) {
+        if (actual == DataType::INT64) {
+            if (auto n = parse_numeric(std::to_string(std::get<int64_t>(value))); n.has_value()) {
+                return Value{*n};
+            }
+        } else if (actual == DataType::DOUBLE) {
+            char buf[64];
+            std::snprintf(buf, sizeof(buf), "%.12g", std::get<double>(value));
+            if (auto n = parse_numeric(buf); n.has_value()) {
+                return Value{*n};
+            }
+        } else if (actual == DataType::VARCHAR) {
+            if (auto n = parse_numeric(std::get<std::string>(value)); n.has_value()) {
+                return Value{*n};
+            }
+        }
+    }
+    if (target_type == DataType::UUID) {
+        if (actual == DataType::VARCHAR) {
+            if (auto u = parse_uuid(std::get<std::string>(value)); u.has_value()) {
+                return Value{*u};
+            }
         }
     }
     return std::nullopt;

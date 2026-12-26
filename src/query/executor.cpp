@@ -23,6 +23,7 @@
 
 #include "tinydb/common/auth.hpp"
 #include "tinydb/common/serializer.hpp"
+#include "tinydb/index/fts_index.hpp"
 #include "tinydb/query/optimizer.hpp"
 #include "tinydb/query/vectorized.hpp"
 #include "tinydb/query/parser.hpp"
@@ -226,8 +227,8 @@ void collect_overflow_pages(ExecutionContext ctx, std::span<const std::byte> raw
                                              std::size_t work_mem_bytes = 4 * 1024 * 1024,
                                              std::filesystem::path temp_dir = {})
 {
-    ExecutionContext ctx{bp, cat, tm, txn, {}, params, subquery_eval, work_mem_bytes,
-                         std::move(temp_dir)};
+    ExecutionContext ctx{bp, cat, tm, txn, {}, params, subquery_eval, nullptr, nullptr,
+                         work_mem_bytes, std::move(temp_dir)};
     if (tm != nullptr) {
         ctx.snapshot = (txn != nullptr) ? tm->refresh_snapshot(*txn) : tm->current_snapshot();
     }
@@ -438,6 +439,18 @@ BlobValue encode_composite_key(std::span<const Value> vals)
             }
             out.data.push_back(0x00U);
             out.data.push_back(0x00U);
+            break;
+        }
+        case DataType::NUMERIC: {
+            const auto& nv = std::get<NumericValue>(v);
+            append_u64_be(static_cast<uint64_t>(nv.hi) ^ (1ULL << 63U));
+            append_u64_be(nv.lo);
+            out.data.push_back(nv.scale);
+            break;
+        }
+        case DataType::UUID: {
+            const auto& uv = std::get<UuidValue>(v);
+            out.data.insert(out.data.end(), uv.bytes.begin(), uv.bytes.end());
             break;
         }
         }
@@ -830,6 +843,27 @@ std::string expr_display_name(const Expr& expr)
             }
         }
         out.push_back(')');
+        if (fn->window_spec.has_value()) {
+            out += " over(";
+            if (!fn->window_spec->partition_by.empty()) {
+                out += "partition by ";
+                for (std::size_t i = 0; i < fn->window_spec->partition_by.size(); ++i) {
+                    if (i > 0) out += ",";
+                    out += expr_display_name(*fn->window_spec->partition_by[i]);
+                }
+            }
+            if (!fn->window_spec->order_by.empty()) {
+                if (!fn->window_spec->partition_by.empty()) out.push_back(' ');
+                out += "order by ";
+                for (std::size_t i = 0; i < fn->window_spec->order_by.size(); ++i) {
+                    if (i > 0) out += ",";
+                    const auto& ob = fn->window_spec->order_by[i];
+                    out += ob.expr ? expr_display_name(*ob.expr) : ob.column_name;
+                    out += ob.ascending ? " asc" : " desc";
+                }
+            }
+            out.push_back(')');
+        }
         return out;
     }
     if (const auto* cast = std::get_if<CastExpr>(&expr.node)) {
@@ -1146,7 +1180,8 @@ std::optional<Value> extract_json_path(std::string_view json, std::string_view p
 
 Result<Value> evaluate_expr(const Expr& expr, const TableInfo* schema, const Tuple* tuple,
                             const std::vector<Value>* params,
-                            const SubqueryEvaluator* subquery_eval)
+                            const SubqueryEvaluator* subquery_eval,
+                            const OuterRowContext* outer_ctx)
 {
     if (const auto* lit = std::get_if<LiteralExpr>(&expr.node)) {
         return lit->value;
@@ -1160,23 +1195,48 @@ Result<Value> evaluate_expr(const Expr& expr, const TableInfo* schema, const Tup
     }
 
     if (const auto* col = std::get_if<ColumnRefExpr>(&expr.node)) {
-        if (schema == nullptr || tuple == nullptr) {
-            return make_error(ErrorCode::SemanticError,
-                              "Column reference '" + col->column_name +
-                                  "' is not valid in constant context");
-        }
-        auto idx = schema->resolve_column(col->table_name, col->column_name);
-        if (!idx) {
+        if (schema != nullptr && tuple != nullptr) {
+            auto idx = schema->resolve_column(col->table_name, col->column_name);
+            if (idx.has_value()) {
+                if (*idx >= tuple->size()) {
+                    return make_error(ErrorCode::CorruptPage,
+                                      "Tuple column count shorter than schema");
+                }
+                return (*tuple)[*idx];
+            }
+            for (const OuterRowContext* cur = outer_ctx; cur != nullptr; cur = cur->parent) {
+                if (cur->schema != nullptr && cur->tuple != nullptr) {
+                    auto oidx = cur->schema->resolve_column(col->table_name, col->column_name);
+                    if (oidx.has_value()) {
+                        if (*oidx >= cur->tuple->size()) {
+                            return make_error(ErrorCode::CorruptPage,
+                                              "Outer tuple column count shorter than schema");
+                        }
+                        return (*cur->tuple)[*oidx];
+                    }
+                }
+            }
             return std::unexpected(idx.error());
         }
-        if (*idx >= tuple->size()) {
-            return make_error(ErrorCode::CorruptPage, "Tuple column count shorter than schema");
+        for (const OuterRowContext* cur = outer_ctx; cur != nullptr; cur = cur->parent) {
+            if (cur->schema != nullptr && cur->tuple != nullptr) {
+                auto oidx = cur->schema->resolve_column(col->table_name, col->column_name);
+                if (oidx.has_value()) {
+                    if (*oidx >= cur->tuple->size()) {
+                        return make_error(ErrorCode::CorruptPage,
+                                          "Outer tuple column count shorter than schema");
+                    }
+                    return (*cur->tuple)[*oidx];
+                }
+            }
         }
-        return (*tuple)[*idx];
+        return make_error(ErrorCode::SemanticError,
+                          "Column reference '" + col->column_name +
+                              "' is not valid in constant context");
     }
 
     if (const auto* un = std::get_if<UnaryExpr>(&expr.node)) {
-        auto val = evaluate_expr(*un->operand, schema, tuple, params, subquery_eval);
+        auto val = evaluate_expr(*un->operand, schema, tuple, params, subquery_eval, outer_ctx);
         if (!val) {
             return val;
         }
@@ -1227,7 +1287,7 @@ Result<Value> evaluate_expr(const Expr& expr, const TableInfo* schema, const Tup
                                   "Logical operator requires boolean operands");
             };
 
-            auto lv = evaluate_expr(*bin->left, schema, tuple, params, subquery_eval);
+            auto lv = evaluate_expr(*bin->left, schema, tuple, params, subquery_eval, outer_ctx);
             if (!lv) return lv;
             auto lb = to_tribool(*lv);
             if (!lb) return std::unexpected(lb.error());
@@ -1239,7 +1299,7 @@ Result<Value> evaluate_expr(const Expr& expr, const TableInfo* schema, const Tup
                 return Value{true};
             }
 
-            auto rv = evaluate_expr(*bin->right, schema, tuple, params, subquery_eval);
+            auto rv = evaluate_expr(*bin->right, schema, tuple, params, subquery_eval, outer_ctx);
             if (!rv) return rv;
             auto rb = to_tribool(*rv);
             if (!rb) return std::unexpected(rb.error());
@@ -1263,9 +1323,9 @@ Result<Value> evaluate_expr(const Expr& expr, const TableInfo* schema, const Tup
             }
         }
 
-        auto lv = evaluate_expr(*bin->left, schema, tuple, params, subquery_eval);
+        auto lv = evaluate_expr(*bin->left, schema, tuple, params, subquery_eval, outer_ctx);
         if (!lv) return lv;
-        auto rv = evaluate_expr(*bin->right, schema, tuple, params, subquery_eval);
+        auto rv = evaluate_expr(*bin->right, schema, tuple, params, subquery_eval, outer_ctx);
         if (!rv) return rv;
 
         if (is_null(*lv) || is_null(*rv)) {
@@ -1313,10 +1373,47 @@ Result<Value> evaluate_expr(const Expr& expr, const TableInfo* schema, const Tup
         }
 
         // Arithmetic operators (+, -, *, /, %)
+        const bool l_dec = std::holds_alternative<NumericValue>(*lv);
+        const bool r_dec = std::holds_alternative<NumericValue>(*rv);
         const bool l_int = std::holds_alternative<int64_t>(*lv);
         const bool r_int = std::holds_alternative<int64_t>(*rv);
-        const bool l_num = l_int || std::holds_alternative<double>(*lv);
-        const bool r_num = r_int || std::holds_alternative<double>(*rv);
+        const bool l_num = l_int || l_dec || std::holds_alternative<double>(*lv);
+        const bool r_num = r_int || r_dec || std::holds_alternative<double>(*rv);
+
+        if ((l_dec || r_dec) && (l_dec || l_int) && (r_dec || r_int) &&
+            bin->op != BinaryOp::MOD) {
+            auto la = l_dec ? std::optional<NumericValue>(std::get<NumericValue>(*lv))
+                            : parse_numeric(std::to_string(std::get<int64_t>(*lv)));
+            auto ra = r_dec ? std::optional<NumericValue>(std::get<NumericValue>(*rv))
+                            : parse_numeric(std::to_string(std::get<int64_t>(*rv)));
+            if (!la.has_value() || !ra.has_value()) {
+                return make_error(ErrorCode::InvalidArgument, "NUMERIC conversion overflow");
+            }
+            std::optional<NumericValue> res_n;
+            switch (bin->op) {
+            case BinaryOp::ADD:
+                res_n = numeric_add(*la, *ra);
+                break;
+            case BinaryOp::SUB:
+                res_n = numeric_sub(*la, *ra);
+                break;
+            case BinaryOp::MUL:
+                res_n = numeric_mul(*la, *ra);
+                break;
+            case BinaryOp::DIV:
+                if (compare_numeric(*ra, NumericValue{0, 0, 0}) == 0) {
+                    return make_error(ErrorCode::InvalidArgument, "Division by zero");
+                }
+                res_n = numeric_div(*la, *ra);
+                break;
+            default:
+                break;
+            }
+            if (!res_n.has_value()) {
+                return make_error(ErrorCode::InvalidArgument, "NUMERIC arithmetic overflow");
+            }
+            return Value{*res_n};
+        }
 
         if (l_int && r_int) {
             const int64_t a = std::get<int64_t>(*lv);
@@ -1358,10 +1455,13 @@ Result<Value> evaluate_expr(const Expr& expr, const TableInfo* schema, const Tup
                 break;
             }
         } else if (l_num && r_num) {
-            const double a =
-                l_int ? static_cast<double>(std::get<int64_t>(*lv)) : std::get<double>(*lv);
-            const double b =
-                r_int ? static_cast<double>(std::get<int64_t>(*rv)) : std::get<double>(*rv);
+            const auto to_dbl = [](const Value& v) -> double {
+                if (const auto* i = std::get_if<int64_t>(&v)) return static_cast<double>(*i);
+                if (const auto* n = std::get_if<NumericValue>(&v)) return numeric_to_double(*n);
+                return std::get<double>(v);
+            };
+            const double a = to_dbl(*lv);
+            const double b = to_dbl(*rv);
             switch (bin->op) {
             case BinaryOp::ADD:
                 return Value{a + b};
@@ -1395,10 +1495,20 @@ Result<Value> evaluate_expr(const Expr& expr, const TableInfo* schema, const Tup
     }
 
     if (const auto* cast = std::get_if<CastExpr>(&expr.node)) {
-        auto val = evaluate_expr(*cast->expr, schema, tuple, params, subquery_eval);
+        auto val = evaluate_expr(*cast->expr, schema, tuple, params, subquery_eval, outer_ctx);
         if (!val) return val;
         if (is_null(*val)) return Value{std::monostate{}};
         if (auto coerced = coerce_value(*val, cast->target_type); coerced.has_value()) {
+            if (cast->target_type == DataType::NUMERIC && cast->target_scale >= 0) {
+                if (const auto* nv = std::get_if<NumericValue>(&*coerced)) {
+                    auto rs = rescale_numeric(*nv, static_cast<uint8_t>(cast->target_scale));
+                    if (!rs.has_value()) {
+                        return make_error(ErrorCode::InvalidArgument,
+                                          "NUMERIC rescale overflow in CAST");
+                    }
+                    return Value{*rs};
+                }
+            }
             return *coerced;
         }
         const std::string s = value_to_string(*val);
@@ -1447,12 +1557,12 @@ Result<Value> evaluate_expr(const Expr& expr, const TableInfo* schema, const Tup
     if (const auto* ce = std::get_if<CaseExpr>(&expr.node)) {
         std::optional<Value> op_val;
         if (ce->operand != nullptr) {
-            auto ov = evaluate_expr(*ce->operand, schema, tuple, params, subquery_eval);
+            auto ov = evaluate_expr(*ce->operand, schema, tuple, params, subquery_eval, outer_ctx);
             if (!ov) return ov;
             op_val = std::move(*ov);
         }
         for (const auto& br : ce->branches) {
-            auto wv = evaluate_expr(*br.when_expr, schema, tuple, params, subquery_eval);
+            auto wv = evaluate_expr(*br.when_expr, schema, tuple, params, subquery_eval, outer_ctx);
             if (!wv) return wv;
             bool match = false;
             if (op_val.has_value()) {
@@ -1464,22 +1574,22 @@ Result<Value> evaluate_expr(const Expr& expr, const TableInfo* schema, const Tup
                 }
             }
             if (match) {
-                return evaluate_expr(*br.then_expr, schema, tuple, params, subquery_eval);
+                return evaluate_expr(*br.then_expr, schema, tuple, params, subquery_eval, outer_ctx);
             }
         }
         if (ce->else_expr != nullptr) {
-            return evaluate_expr(*ce->else_expr, schema, tuple, params, subquery_eval);
+            return evaluate_expr(*ce->else_expr, schema, tuple, params, subquery_eval, outer_ctx);
         }
         return Value{std::monostate{}};
     }
 
     if (const auto* inl = std::get_if<InListExpr>(&expr.node)) {
-        auto lhs = evaluate_expr(*inl->expr, schema, tuple, params, subquery_eval);
+        auto lhs = evaluate_expr(*inl->expr, schema, tuple, params, subquery_eval, outer_ctx);
         if (!lhs) return lhs;
         if (is_null(*lhs)) return Value{std::monostate{}};
         bool saw_null = false;
         for (const auto& item : inl->list) {
-            auto rv = evaluate_expr(*item, schema, tuple, params, subquery_eval);
+            auto rv = evaluate_expr(*item, schema, tuple, params, subquery_eval, outer_ctx);
             if (!rv) return rv;
             if (is_null(*rv)) {
                 saw_null = true;
@@ -1495,11 +1605,11 @@ Result<Value> evaluate_expr(const Expr& expr, const TableInfo* schema, const Tup
     }
 
     if (const auto* bw = std::get_if<BetweenExpr>(&expr.node)) {
-        auto val = evaluate_expr(*bw->expr, schema, tuple, params, subquery_eval);
+        auto val = evaluate_expr(*bw->expr, schema, tuple, params, subquery_eval, outer_ctx);
         if (!val) return val;
-        auto lo = evaluate_expr(*bw->low, schema, tuple, params, subquery_eval);
+        auto lo = evaluate_expr(*bw->low, schema, tuple, params, subquery_eval, outer_ctx);
         if (!lo) return lo;
-        auto hi = evaluate_expr(*bw->high, schema, tuple, params, subquery_eval);
+        auto hi = evaluate_expr(*bw->high, schema, tuple, params, subquery_eval, outer_ctx);
         if (!hi) return hi;
         if (is_null(*val) || is_null(*lo) || is_null(*hi)) {
             return Value{std::monostate{}};
@@ -1517,7 +1627,8 @@ Result<Value> evaluate_expr(const Expr& expr, const TableInfo* schema, const Tup
         if (subquery_eval == nullptr || !(*subquery_eval)) {
             return make_error(ErrorCode::SemanticError, "Subquery not allowed in this context");
         }
-        auto qr = (*subquery_eval)(*sub->subquery);
+        OuterRowContext cur_outer{schema, tuple, outer_ctx};
+        auto qr = (*subquery_eval)(*sub->subquery, &cur_outer);
         if (!qr) return std::unexpected(qr.error());
         if (qr->columns.size() != 1) {
             return make_error(ErrorCode::SemanticError,
@@ -1537,10 +1648,11 @@ Result<Value> evaluate_expr(const Expr& expr, const TableInfo* schema, const Tup
         if (subquery_eval == nullptr || !(*subquery_eval)) {
             return make_error(ErrorCode::SemanticError, "Subquery not allowed in this context");
         }
-        auto lhs = evaluate_expr(*insub->expr, schema, tuple, params, subquery_eval);
+        auto lhs = evaluate_expr(*insub->expr, schema, tuple, params, subquery_eval, outer_ctx);
         if (!lhs) return lhs;
         if (is_null(*lhs)) return Value{std::monostate{}};
-        auto qr = (*subquery_eval)(*insub->subquery);
+        OuterRowContext cur_outer{schema, tuple, outer_ctx};
+        auto qr = (*subquery_eval)(*insub->subquery, &cur_outer);
         if (!qr) return std::unexpected(qr.error());
         if (qr->columns.size() != 1) {
             return make_error(ErrorCode::SemanticError,
@@ -1565,13 +1677,25 @@ Result<Value> evaluate_expr(const Expr& expr, const TableInfo* schema, const Tup
         if (subquery_eval == nullptr || !(*subquery_eval)) {
             return make_error(ErrorCode::SemanticError, "EXISTS not allowed in this context");
         }
-        auto qr = (*subquery_eval)(*ex->subquery);
+        OuterRowContext cur_outer{schema, tuple, outer_ctx};
+        auto qr = (*subquery_eval)(*ex->subquery, &cur_outer);
         if (!qr) return std::unexpected(qr.error());
         const bool exists = !qr->rows.empty();
         return Value{ex->negated ? !exists : exists};
     }
 
     if (const auto* fn = std::get_if<FunctionCallExpr>(&expr.node)) {
+        // Window functions are precomputed by WindowExecutor and looked up by canonical display name.
+        if (fn->window_spec.has_value()) {
+            if (schema != nullptr && tuple != nullptr) {
+                const std::string canonical = expr_display_name(expr);
+                if (auto idx = schema->find_column(canonical); idx.has_value() && *idx < tuple->size()) {
+                    return (*tuple)[*idx];
+                }
+            }
+            return make_error(ErrorCode::SemanticError,
+                              "Window function '" + fn->name + "' not valid in this context");
+        }
         // Aggregate functions are precomputed by HashAggregateExecutor and looked up by display name.
         if (is_aggregate_function(fn->name)) {
             if (schema != nullptr && tuple != nullptr) {
@@ -1590,7 +1714,7 @@ Result<Value> evaluate_expr(const Expr& expr, const TableInfo* schema, const Tup
                 return make_error(ErrorCode::SemanticError, fn->name + "() requires arguments");
             }
             for (const auto& a : fn->args) {
-                auto v = evaluate_expr(*a, schema, tuple, params, subquery_eval);
+                auto v = evaluate_expr(*a, schema, tuple, params, subquery_eval, outer_ctx);
                 if (!v) return v;
                 if (!is_null(*v)) return v;
             }
@@ -1601,11 +1725,32 @@ Result<Value> evaluate_expr(const Expr& expr, const TableInfo* schema, const Tup
         std::vector<Value> args;
         args.reserve(fn->args.size());
         for (const auto& a : fn->args) {
-            auto v = evaluate_expr(*a, schema, tuple, params, subquery_eval);
+            auto v = evaluate_expr(*a, schema, tuple, params, subquery_eval, outer_ctx);
             if (!v) return v;
             args.push_back(std::move(*v));
         }
 
+        if (fn->name == "gen_random_uuid") {
+            return Value{generate_random_uuid()};
+        }
+        if (fn->name == "match") {
+            if (args.size() != 2) {
+                return make_error(ErrorCode::SemanticError,
+                                  "MATCH(col, query) requires 2 arguments");
+            }
+            if (is_null(args[0]) || is_null(args[1])) {
+                return Value{0.0};
+            }
+            const std::string doc_text = value_to_string(args[0]);
+            const std::string query_text = value_to_string(args[1]);
+            const auto doc_toks = index::FtsIndex::tokenize(doc_text);
+            std::unordered_map<std::string, std::size_t> df_map;
+            for (const auto& t : index::FtsIndex::unique_terms(query_text)) {
+                df_map[t] = 1;
+            }
+            const double avgdl = doc_toks.empty() ? 1.0 : static_cast<double>(doc_toks.size());
+            return Value{index::FtsIndex::compute_bm25(doc_text, query_text, 4, avgdl, df_map)};
+        }
         if (fn->name == "nullif") {
             if (args.size() != 2) {
                 return make_error(ErrorCode::SemanticError, "NULLIF requires 2 arguments");
@@ -2154,12 +2299,14 @@ Result<bool> IndexOnlyScanExecutor::next_into(Tuple& out)
 FilterExecutor::FilterExecutor(std::unique_ptr<Executor> child,
                                std::shared_ptr<const TableInfo> schema, const Expr* predicate,
                                const std::vector<Value>* params,
-                               const SubqueryEvaluator* subquery_eval)
+                               const SubqueryEvaluator* subquery_eval,
+                               const OuterRowContext* outer_ctx)
     : child_(std::move(child)),
       schema_(std::move(schema)),
       predicate_(predicate),
       params_(params),
-      subquery_eval_(subquery_eval)
+      subquery_eval_(subquery_eval),
+      outer_ctx_(outer_ctx)
 {}
 
 Result<void> FilterExecutor::init() { return child_->init(); }
@@ -2183,7 +2330,8 @@ Result<bool> FilterExecutor::next_into(Tuple& out)
         if (predicate_ == nullptr) {
             return true;
         }
-        auto val = evaluate_expr(*predicate_, schema_.get(), &out, params_, subquery_eval_);
+        auto val =
+            evaluate_expr(*predicate_, schema_.get(), &out, params_, subquery_eval_, outer_ctx_);
         if (!val) {
             return std::unexpected(val.error());
         }
@@ -2203,12 +2351,14 @@ ProjectExecutor::ProjectExecutor(std::unique_ptr<Executor> child,
                                  std::shared_ptr<const TableInfo> schema,
                                  const std::vector<SelectItem>& select_list,
                                  const std::vector<Value>* params,
-                                 const SubqueryEvaluator* subquery_eval)
+                                 const SubqueryEvaluator* subquery_eval,
+                                 const OuterRowContext* outer_ctx)
     : child_(std::move(child)),
       schema_(std::move(schema)),
       select_list_(select_list),
       params_(params),
-      subquery_eval_(subquery_eval)
+      subquery_eval_(subquery_eval),
+      outer_ctx_(outer_ctx)
 {
     for (const auto& item : select_list_) {
         if (item.is_star) {
@@ -2270,7 +2420,8 @@ Result<bool> ProjectExecutor::next_into(Tuple& out)
                 out.push_back(child_buf_[i]);
             }
         } else {
-            auto val = evaluate_expr(*item.expr, schema_.get(), &child_buf_, params_, subquery_eval_);
+            auto val = evaluate_expr(*item.expr, schema_.get(), &child_buf_, params_,
+                                     subquery_eval_, outer_ctx_);
             if (!val) {
                 return std::unexpected(val.error());
             }
@@ -2754,6 +2905,124 @@ Result<std::optional<Tuple>> DistinctExecutor::next()
     return std::move(unique_rows_[cursor_++]);
 }
 
+// ---- SetOpExecutor ----
+
+SetOpExecutor::SetOpExecutor(SetOpKind op, std::unique_ptr<Executor> left,
+                             std::unique_ptr<Executor> right)
+    : op_(op), left_(std::move(left)), right_(std::move(right))
+{}
+
+Result<void> SetOpExecutor::init()
+{
+    rows_.clear();
+    cursor_ = 0;
+    if (auto r = left_->init(); !r) return r;
+    if (auto r = right_->init(); !r) return r;
+
+    columns_ = left_->output_columns();
+    if (columns_.size() != right_->output_columns().size()) {
+        return make_error(ErrorCode::SemanticError,
+                          "Set operation branches must return the same number of columns (" +
+                              std::to_string(columns_.size()) + " vs " +
+                              std::to_string(right_->output_columns().size()) + ")");
+    }
+
+    auto read_all = [](Executor& exec, std::vector<Tuple>& out) -> Result<void> {
+        while (true) {
+            auto r = exec.next();
+            if (!r) return std::unexpected(r.error());
+            if (!r->has_value()) break;
+            out.push_back(std::move(**r));
+        }
+        return {};
+    };
+
+    if (op_ == SetOpKind::UNION_ALL) {
+        if (auto r = read_all(*left_, rows_); !r) return r;
+        if (auto r = read_all(*right_, rows_); !r) return r;
+        return {};
+    }
+
+    if (op_ == SetOpKind::UNION) {
+        std::unordered_set<std::string> seen;
+        auto drain = [&](Executor& exec) -> Result<void> {
+            while (true) {
+                auto r = exec.next();
+                if (!r) return std::unexpected(r.error());
+                if (!r->has_value()) break;
+                std::string key = serialize_tuple_key(**r);
+                if (seen.insert(std::move(key)).second) {
+                    rows_.push_back(std::move(**r));
+                }
+            }
+            return {};
+        };
+        if (auto r = drain(*left_); !r) return r;
+        if (auto r = drain(*right_); !r) return r;
+        return {};
+    }
+
+    if (op_ == SetOpKind::INTERSECT || op_ == SetOpKind::EXCEPT) {
+        std::unordered_set<std::string> right_set;
+        while (true) {
+            auto r = right_->next();
+            if (!r) return std::unexpected(r.error());
+            if (!r->has_value()) break;
+            right_set.insert(serialize_tuple_key(**r));
+        }
+        std::unordered_set<std::string> emitted;
+        while (true) {
+            auto r = left_->next();
+            if (!r) return std::unexpected(r.error());
+            if (!r->has_value()) break;
+            std::string key = serialize_tuple_key(**r);
+            const bool in_right = right_set.contains(key);
+            const bool want = (op_ == SetOpKind::INTERSECT) ? in_right : !in_right;
+            if (want && emitted.insert(std::move(key)).second) {
+                rows_.push_back(std::move(**r));
+            }
+        }
+        return {};
+    }
+
+    // INTERSECT_ALL / EXCEPT_ALL: multiset semantics.
+    std::unordered_map<std::string, std::size_t> right_counts;
+    while (true) {
+        auto r = right_->next();
+        if (!r) return std::unexpected(r.error());
+        if (!r->has_value()) break;
+        right_counts[serialize_tuple_key(**r)]++;
+    }
+    while (true) {
+        auto r = left_->next();
+        if (!r) return std::unexpected(r.error());
+        if (!r->has_value()) break;
+        std::string key = serialize_tuple_key(**r);
+        auto it = right_counts.find(key);
+        if (op_ == SetOpKind::INTERSECT_ALL) {
+            if (it != right_counts.end() && it->second > 0) {
+                --it->second;
+                rows_.push_back(std::move(**r));
+            }
+        } else {
+            if (it != right_counts.end() && it->second > 0) {
+                --it->second;
+            } else {
+                rows_.push_back(std::move(**r));
+            }
+        }
+    }
+    return {};
+}
+
+Result<std::optional<Tuple>> SetOpExecutor::next()
+{
+    if (cursor_ >= rows_.size()) {
+        return std::nullopt;
+    }
+    return std::move(rows_[cursor_++]);
+}
+
 // ---- NestedLoopJoinExecutor ----
 
 NestedLoopJoinExecutor::NestedLoopJoinExecutor(std::unique_ptr<Executor> left,
@@ -3035,6 +3304,8 @@ struct AggState {
     int64_t count{0};
     double sum_double{0.0};
     int64_t sum_int{0};
+    NumericValue sum_numeric{};
+    bool has_numeric{false};
     bool has_double{false};
     bool has_value{false};
     Value minmax{std::monostate{}};
@@ -3177,6 +3448,19 @@ Result<void> HashAggregateExecutor::init()
                 } else if (const auto* dv = std::get_if<double>(&*val)) {
                     st.has_double = true;
                     st.sum_double += *dv;
+                } else if (const auto* nv = std::get_if<NumericValue>(&*val)) {
+                    if (!st.has_numeric) {
+                        st.sum_numeric = *nv;
+                        st.has_numeric = true;
+                    } else {
+                        auto next_n = numeric_add(st.sum_numeric, *nv);
+                        if (!next_n.has_value()) {
+                            return make_error(ErrorCode::InvalidArgument,
+                                              "NUMERIC overflow in " + fn->name + "()");
+                        }
+                        st.sum_numeric = *next_n;
+                    }
+                    st.sum_double += numeric_to_double(*nv);
                 } else {
                     return make_error(ErrorCode::SemanticError,
                                       fn->name + "() requires numeric argument");
@@ -3214,6 +3498,8 @@ Result<void> HashAggregateExecutor::init()
             } else if (fn->name == "sum") {
                 if (!st.has_value) {
                     out.emplace_back(std::monostate{});
+                } else if (st.has_numeric) {
+                    out.emplace_back(st.sum_numeric);
                 } else if (st.has_double) {
                     out.emplace_back(st.sum_double);
                 } else {
@@ -3222,6 +3508,11 @@ Result<void> HashAggregateExecutor::init()
             } else if (fn->name == "avg") {
                 if (!st.has_value || st.count == 0) {
                     out.emplace_back(std::monostate{});
+                } else if (st.has_numeric) {
+                    auto cnt_n = parse_numeric(std::to_string(st.count));
+                    auto avg_n = cnt_n ? numeric_div(st.sum_numeric, *cnt_n) : std::nullopt;
+                    out.emplace_back(avg_n ? Value{*avg_n}
+                                           : Value{st.sum_double / static_cast<double>(st.count)});
                 } else {
                     out.emplace_back(st.sum_double / static_cast<double>(st.count));
                 }
@@ -3245,6 +3536,421 @@ Result<void> HashAggregateExecutor::init()
 }
 
 Result<std::optional<Tuple>> HashAggregateExecutor::next()
+{
+    if (cursor_ >= output_rows_.size()) {
+        return std::nullopt;
+    }
+    return std::move(output_rows_[cursor_++]);
+}
+
+// ---- WindowExecutor ----
+
+namespace {
+
+std::string window_spec_key(const WindowSpec& spec)
+{
+    std::string key = "P(";
+    for (std::size_t i = 0; i < spec.partition_by.size(); ++i) {
+        if (i > 0) key.push_back(',');
+        key += spec.partition_by[i] ? expr_display_name(*spec.partition_by[i]) : "";
+    }
+    key += ")|O(";
+    for (std::size_t i = 0; i < spec.order_by.size(); ++i) {
+        if (i > 0) key.push_back(',');
+        const auto& ob = spec.order_by[i];
+        key += ob.expr ? expr_display_name(*ob.expr) : ob.column_name;
+        key += ob.ascending ? ":A" : ":D";
+    }
+    key.push_back(')');
+    return key;
+}
+
+int compare_win_order_keys(const std::vector<Value>& a, const std::vector<Value>& b,
+                           const std::vector<OrderByItem>& order_by)
+{
+    for (std::size_t i = 0; i < order_by.size(); ++i) {
+        const bool an = is_null(a[i]);
+        const bool bn = is_null(b[i]);
+        if (an && bn) continue;
+        if (an != bn) {
+            return an ? -1 : 1; // NULLS FIRST matches SortExecutor
+        }
+        auto cmp = compare_values(a[i], b[i]);
+        if (cmp.has_value() && *cmp != 0) {
+            return order_by[i].ascending ? *cmp : -(*cmp);
+        }
+    }
+    return 0;
+}
+
+bool win_order_keys_equal(const std::vector<Value>& a, const std::vector<Value>& b)
+{
+    if (a.size() != b.size()) return false;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        const bool an = is_null(a[i]);
+        const bool bn = is_null(b[i]);
+        if (an && bn) continue;
+        if (an != bn) return false;
+        auto cmp = compare_values(a[i], b[i]);
+        if (!cmp.has_value() || *cmp != 0) return false;
+    }
+    return true;
+}
+
+Result<void> win_agg_accumulate(AggState& st, const std::string& fn_name, const Value& v,
+                                bool is_star)
+{
+    if (fn_name == "count") {
+        if (is_star || !is_null(v)) {
+            ++st.count;
+        }
+        return {};
+    }
+    if (is_null(v)) {
+        return {};
+    }
+    if (fn_name == "sum" || fn_name == "avg") {
+        if (const auto* iv = std::get_if<int64_t>(&v)) {
+            if (st.has_double) {
+                st.sum_double += static_cast<double>(*iv);
+            } else {
+                int64_t next_sum = 0;
+                if (checked_add(st.sum_int, *iv, next_sum)) {
+                    return make_error(ErrorCode::InvalidArgument,
+                                      "Integer overflow in window " + fn_name + "()");
+                }
+                st.sum_int = next_sum;
+            }
+            ++st.count;
+            st.has_value = true;
+            return {};
+        }
+        if (const auto* dv = std::get_if<double>(&v)) {
+            if (!st.has_double) {
+                st.sum_double = static_cast<double>(st.sum_int);
+                st.has_double = true;
+            }
+            st.sum_double += *dv;
+            ++st.count;
+            st.has_value = true;
+            return {};
+        }
+        return make_error(ErrorCode::SemanticError,
+                          "Window " + fn_name + "() requires numeric argument");
+    }
+    if (fn_name == "min" || fn_name == "max") {
+        if (!st.has_value) {
+            st.minmax = v;
+            st.has_value = true;
+            return {};
+        }
+        auto cmp = compare_values(v, st.minmax);
+        if (!cmp) {
+            return make_error(ErrorCode::SemanticError,
+                              "Incompatible types in window " + fn_name + "()");
+        }
+        if ((fn_name == "min" && *cmp < 0) || (fn_name == "max" && *cmp > 0)) {
+            st.minmax = v;
+        }
+        return {};
+    }
+    return {};
+}
+
+Value win_agg_finalize(const AggState& st, const std::string& fn_name)
+{
+    if (fn_name == "count") {
+        return Value{st.count};
+    }
+    if (!st.has_value) {
+        return Value{std::monostate{}};
+    }
+    if (fn_name == "sum") {
+        return st.has_double ? Value{st.sum_double} : Value{st.sum_int};
+    }
+    if (fn_name == "avg") {
+        const double total = st.has_double ? st.sum_double : static_cast<double>(st.sum_int);
+        return Value{total / static_cast<double>(st.count)};
+    }
+    return st.minmax;
+}
+
+} // namespace
+
+WindowExecutor::WindowExecutor(std::unique_ptr<Executor> child,
+                               std::shared_ptr<const TableInfo> input_schema,
+                               std::vector<const Expr*> window_exprs,
+                               const std::vector<Value>* params,
+                               const SubqueryEvaluator* subquery_eval)
+    : child_(std::move(child)),
+      input_schema_(std::move(input_schema)),
+      window_exprs_(std::move(window_exprs)),
+      params_(params),
+      subquery_eval_(subquery_eval)
+{
+    output_schema_ = std::make_shared<TableInfo>();
+    if (input_schema_ != nullptr) {
+        output_schema_->name = input_schema_->name;
+        output_schema_->columns = input_schema_->columns;
+        for (const auto& c : input_schema_->columns) {
+            columns_.push_back(c.name);
+        }
+    }
+    for (const Expr* wexpr : window_exprs_) {
+        const std::string cname = expr_display_name(*wexpr);
+        ColumnDef cd{};
+        cd.name = cname;
+        output_schema_->columns.push_back(std::move(cd));
+        columns_.push_back(cname);
+    }
+}
+
+Result<void> WindowExecutor::init()
+{
+    output_rows_.clear();
+    cursor_ = 0;
+    if (auto r = child_->init(); !r) return r;
+
+    const std::size_t base_col_count = input_schema_ ? input_schema_->columns.size() : 0;
+    const std::size_t win_count = window_exprs_.size();
+
+    std::vector<Tuple> input_rows;
+    while (true) {
+        auto row = child_->next();
+        if (!row) return std::unexpected(row.error());
+        if (!row->has_value()) break;
+        input_rows.push_back(std::move(**row));
+    }
+    const std::size_t n_rows = input_rows.size();
+    output_rows_.resize(n_rows);
+    for (std::size_t i = 0; i < n_rows; ++i) {
+        output_rows_[i] = input_rows[i];
+        output_rows_[i].resize(base_col_count + win_count, Value{std::monostate{}});
+    }
+    if (n_rows == 0 || win_count == 0) {
+        return {};
+    }
+
+    // Group window expressions by identical (partition_by, order_by) spec.
+    std::vector<std::size_t> spec_group_order;
+    std::unordered_map<std::string, std::vector<std::size_t>> spec_groups;
+    std::vector<std::string> group_keys;
+    for (std::size_t wi = 0; wi < win_count; ++wi) {
+        const auto& fn = std::get<FunctionCallExpr>(window_exprs_[wi]->node);
+        const std::string skey = window_spec_key(*fn.window_spec);
+        auto [it, inserted] = spec_groups.try_emplace(skey);
+        if (inserted) {
+            group_keys.push_back(skey);
+            spec_group_order.push_back(wi);
+        }
+        it->second.push_back(wi);
+    }
+
+    for (std::size_t gi = 0; gi < group_keys.size(); ++gi) {
+        const auto& wi_list = spec_groups[group_keys[gi]];
+        const auto& rep_fn = std::get<FunctionCallExpr>(window_exprs_[spec_group_order[gi]]->node);
+        const WindowSpec& spec = *rep_fn.window_spec;
+
+        // Partition rows (preserving input order within each partition).
+        std::unordered_map<std::string, std::vector<std::size_t>> partitions;
+        std::vector<std::string> part_keys_order;
+        for (std::size_t ri = 0; ri < n_rows; ++ri) {
+            std::string pkey;
+            if (!spec.partition_by.empty()) {
+                Tuple ptup;
+                ptup.reserve(spec.partition_by.size());
+                for (const auto& pe : spec.partition_by) {
+                    auto pv = evaluate_expr(*pe, input_schema_.get(), &input_rows[ri], params_,
+                                            subquery_eval_);
+                    if (!pv) return std::unexpected(pv.error());
+                    ptup.push_back(std::move(*pv));
+                }
+                pkey = serialize_tuple_key(ptup);
+            }
+            auto [pit, inserted] = partitions.try_emplace(pkey);
+            if (inserted) {
+                part_keys_order.push_back(std::move(pkey));
+            }
+            pit->second.push_back(ri);
+        }
+
+        for (const auto& pk : part_keys_order) {
+            auto& pidx = partitions[pk];
+            const std::size_t pn = pidx.size();
+
+            // Pre-evaluate ORDER BY keys and stable-sort partition if ORDER BY is present.
+            std::vector<std::vector<Value>> sort_keys;
+            if (!spec.order_by.empty()) {
+                sort_keys.resize(n_rows);
+                for (std::size_t ri : pidx) {
+                    sort_keys[ri].reserve(spec.order_by.size());
+                    for (const auto& ob : spec.order_by) {
+                        if (ob.expr != nullptr) {
+                            auto ov = evaluate_expr(*ob.expr, input_schema_.get(), &input_rows[ri],
+                                                    params_, subquery_eval_);
+                            if (!ov) return std::unexpected(ov.error());
+                            sort_keys[ri].push_back(std::move(*ov));
+                        } else if (input_schema_ != nullptr) {
+                            auto ci = input_schema_->find_column(ob.column_name);
+                            if (!ci || *ci >= input_rows[ri].size()) {
+                                return make_error(ErrorCode::SemanticError,
+                                                  "Unknown ORDER BY column in window: " +
+                                                      ob.column_name);
+                            }
+                            sort_keys[ri].push_back(input_rows[ri][*ci]);
+                        }
+                    }
+                }
+                std::stable_sort(pidx.begin(), pidx.end(), [&](std::size_t a, std::size_t b) {
+                    return compare_win_order_keys(sort_keys[a], sort_keys[b], spec.order_by) < 0;
+                });
+            }
+
+            // Compute peer-group bounds once for the partition.
+            std::vector<std::pair<std::size_t, std::size_t>> peer_groups;
+            if (spec.order_by.empty()) {
+                peer_groups.emplace_back(0, pn);
+            } else {
+                std::size_t gs = 0;
+                while (gs < pn) {
+                    std::size_t ge = gs + 1;
+                    while (ge < pn &&
+                           win_order_keys_equal(sort_keys[pidx[gs]], sort_keys[pidx[ge]])) {
+                        ++ge;
+                    }
+                    peer_groups.emplace_back(gs, ge);
+                    gs = ge;
+                }
+            }
+
+            // Evaluate each window function in this spec group over the partition.
+            for (std::size_t wi : wi_list) {
+                const auto& fn = std::get<FunctionCallExpr>(window_exprs_[wi]->node);
+                const std::size_t out_col = base_col_count + wi;
+
+                if (fn.name == "row_number") {
+                    for (std::size_t pos = 0; pos < pn; ++pos) {
+                        output_rows_[pidx[pos]][out_col] = Value{static_cast<int64_t>(pos + 1)};
+                    }
+                } else if (fn.name == "rank") {
+                    for (const auto& [gs, ge] : peer_groups) {
+                        const int64_t r = spec.order_by.empty() ? 1 : static_cast<int64_t>(gs + 1);
+                        for (std::size_t pos = gs; pos < ge; ++pos) {
+                            output_rows_[pidx[pos]][out_col] = Value{r};
+                        }
+                    }
+                } else if (fn.name == "dense_rank") {
+                    int64_t dr = 1;
+                    for (const auto& [gs, ge] : peer_groups) {
+                        for (std::size_t pos = gs; pos < ge; ++pos) {
+                            output_rows_[pidx[pos]][out_col] = Value{dr};
+                        }
+                        if (!spec.order_by.empty()) {
+                            ++dr;
+                        }
+                    }
+                } else if (fn.name == "lag" || fn.name == "lead") {
+                    if (fn.args.empty()) {
+                        return make_error(ErrorCode::SemanticError,
+                                          fn.name + "() requires at least 1 argument");
+                    }
+                    const bool is_lag = (fn.name == "lag");
+                    for (std::size_t pos = 0; pos < pn; ++pos) {
+                        int64_t offset = 1;
+                        if (fn.args.size() >= 2) {
+                            auto offv = evaluate_expr(*fn.args[1], input_schema_.get(),
+                                                      &input_rows[pidx[pos]], params_,
+                                                      subquery_eval_);
+                            if (!offv) return std::unexpected(offv.error());
+                            if (const auto* iv = std::get_if<int64_t>(&*offv)) {
+                                offset = *iv;
+                            } else {
+                                return make_error(ErrorCode::SemanticError,
+                                                  fn.name + "() offset must be an integer");
+                            }
+                        }
+                        if (offset < 0) {
+                            return make_error(ErrorCode::SemanticError,
+                                              fn.name + "() offset cannot be negative");
+                        }
+                        const int64_t target =
+                            is_lag ? (static_cast<int64_t>(pos) - offset)
+                                   : (static_cast<int64_t>(pos) + offset);
+                        if (target >= 0 && static_cast<std::size_t>(target) < pn) {
+                            auto val = evaluate_expr(
+                                *fn.args[0], input_schema_.get(),
+                                &input_rows[pidx[static_cast<std::size_t>(target)]], params_,
+                                subquery_eval_);
+                            if (!val) return std::unexpected(val.error());
+                            output_rows_[pidx[pos]][out_col] = std::move(*val);
+                        } else if (fn.args.size() >= 3) {
+                            auto defv = evaluate_expr(*fn.args[2], input_schema_.get(),
+                                                      &input_rows[pidx[pos]], params_,
+                                                      subquery_eval_);
+                            if (!defv) return std::unexpected(defv.error());
+                            output_rows_[pidx[pos]][out_col] = std::move(*defv);
+                        } else {
+                            output_rows_[pidx[pos]][out_col] = Value{std::monostate{}};
+                        }
+                    }
+                } else if (fn.name == "first_value") {
+                    if (fn.args.size() != 1) {
+                        return make_error(ErrorCode::SemanticError,
+                                          "first_value() requires 1 argument");
+                    }
+                    auto fv = evaluate_expr(*fn.args[0], input_schema_.get(), &input_rows[pidx[0]],
+                                            params_, subquery_eval_);
+                    if (!fv) return std::unexpected(fv.error());
+                    for (std::size_t pos = 0; pos < pn; ++pos) {
+                        output_rows_[pidx[pos]][out_col] = *fv;
+                    }
+                } else if (fn.name == "last_value") {
+                    if (fn.args.size() != 1) {
+                        return make_error(ErrorCode::SemanticError,
+                                          "last_value() requires 1 argument");
+                    }
+                    for (const auto& [gs, ge] : peer_groups) {
+                        auto lv = evaluate_expr(*fn.args[0], input_schema_.get(),
+                                                &input_rows[pidx[ge - 1]], params_, subquery_eval_);
+                        if (!lv) return std::unexpected(lv.error());
+                        for (std::size_t pos = gs; pos < ge; ++pos) {
+                            output_rows_[pidx[pos]][out_col] = *lv;
+                        }
+                    }
+                } else if (is_aggregate_function(fn.name)) {
+                    AggState st{};
+                    for (const auto& [gs, ge] : peer_groups) {
+                        for (std::size_t pos = gs; pos < ge; ++pos) {
+                            Value arg_val{std::monostate{}};
+                            if (!fn.is_star && !fn.args.empty()) {
+                                auto av = evaluate_expr(*fn.args[0], input_schema_.get(),
+                                                        &input_rows[pidx[pos]], params_,
+                                                        subquery_eval_);
+                                if (!av) return std::unexpected(av.error());
+                                arg_val = std::move(*av);
+                            }
+                            if (auto ar = win_agg_accumulate(st, fn.name, arg_val, fn.is_star);
+                                !ar) {
+                                return ar;
+                            }
+                        }
+                        Value frame_val = win_agg_finalize(st, fn.name);
+                        for (std::size_t pos = gs; pos < ge; ++pos) {
+                            output_rows_[pidx[pos]][out_col] = frame_val;
+                        }
+                    }
+                } else {
+                    return make_error(ErrorCode::SemanticError,
+                                      "Unsupported window function: " + fn.name);
+                }
+            }
+        }
+    }
+
+    return {};
+}
+
+Result<std::optional<Tuple>> WindowExecutor::next()
 {
     if (cursor_ >= output_rows_.size()) {
         return std::nullopt;
@@ -3297,6 +4003,7 @@ Result<std::optional<Tuple>> InsertExecutor::next()
         }
     }
 
+    bool auto_inc_dirty = false;
     for (const auto& row_exprs : stmt_.rows) {
         if (row_exprs.size() != col_indices.size()) {
             return make_error(ErrorCode::SemanticError,
@@ -3313,7 +4020,8 @@ Result<std::optional<Tuple>> InsertExecutor::next()
             }
         }
         for (std::size_t i = 0; i < row_exprs.size(); ++i) {
-            auto val = evaluate_expr(*row_exprs[i], nullptr, nullptr, ctx_.params);
+            auto val = evaluate_expr(*row_exprs[i], nullptr, nullptr, ctx_.params,
+                                     ctx_.subquery_eval, ctx_.outer_ctx);
             if (!val) {
                 return std::unexpected(val.error());
             }
@@ -3327,12 +4035,48 @@ Result<std::optional<Tuple>> InsertExecutor::next()
             tuple[col_indices[i]] = std::move(*coerced);
         }
 
+        // Handle AUTO_INCREMENT / SERIAL columns atomically under heap_mutex.
+        {
+            bool has_ai_col = false;
+            for (const auto& col : table_->columns) {
+                if (col.auto_increment) {
+                    has_ai_col = true;
+                    break;
+                }
+            }
+            if (has_ai_col) {
+                std::lock_guard ai_lock(*table_->heap_mutex);
+                for (std::size_t c = 0; c < table_->columns.size(); ++c) {
+                    const ColumnDef& col = table_->columns[c];
+                    if (!col.auto_increment) continue;
+                    if (is_null(tuple[c])) {
+                        tuple[c] = Value{table_->next_auto_inc_id++};
+                        auto_inc_dirty = true;
+                    } else if (const auto* iv = std::get_if<int64_t>(&tuple[c])) {
+                        if (*iv >= table_->next_auto_inc_id) {
+                            table_->next_auto_inc_id = *iv + 1;
+                            auto_inc_dirty = true;
+                        }
+                    }
+                }
+            }
+        }
+
         // Enforce NOT NULL / PRIMARY KEY constraints.
         for (std::size_t c = 0; c < table_->columns.size(); ++c) {
             const ColumnDef& col = table_->columns[c];
             if (!col.nullable && is_null(tuple[c])) {
                 return make_error(ErrorCode::ConstraintViolation,
                                   "NOT NULL constraint violated for column '" + col.name + "'");
+            }
+        }
+
+        // Fire BEFORE INSERT triggers (errors abort the statement / roll back txn).
+        if (ctx_.trigger_runner != nullptr && *ctx_.trigger_runner) {
+            if (auto tr = (*ctx_.trigger_runner)(TriggerTiming::BEFORE, TriggerEvent::INSERT,
+                                                 *table_, nullptr, &tuple);
+                !tr) {
+                return std::unexpected(tr.error());
             }
         }
 
@@ -3348,7 +4092,7 @@ Result<std::optional<Tuple>> InsertExecutor::next()
         std::optional<RID> conflict_rid;
         for (std::size_t idx_pos = 0; idx_pos < table_->indexes.size(); ++idx_pos) {
             const auto& idx_info = table_->indexes[idx_pos];
-            if (!idx_info.is_unique) {
+            if (!idx_info.is_unique || idx_info.is_fulltext) {
                 continue;
             }
             auto key_opt = extract_index_key(idx_info, tuple);
@@ -3508,7 +4252,19 @@ Result<std::optional<Tuple>> InsertExecutor::next()
 
         // Update all indexes on the table.
         for (std::size_t idx_pos = 0; idx_pos < table_->indexes.size(); ++idx_pos) {
-            auto key_opt = extract_index_key(table_->indexes[idx_pos], tuple);
+            const auto& idx_info = table_->indexes[idx_pos];
+            if (idx_info.is_fulltext) {
+                if (idx_info.column_index < tuple.size() && !is_null(tuple[idx_info.column_index])) {
+                    auto tree = open_index_tree(ctx_, table_.get(), idx_pos);
+                    if (auto res = index::FtsIndex::index_document(
+                            tree, value_to_string(tuple[idx_info.column_index]), *rid, ctx_.txn);
+                        !res) {
+                        return std::unexpected(res.error());
+                    }
+                }
+                continue;
+            }
+            auto key_opt = extract_index_key(idx_info, tuple);
             if (!key_opt.has_value()) {
                 continue;
             }
@@ -3521,8 +4277,23 @@ Result<std::optional<Tuple>> InsertExecutor::next()
             }
         }
 
+        // Fire AFTER INSERT triggers.
+        if (ctx_.trigger_runner != nullptr && *ctx_.trigger_runner) {
+            if (auto tr = (*ctx_.trigger_runner)(TriggerTiming::AFTER, TriggerEvent::INSERT,
+                                                 *table_, nullptr, &tuple);
+                !tr) {
+                return std::unexpected(tr.error());
+            }
+        }
+
         returning_rows_.push_back(std::move(tuple));
         ++inserted_count_;
+    }
+
+    if (auto_inc_dirty && ctx_.catalog != nullptr) {
+        if (auto sr = ctx_.catalog->save(ctx_.txn); !sr) {
+            return std::unexpected(sr.error());
+        }
     }
 
     return Tuple{Value{static_cast<int64_t>(inserted_count_)}};
@@ -3579,7 +4350,8 @@ Result<std::optional<Tuple>> UpdateExecutor::next()
     for (const auto& [old_rid, old_tuple] : targets_) {
         Tuple new_tuple = old_tuple;
         for (const auto& [col_idx, expr] : resolved_assignments) {
-            auto val = evaluate_expr(*expr, table_.get(), &old_tuple, ctx_.params);
+            auto val = evaluate_expr(*expr, table_.get(), &old_tuple, ctx_.params,
+                                     ctx_.subquery_eval, ctx_.outer_ctx);
             if (!val) {
                 return std::unexpected(val.error());
             }
@@ -3594,6 +4366,15 @@ Result<std::optional<Tuple>> UpdateExecutor::next()
                                   "NOT NULL constraint violated for column '" + col.name + "'");
             }
             new_tuple[col_idx] = std::move(*coerced);
+        }
+
+        // Fire BEFORE UPDATE triggers.
+        if (ctx_.trigger_runner != nullptr && *ctx_.trigger_runner) {
+            if (auto tr = (*ctx_.trigger_runner)(TriggerTiming::BEFORE, TriggerEvent::UPDATE,
+                                                 *table_, &old_tuple, &new_tuple);
+                !tr) {
+                return std::unexpected(tr.error());
+            }
         }
 
         if (auto chk = validate_check_constraints(*table_, new_tuple); !chk) {
@@ -3763,6 +4544,25 @@ Result<std::optional<Tuple>> UpdateExecutor::next()
                 (old_key.has_value() != new_key.has_value()) ||
                 (old_key.has_value() && new_key.has_value() &&
                  compare_keys(*old_key, *new_key) != 0);
+            if (table_->indexes[idx_pos].is_fulltext) {
+                const uint32_t ci = table_->indexes[idx_pos].column_index;
+                auto tree = open_index_tree(ctx_, table_.get(), idx_pos);
+                if (ci < old_tuple.size() && !is_null(old_tuple[ci])) {
+                    if (auto r = index::FtsIndex::remove_document(
+                            tree, value_to_string(old_tuple[ci]), old_rid, ctx_.txn);
+                        !r) {
+                        return std::unexpected(r.error());
+                    }
+                }
+                if (ci < new_tuple.size() && !is_null(new_tuple[ci])) {
+                    if (auto r = index::FtsIndex::index_document(
+                            tree, value_to_string(new_tuple[ci]), new_rid, ctx_.txn);
+                        !r) {
+                        return std::unexpected(r.error());
+                    }
+                }
+                continue;
+            }
             const bool rid_changed = new_rid != old_rid && !forwarded_old_slot;
             if (!key_changed && !rid_changed) {
                 continue;
@@ -3780,6 +4580,15 @@ Result<std::optional<Tuple>> UpdateExecutor::next()
                     }
                     return std::unexpected(r.error());
                 }
+            }
+        }
+
+        // Fire AFTER UPDATE triggers.
+        if (ctx_.trigger_runner != nullptr && *ctx_.trigger_runner) {
+            if (auto tr = (*ctx_.trigger_runner)(TriggerTiming::AFTER, TriggerEvent::UPDATE,
+                                                 *table_, &old_tuple, &new_tuple);
+                !tr) {
+                return std::unexpected(tr.error());
             }
         }
 
@@ -3886,6 +4695,15 @@ Result<std::optional<Tuple>> DeleteExecutor::next()
             }
         }
 
+        // Fire BEFORE DELETE triggers.
+        if (ctx_.trigger_runner != nullptr && *ctx_.trigger_runner) {
+            if (auto tr = (*ctx_.trigger_runner)(TriggerTiming::BEFORE, TriggerEvent::DELETE,
+                                                 *table_, &tuple, nullptr);
+                !tr) {
+                return std::unexpected(tr.error());
+            }
+        }
+
         // Enforce referencing FOREIGN KEY constraints (RESTRICT or ON DELETE CASCADE).
         if (auto fkd = enforce_foreign_keys_on_delete(ctx_, *table_, tuple); !fkd) {
             return std::unexpected(fkd.error());
@@ -3901,6 +4719,18 @@ Result<std::optional<Tuple>> DeleteExecutor::next()
                 ctx_.txn_manager->next_txn_id()) < writer_tid;
         for (std::size_t idx_pos = 0; idx_pos < table_->indexes.size(); ++idx_pos) {
             if (has_older_active_snapshot && !table_->indexes[idx_pos].is_unique) {
+                continue;
+            }
+            if (table_->indexes[idx_pos].is_fulltext) {
+                const uint32_t ci = table_->indexes[idx_pos].column_index;
+                if (ci < tuple.size() && !is_null(tuple[ci])) {
+                    auto tree = open_index_tree(ctx_, table_.get(), idx_pos);
+                    if (auto r = index::FtsIndex::remove_document(
+                            tree, value_to_string(tuple[ci]), rid, ctx_.txn);
+                        !r) {
+                        return std::unexpected(r.error());
+                    }
+                }
                 continue;
             }
             auto key_opt = extract_index_key(table_->indexes[idx_pos], tuple);
@@ -3951,6 +4781,15 @@ Result<std::optional<Tuple>> DeleteExecutor::next()
                 return std::unexpected(del.error());
             }
         }
+        // Fire AFTER DELETE triggers.
+        if (ctx_.trigger_runner != nullptr && *ctx_.trigger_runner) {
+            if (auto tr = (*ctx_.trigger_runner)(TriggerTiming::AFTER, TriggerEvent::DELETE,
+                                                 *table_, &tuple, nullptr);
+                !tr) {
+                return std::unexpected(tr.error());
+            }
+        }
+
         returning_rows_.push_back(tuple);
         ++deleted_count_;
     }
@@ -4010,14 +4849,15 @@ std::unique_ptr<Executor> QueryEngine::build_scan_executor(
 
     if (where_clause != nullptr) {
         return std::make_unique<FilterExecutor>(std::move(scan), std::move(table), where_clause,
-                                                ctx.params, ctx.subquery_eval);
+                                                ctx.params, ctx.subquery_eval, ctx.outer_ctx);
     }
     return scan;
 }
 
 Result<QueryResult> QueryEngine::execute_statement(const Statement& stmt,
                                                    transaction::Transaction* txn,
-                                                   const std::vector<Value>* params)
+                                                   const std::vector<Value>* params,
+                                                   const OuterRowContext* outer_ctx)
 {
     if (const auto* s = std::get_if<CreateTableStmt>(&stmt)) {
         return exec_create_table(*s, txn);
@@ -4034,17 +4874,29 @@ Result<QueryResult> QueryEngine::execute_statement(const Statement& stmt,
     if (const auto* s = std::get_if<CreateIndexStmt>(&stmt)) {
         return exec_create_index(*s, txn);
     }
+    if (const auto* s = std::get_if<CreateViewStmt>(&stmt)) {
+        return exec_create_view(*s, txn);
+    }
+    if (const auto* s = std::get_if<DropViewStmt>(&stmt)) {
+        return exec_drop_view(*s, txn);
+    }
+    if (const auto* s = std::get_if<CreateTriggerStmt>(&stmt)) {
+        return exec_create_trigger(*s, txn);
+    }
+    if (const auto* s = std::get_if<DropTriggerStmt>(&stmt)) {
+        return exec_drop_trigger(*s, txn);
+    }
     if (const auto* s = std::get_if<InsertStmt>(&stmt)) {
-        return exec_insert(*s, txn, params);
+        return exec_insert(*s, txn, params, outer_ctx);
     }
     if (const auto* s = std::get_if<SelectStmt>(&stmt)) {
-        return exec_select(*s, txn, params);
+        return exec_select(*s, txn, params, outer_ctx);
     }
     if (const auto* s = std::get_if<UpdateStmt>(&stmt)) {
-        return exec_update(*s, txn, params);
+        return exec_update(*s, txn, params, outer_ctx);
     }
     if (const auto* s = std::get_if<DeleteStmt>(&stmt)) {
-        return exec_delete(*s, txn, params);
+        return exec_delete(*s, txn, params, outer_ctx);
     }
     if (const auto* s = std::get_if<VacuumStmt>(&stmt)) {
         return exec_vacuum(*s);
@@ -4215,6 +5067,12 @@ Result<std::string> QueryEngine::explain_statement(const Statement& stmt) const
     if (const auto* s = std::get_if<CreateIndexStmt>(&stmt)) {
         return "DDL CreateIndex(" + s->index_name + " on " + s->table_name + "." +
                s->column_name + ")";
+    }
+    if (const auto* s = std::get_if<CreateViewStmt>(&stmt)) {
+        return "DDL CreateView(" + s->view_name + ")";
+    }
+    if (const auto* s = std::get_if<DropViewStmt>(&stmt)) {
+        return "DDL DropView(" + s->view_name + ")";
     }
     if (const auto* s = std::get_if<AnalyzeStmt>(&stmt)) {
         return "ANALYZE(" + (s->table_name.has_value() ? *s->table_name : std::string("*")) + ")";
@@ -4646,10 +5504,13 @@ Result<QueryResult> QueryEngine::exec_create_index(const CreateIndexStmt& stmt,
         target_col_indices.push_back(static_cast<uint32_t>(*ci));
     }
 
-    const bool is_composite = target_col_indices.size() > 1;
-    const DataType key_type =
-        is_composite ? DataType::BLOB : table->columns[target_col_indices[0]].type;
-    auto tree_res = index::BPlusTree::create(buffer_pool_, key_type, stmt.unique, txn_manager_, txn);
+    const bool is_composite = !stmt.is_fulltext && target_col_indices.size() > 1;
+    const DataType key_type = stmt.is_fulltext
+                                  ? DataType::VARCHAR
+                                  : (is_composite ? DataType::BLOB
+                                                  : table->columns[target_col_indices[0]].type);
+    const bool eff_unique = stmt.is_fulltext ? false : stmt.unique;
+    auto tree_res = index::BPlusTree::create(buffer_pool_, key_type, eff_unique, txn_manager_, txn);
     if (!tree_res) {
         return std::unexpected(tree_res.error());
     }
@@ -4662,7 +5523,8 @@ Result<QueryResult> QueryEngine::exec_create_index(const CreateIndexStmt& stmt,
     info.column_index = target_col_indices[0];
     info.key_type = key_type;
     info.root_page_id = tree.root_page_id();
-    info.is_unique = stmt.unique;
+    info.is_unique = eff_unique;
+    info.is_fulltext = stmt.is_fulltext;
     if (is_composite) {
         info.column_indices = target_col_indices;
         for (uint32_t ci : target_col_indices) {
@@ -4683,6 +5545,17 @@ Result<QueryResult> QueryEngine::exec_create_index(const CreateIndexStmt& stmt,
         }
         if (!row->has_value()) {
             break;
+        }
+        if (info.is_fulltext) {
+            const uint32_t ci = info.column_index;
+            if (ci < (*row)->size() && !is_null((**row)[ci])) {
+                if (auto ins = index::FtsIndex::index_document(
+                        tree, value_to_string((**row)[ci]), scan.last_rid(), txn);
+                    !ins) {
+                    return std::unexpected(ins.error());
+                }
+            }
+            continue;
         }
         auto key_opt = extract_index_key(info, **row);
         if (!key_opt.has_value()) {
@@ -4706,9 +5579,138 @@ Result<QueryResult> QueryEngine::exec_create_index(const CreateIndexStmt& stmt,
     return res;
 }
 
+Result<QueryResult> QueryEngine::exec_create_view(const CreateViewStmt& stmt,
+                                                  transaction::Transaction* txn)
+{
+    if (auth::is_internal_table(stmt.view_name)) {
+        return make_error(ErrorCode::PermissionDenied,
+                          "Cannot create view with reserved internal name: " + stmt.view_name);
+    }
+    if (stmt.if_not_exists && catalog_->get_view(stmt.view_name).has_value()) {
+        QueryResult res{};
+        res.message = "View '" + stmt.view_name + "' already exists";
+        return res;
+    }
+    if (auto r = catalog_->create_view(ViewInfo{stmt.view_name, stmt.select_sql}, stmt.or_replace,
+                                       txn);
+        !r) {
+        return std::unexpected(r.error());
+    }
+    QueryResult res{};
+    res.message = "Created view '" + stmt.view_name + "'";
+    return res;
+}
+
+Result<QueryResult> QueryEngine::exec_drop_view(const DropViewStmt& stmt,
+                                                transaction::Transaction* txn)
+{
+    if (!catalog_->get_view(stmt.view_name).has_value()) {
+        if (stmt.if_exists) {
+            QueryResult res{};
+            res.message = "View '" + stmt.view_name + "' does not exist";
+            return res;
+        }
+        return make_error(ErrorCode::SemanticError, "View does not exist: " + stmt.view_name);
+    }
+    if (auto r = catalog_->drop_view(stmt.view_name, txn); !r) {
+        return std::unexpected(r.error());
+    }
+    QueryResult res{};
+    res.message = "Dropped view '" + stmt.view_name + "'";
+    return res;
+}
+
+Result<QueryResult> QueryEngine::exec_create_trigger(const CreateTriggerStmt& stmt,
+                                                     transaction::Transaction* txn)
+{
+    if (catalog_->get_table(stmt.table_name) == nullptr) {
+        return make_error(ErrorCode::SemanticError,
+                          "Table does not exist for trigger: " + stmt.table_name);
+    }
+    auto parsed = Parser::parse_sql(stmt.body_sql);
+    if (!parsed) {
+        return std::unexpected(parsed.error());
+    }
+    TriggerInfo info{stmt.trigger_name, stmt.table_name, stmt.timing, stmt.event, stmt.body_sql};
+    if (auto r = catalog_->create_trigger(std::move(info), txn); !r) {
+        return std::unexpected(r.error());
+    }
+    QueryResult res{};
+    res.message = "Created trigger '" + stmt.trigger_name + "'";
+    return res;
+}
+
+Result<QueryResult> QueryEngine::exec_drop_trigger(const DropTriggerStmt& stmt,
+                                                   transaction::Transaction* txn)
+{
+    if (!catalog_->get_trigger(stmt.trigger_name).has_value()) {
+        if (stmt.if_exists) {
+            QueryResult res{};
+            res.message = "Trigger '" + stmt.trigger_name + "' does not exist";
+            return res;
+        }
+        return make_error(ErrorCode::SemanticError,
+                          "Trigger does not exist: " + stmt.trigger_name);
+    }
+    if (auto r = catalog_->drop_trigger(stmt.trigger_name, txn); !r) {
+        return std::unexpected(r.error());
+    }
+    QueryResult res{};
+    res.message = "Dropped trigger '" + stmt.trigger_name + "'";
+    return res;
+}
+
+TriggerRunner QueryEngine::make_trigger_runner(transaction::Transaction* txn)
+{
+    return [this, txn](TriggerTiming timing, TriggerEvent event, const TableInfo& tbl,
+                       const Tuple* old_row, const Tuple* new_row) -> Result<void> {
+        const auto trigs = catalog_->triggers_for(tbl.name, timing, event);
+        if (trigs.empty()) {
+            return {};
+        }
+        static constexpr std::size_t kMaxTriggerDepth = 8;
+        if (trigger_depth_ >= kMaxTriggerDepth) {
+            return make_error(ErrorCode::SemanticError,
+                              "Trigger recursion depth exceeded (max " +
+                                  std::to_string(kMaxTriggerDepth) + ")");
+        }
+        struct DepthGuard {
+            std::size_t& d;
+            explicit DepthGuard(std::size_t& ref) : d(ref) { ++d; }
+            ~DepthGuard() { --d; }
+        } guard(trigger_depth_);
+
+        TableInfo old_schema{};
+        old_schema.name = "old";
+        old_schema.columns = tbl.columns;
+        for (auto& c : old_schema.columns) c.table_qualifier = "old";
+
+        TableInfo new_schema{};
+        new_schema.name = "new";
+        new_schema.columns = tbl.columns;
+        for (auto& c : new_schema.columns) c.table_qualifier = "new";
+
+        OuterRowContext old_ctx{&old_schema, old_row, nullptr};
+        OuterRowContext new_ctx{&new_schema, new_row, old_row ? &old_ctx : nullptr};
+        const OuterRowContext* root_outer =
+            (new_row != nullptr) ? &new_ctx : (old_row != nullptr ? &old_ctx : nullptr);
+
+        for (const auto& tr : trigs) {
+            auto stmts = Parser::parse_sql(tr.body_sql);
+            if (!stmts) return std::unexpected(stmts.error());
+            for (const auto& sub_stmt : *stmts) {
+                auto r = execute_statement(sub_stmt, txn, nullptr, root_outer);
+                if (!r) return std::unexpected(r.error());
+            }
+        }
+        return {};
+    };
+}
+
 Result<QueryResult> QueryEngine::exec_insert(const InsertStmt& stmt,
                                              transaction::Transaction* txn,
-                                             const std::vector<Value>* params)
+                                             const std::vector<Value>* params,
+                                             const OuterRowContext* outer_ctx)
 {
     auto table = catalog_->get_table(stmt.table_name);
     if (table == nullptr) {
@@ -4716,14 +5718,36 @@ Result<QueryResult> QueryEngine::exec_insert(const InsertStmt& stmt,
                           "Table does not exist: " + stmt.table_name);
     }
 
-    ExecutionContext ctx = make_exec_ctx(buffer_pool_, catalog_, txn_manager_, txn, params);
+    const bool has_triggers =
+        !catalog_->triggers_for(table->name, TriggerTiming::BEFORE, TriggerEvent::INSERT).empty() ||
+        !catalog_->triggers_for(table->name, TriggerTiming::AFTER, TriggerEvent::INSERT).empty();
+    transaction::Transaction* eff_txn = txn;
+    bool owns_txn = false;
+    if (eff_txn == nullptr && has_triggers && txn_manager_ != nullptr) {
+        auto bt = txn_manager_->begin();
+        if (!bt) return std::unexpected(bt.error());
+        eff_txn = *bt;
+        owns_txn = true;
+    }
+
+    TriggerRunner runner = has_triggers ? make_trigger_runner(eff_txn) : TriggerRunner{};
+    ExecutionContext ctx = make_exec_ctx(buffer_pool_, catalog_, txn_manager_, eff_txn, params);
+    ctx.outer_ctx = outer_ctx;
+    ctx.trigger_runner = has_triggers ? &runner : nullptr;
     InsertExecutor exec(ctx, table, stmt);
     if (auto r = exec.init(); !r) {
+        if (owns_txn) (void)txn_manager_->abort(*eff_txn);
         return std::unexpected(r.error());
     }
     auto out = exec.next();
     if (!out) {
+        if (owns_txn) (void)txn_manager_->abort(*eff_txn);
         return std::unexpected(out.error());
+    }
+    if (owns_txn) {
+        if (auto cr = txn_manager_->commit(*eff_txn); !cr) {
+            return std::unexpected(cr.error());
+        }
     }
 
     QueryResult res{};
@@ -4741,9 +5765,10 @@ Result<QueryResult> QueryEngine::exec_insert(const InsertStmt& stmt,
 
 Result<QueryResult> QueryEngine::exec_select(const SelectStmt& stmt,
                                              transaction::Transaction* txn,
-                                             const std::vector<Value>* params)
+                                             const std::vector<Value>* params,
+                                             const OuterRowContext* outer_ctx)
 {
-    return exec_select_with_ctes(stmt, txn, params, nullptr);
+    return exec_select_with_ctes(stmt, txn, params, nullptr, nullptr, outer_ctx);
 }
 
 namespace {
@@ -4756,6 +5781,18 @@ void collect_aggregates_from_expr(const Expr& expr,
         [&](const auto& node) {
             using N = std::decay_t<decltype(node)>;
             if constexpr (std::is_same_v<N, FunctionCallExpr>) {
+                if (node.window_spec.has_value()) {
+                    for (const auto& a : node.args) {
+                        if (a) collect_aggregates_from_expr(*a, out, seen_names);
+                    }
+                    for (const auto& p : node.window_spec->partition_by) {
+                        if (p) collect_aggregates_from_expr(*p, out, seen_names);
+                    }
+                    for (const auto& ob : node.window_spec->order_by) {
+                        if (ob.expr) collect_aggregates_from_expr(*ob.expr, out, seen_names);
+                    }
+                    return;
+                }
                 if (is_aggregate_function(node.name)) {
                     const std::string key = expr_display_name(expr);
                     if (seen_names.insert(key).second) {
@@ -4789,6 +5826,52 @@ void collect_aggregates_from_expr(const Expr& expr,
                 if (node.expr) collect_aggregates_from_expr(*node.expr, out, seen_names);
                 if (node.low) collect_aggregates_from_expr(*node.low, out, seen_names);
                 if (node.high) collect_aggregates_from_expr(*node.high, out, seen_names);
+            }
+        },
+        expr.node);
+}
+
+// Collects window FunctionCallExpr nodes (those with OVER (...)).
+void collect_windows_from_expr(const Expr& expr, std::vector<const Expr*>& out,
+                               std::unordered_set<std::string>& seen_names)
+{
+    std::visit(
+        [&](const auto& node) {
+            using N = std::decay_t<decltype(node)>;
+            if constexpr (std::is_same_v<N, FunctionCallExpr>) {
+                if (node.window_spec.has_value()) {
+                    const std::string key = expr_display_name(expr);
+                    if (seen_names.insert(key).second) {
+                        out.push_back(&expr);
+                    }
+                    return;
+                }
+                for (const auto& a : node.args) {
+                    if (a) collect_windows_from_expr(*a, out, seen_names);
+                }
+            } else if constexpr (std::is_same_v<N, UnaryExpr>) {
+                if (node.operand) collect_windows_from_expr(*node.operand, out, seen_names);
+            } else if constexpr (std::is_same_v<N, BinaryExpr>) {
+                if (node.left) collect_windows_from_expr(*node.left, out, seen_names);
+                if (node.right) collect_windows_from_expr(*node.right, out, seen_names);
+            } else if constexpr (std::is_same_v<N, CastExpr>) {
+                if (node.expr) collect_windows_from_expr(*node.expr, out, seen_names);
+            } else if constexpr (std::is_same_v<N, CaseExpr>) {
+                if (node.operand) collect_windows_from_expr(*node.operand, out, seen_names);
+                for (const auto& br : node.branches) {
+                    if (br.when_expr) collect_windows_from_expr(*br.when_expr, out, seen_names);
+                    if (br.then_expr) collect_windows_from_expr(*br.then_expr, out, seen_names);
+                }
+                if (node.else_expr) collect_windows_from_expr(*node.else_expr, out, seen_names);
+            } else if constexpr (std::is_same_v<N, InListExpr>) {
+                if (node.expr) collect_windows_from_expr(*node.expr, out, seen_names);
+                for (const auto& it : node.list) {
+                    if (it) collect_windows_from_expr(*it, out, seen_names);
+                }
+            } else if constexpr (std::is_same_v<N, BetweenExpr>) {
+                if (node.expr) collect_windows_from_expr(*node.expr, out, seen_names);
+                if (node.low) collect_windows_from_expr(*node.low, out, seen_names);
+                if (node.high) collect_windows_from_expr(*node.high, out, seen_names);
             }
         },
         expr.node);
@@ -4833,8 +5916,14 @@ std::shared_ptr<TableInfo> merge_schemas(const TableInfo& left, const TableInfo&
 
 Result<QueryEngine::BuiltSelectPlan> QueryEngine::build_select_executor(
     const SelectStmt& stmt, transaction::Transaction* txn, const std::vector<Value>* params,
-    const CteMap* outer_ctes)
+    const CteMap* outer_ctes, std::vector<std::string>* active_views, bool skip_outer_clauses,
+    bool defer_init, const OuterRowContext* outer_ctx)
 {
+    std::vector<std::string> local_active_views;
+    if (active_views == nullptr) {
+        active_views = &local_active_views;
+    }
+
     auto local_ctes = std::make_shared<CteMap>();
     if (outer_ctes != nullptr) {
         *local_ctes = *outer_ctes;
@@ -4849,7 +5938,8 @@ Result<QueryEngine::BuiltSelectPlan> QueryEngine::build_select_executor(
 
     // Materialize WITH CTEs in order (later CTEs may reference earlier ones).
     for (const auto& cte : stmt.ctes) {
-        auto cte_res = exec_select_with_ctes(*cte.query, txn, eff_params, local_ctes.get());
+        auto cte_res = exec_select_with_ctes(*cte.query, txn, eff_params, local_ctes.get(),
+                                             active_views, outer_ctx);
         if (!cte_res) return std::unexpected(cte_res.error());
         auto cte_schema = std::make_shared<TableInfo>();
         cte_schema->name = cte.name;
@@ -4865,14 +5955,81 @@ Result<QueryEngine::BuiltSelectPlan> QueryEngine::build_select_executor(
 
     auto sub_eval = std::make_shared<SubqueryEvaluator>();
     std::weak_ptr<CteMap> weak_ctes = local_ctes;
-    *sub_eval = [this, txn, eff_params, weak_ctes](const SelectStmt& sub) -> Result<QueryResult> {
+    *sub_eval = [this, txn, eff_params, weak_ctes](
+                    const SelectStmt& sub, const OuterRowContext* row_outer) -> Result<QueryResult> {
         auto ctes_locked = weak_ctes.lock();
         return this->exec_select_with_ctes(sub, txn, eff_params,
-                                           ctes_locked ? ctes_locked.get() : nullptr);
+                                           ctes_locked ? ctes_locked.get() : nullptr, nullptr,
+                                           row_outer);
     };
+
+    // Compound query: UNION / INTERSECT / EXCEPT evaluated left-to-right.
+    if (!skip_outer_clauses && !stmt.set_ops.empty()) {
+        std::vector<std::shared_ptr<void>> keepalives;
+        auto left_built = build_select_executor(stmt, txn, eff_params, local_ctes.get(),
+                                                active_views, /*skip_outer_clauses=*/true,
+                                                /*defer_init=*/true, outer_ctx);
+        if (!left_built) return std::unexpected(left_built.error());
+        bool used_index = left_built->used_index;
+        std::unique_ptr<Executor> combined = std::move(left_built->plan);
+        keepalives.push_back(left_built->ctes);
+        keepalives.push_back(left_built->subquery_eval);
+        keepalives.push_back(left_built->owned_params);
+        keepalives.insert(keepalives.end(), left_built->keepalives.begin(),
+                          left_built->keepalives.end());
+
+        // Capture leftmost SELECT output column names before wrapping in SetOpExecutor.
+        std::vector<std::string> left_col_names = combined->output_columns();
+
+        for (const auto& so : stmt.set_ops) {
+            if (so.rhs == nullptr) continue;
+            auto right_built = build_select_executor(*so.rhs, txn, eff_params, local_ctes.get(),
+                                                     active_views, /*skip_outer_clauses=*/true,
+                                                     /*defer_init=*/true, outer_ctx);
+            if (!right_built) return std::unexpected(right_built.error());
+            used_index = used_index || right_built->used_index;
+            keepalives.push_back(right_built->ctes);
+            keepalives.push_back(right_built->subquery_eval);
+            keepalives.push_back(right_built->owned_params);
+            keepalives.insert(keepalives.end(), right_built->keepalives.begin(),
+                              right_built->keepalives.end());
+            combined = std::make_unique<SetOpExecutor>(so.op, std::move(combined),
+                                                       std::move(right_built->plan));
+        }
+
+        if (!stmt.order_by.empty()) {
+            auto out_schema = std::make_shared<TableInfo>();
+            for (const auto& cn : left_col_names) {
+                ColumnDef cd{};
+                cd.name = cn;
+                out_schema->columns.push_back(std::move(cd));
+            }
+            combined = std::make_unique<SortExecutor>(std::move(combined), out_schema,
+                                                      &stmt.order_by, eff_params, sub_eval.get(),
+                                                      nullptr, work_mem_bytes_, temp_dir_);
+        }
+        if (stmt.limit.has_value() || stmt.offset.has_value()) {
+            combined = std::make_unique<LimitExecutor>(std::move(combined), stmt.limit,
+                                                       stmt.offset.value_or(0));
+        }
+        if (!defer_init) {
+            if (auto r = combined->init(); !r) {
+                return std::unexpected(r.error());
+            }
+        }
+        BuiltSelectPlan built{};
+        built.plan = std::move(combined);
+        built.used_index = used_index;
+        built.ctes = std::move(local_ctes);
+        built.subquery_eval = std::move(sub_eval);
+        built.owned_params = std::move(owned_params);
+        built.keepalives = std::move(keepalives);
+        return built;
+    }
 
     ExecutionContext ctx = make_exec_ctx(buffer_pool_, catalog_, txn_manager_, txn, eff_params,
                                          sub_eval.get(), work_mem_bytes_, temp_dir_);
+    ctx.outer_ctx = outer_ctx;
     bool used_index = false;
     bool order_by_satisfied = false;
 
@@ -4899,8 +6056,8 @@ Result<QueryEngine::BuiltSelectPlan> QueryEngine::build_select_executor(
                               bool allow_scan_opt)
         -> Result<std::pair<std::unique_ptr<Executor>, std::shared_ptr<const TableInfo>>> {
         if (ref.subquery != nullptr) {
-            auto sub_res =
-                exec_select_with_ctes(*ref.subquery, txn, eff_params, local_ctes.get());
+            auto sub_res = exec_select_with_ctes(*ref.subquery, txn, eff_params, local_ctes.get(),
+                                                 active_views);
             if (!sub_res) return std::unexpected(sub_res.error());
             auto sub_schema = std::make_shared<TableInfo>();
             sub_schema->name = ref.alias;
@@ -4914,7 +6071,7 @@ Result<QueryEngine::BuiltSelectPlan> QueryEngine::build_select_executor(
                 std::move(sub_res->columns), std::move(sub_res->rows));
             if (pushdown_where != nullptr) {
                 scan = std::make_unique<FilterExecutor>(std::move(scan), sub_schema, pushdown_where,
-                                                        eff_params, sub_eval.get());
+                                                        eff_params, sub_eval.get(), outer_ctx);
             }
             return std::make_pair(std::move(scan), std::shared_ptr<const TableInfo>(sub_schema));
         }
@@ -4930,13 +6087,53 @@ Result<QueryEngine::BuiltSelectPlan> QueryEngine::build_select_executor(
                 std::make_unique<MaterializedScanExecutor>(std::move(col_names), it->second.rows);
             if (pushdown_where != nullptr) {
                 scan = std::make_unique<FilterExecutor>(std::move(scan), schema, pushdown_where,
-                                                        eff_params, sub_eval.get());
+                                                        eff_params, sub_eval.get(), outer_ctx);
             }
             return std::make_pair(std::move(scan), std::shared_ptr<const TableInfo>(schema));
         }
 
         auto table = catalog_->get_table(ref.table_name);
         if (table == nullptr) {
+            if (auto view = catalog_->get_view(ref.table_name); view.has_value()) {
+                static constexpr std::size_t kMaxViewDepth = 16;
+                if (active_views->size() >= kMaxViewDepth ||
+                    std::find(active_views->begin(), active_views->end(), lower_name) !=
+                        active_views->end()) {
+                    return make_error(ErrorCode::SemanticError,
+                                      "Recursive or overly nested view detected: " + view->name);
+                }
+                auto parsed = Parser::parse_single(view->select_sql);
+                if (!parsed) return std::unexpected(parsed.error());
+                auto* vsel = std::get_if<SelectStmt>(&*parsed);
+                if (vsel == nullptr) {
+                    return make_error(ErrorCode::SemanticError,
+                                      "View '" + view->name +
+                                          "' does not contain a SELECT statement");
+                }
+                active_views->push_back(lower_name);
+                auto sub_res = exec_select_with_ctes(*vsel, txn, nullptr, local_ctes.get(),
+                                                     active_views);
+                active_views->pop_back();
+                if (!sub_res) return std::unexpected(sub_res.error());
+                const std::string qualifier = ref.alias.empty() ? view->name : ref.alias;
+                auto sub_schema = std::make_shared<TableInfo>();
+                sub_schema->name = qualifier;
+                for (const auto& col_name : sub_res->columns) {
+                    ColumnDef cd{};
+                    cd.name = col_name;
+                    cd.table_qualifier = qualifier;
+                    sub_schema->columns.push_back(std::move(cd));
+                }
+                std::unique_ptr<Executor> scan = std::make_unique<MaterializedScanExecutor>(
+                    std::move(sub_res->columns), std::move(sub_res->rows));
+                if (pushdown_where != nullptr) {
+                    scan = std::make_unique<FilterExecutor>(std::move(scan), sub_schema,
+                                                            pushdown_where, eff_params,
+                                                            sub_eval.get());
+                }
+                return std::make_pair(std::move(scan),
+                                      std::shared_ptr<const TableInfo>(sub_schema));
+            }
             return make_error(ErrorCode::SemanticError,
                               "Table does not exist: " + ref.table_name);
         }
@@ -4965,7 +6162,7 @@ Result<QueryEngine::BuiltSelectPlan> QueryEngine::build_select_executor(
         if (stmt.where_clause != nullptr) {
             plan = std::make_unique<FilterExecutor>(std::move(plan), current_schema,
                                                     stmt.where_clause.get(), eff_params,
-                                                    sub_eval.get());
+                                                    sub_eval.get(), outer_ctx);
         }
     } else {
         TableRef primary_ref{};
@@ -5192,27 +6389,48 @@ Result<QueryEngine::BuiltSelectPlan> QueryEngine::build_select_executor(
         plan = std::move(agg_exec);
     }
 
+    std::vector<const Expr*> window_exprs;
+    std::unordered_set<std::string> seen_window_names;
+    for (const auto& item : stmt.select_list) {
+        if (!item.is_star && item.expr != nullptr) {
+            collect_windows_from_expr(*item.expr, window_exprs, seen_window_names);
+        }
+    }
+    for (const auto& ob : stmt.order_by) {
+        if (ob.expr != nullptr) {
+            collect_windows_from_expr(*ob.expr, window_exprs, seen_window_names);
+        }
+    }
+    if (!window_exprs.empty()) {
+        auto win_exec = std::make_unique<WindowExecutor>(
+            std::move(plan), current_schema, std::move(window_exprs), eff_params, sub_eval.get());
+        current_schema = win_exec->output_schema();
+        plan = std::move(win_exec);
+    }
+
     // Apply ORDER BY before projection unless already satisfied by an ordered IndexScan.
-    if (!stmt.order_by.empty() && !order_by_satisfied) {
+    if (!skip_outer_clauses && !stmt.order_by.empty() && !order_by_satisfied) {
         plan = std::make_unique<SortExecutor>(std::move(plan), current_schema, &stmt.order_by,
                                               eff_params, sub_eval.get(), &stmt.select_list,
                                               work_mem_bytes_, temp_dir_);
     }
 
     plan = std::make_unique<ProjectExecutor>(std::move(plan), current_schema, stmt.select_list,
-                                             eff_params, sub_eval.get());
+                                             eff_params, sub_eval.get(), outer_ctx);
 
     if (stmt.distinct) {
         plan = std::make_unique<DistinctExecutor>(std::move(plan));
     }
 
-    if (stmt.limit.has_value() || stmt.offset.has_value()) {
+    if (!skip_outer_clauses && (stmt.limit.has_value() || stmt.offset.has_value())) {
         plan = std::make_unique<LimitExecutor>(std::move(plan), stmt.limit,
                                                stmt.offset.value_or(0));
     }
 
-    if (auto r = plan->init(); !r) {
-        return std::unexpected(r.error());
+    if (!defer_init) {
+        if (auto r = plan->init(); !r) {
+            return std::unexpected(r.error());
+        }
     }
 
     BuiltSelectPlan built{};
@@ -5227,12 +6445,14 @@ Result<QueryEngine::BuiltSelectPlan> QueryEngine::build_select_executor(
 Result<QueryResult> QueryEngine::exec_select_with_ctes(const SelectStmt& stmt,
                                                        transaction::Transaction* txn,
                                                        const std::vector<Value>* params,
-                                                       const CteMap* outer_ctes)
+                                                       const CteMap* outer_ctes,
+                                                       std::vector<std::string>* active_views,
+                                                       const OuterRowContext* outer_ctx)
 {
     // Fast-path: vectorized ColumnBatch execution for eligible single-table sequential scans.
-    if (outer_ctes == nullptr && stmt.ctes.empty() && !stmt.table_name.empty() &&
-        stmt.joins.empty() && !stmt.from_table.has_value() && !stmt.distinct &&
-        stmt.having_clause == nullptr && stmt.order_by.empty()) {
+    if (outer_ctes == nullptr && outer_ctx == nullptr && stmt.ctes.empty() && stmt.set_ops.empty() &&
+        !stmt.table_name.empty() && stmt.joins.empty() && !stmt.from_table.has_value() &&
+        !stmt.distinct && stmt.having_clause == nullptr && stmt.order_by.empty()) {
         auto table = catalog_->get_table(stmt.table_name);
         if (table != nullptr) {
             ExecutionContext vctx = make_exec_ctx(buffer_pool_, catalog_, txn_manager_, txn, params,
@@ -5250,7 +6470,8 @@ Result<QueryResult> QueryEngine::exec_select_with_ctes(const SelectStmt& stmt,
         }
     }
 
-    auto built = build_select_executor(stmt, txn, params, outer_ctes);
+    auto built = build_select_executor(stmt, txn, params, outer_ctes, active_views, false, false,
+                                       outer_ctx);
     if (!built) {
         return std::unexpected(built.error());
     }
@@ -5276,7 +6497,8 @@ Result<QueryResult> QueryEngine::exec_select_with_ctes(const SelectStmt& stmt,
 
 Result<QueryResult> QueryEngine::exec_update(const UpdateStmt& stmt,
                                              transaction::Transaction* txn,
-                                             const std::vector<Value>* params)
+                                             const std::vector<Value>* params,
+                                             const OuterRowContext* outer_ctx)
 {
     auto table = catalog_->get_table(stmt.table_name);
     if (table == nullptr) {
@@ -5284,17 +6506,39 @@ Result<QueryResult> QueryEngine::exec_update(const UpdateStmt& stmt,
                           "Table does not exist: " + stmt.table_name);
     }
 
-    ExecutionContext ctx = make_exec_ctx(buffer_pool_, catalog_, txn_manager_, txn, params);
+    const bool has_triggers =
+        !catalog_->triggers_for(table->name, TriggerTiming::BEFORE, TriggerEvent::UPDATE).empty() ||
+        !catalog_->triggers_for(table->name, TriggerTiming::AFTER, TriggerEvent::UPDATE).empty();
+    transaction::Transaction* eff_txn = txn;
+    bool owns_txn = false;
+    if (eff_txn == nullptr && has_triggers && txn_manager_ != nullptr) {
+        auto bt = txn_manager_->begin();
+        if (!bt) return std::unexpected(bt.error());
+        eff_txn = *bt;
+        owns_txn = true;
+    }
+
+    TriggerRunner runner = has_triggers ? make_trigger_runner(eff_txn) : TriggerRunner{};
+    ExecutionContext ctx = make_exec_ctx(buffer_pool_, catalog_, txn_manager_, eff_txn, params);
+    ctx.outer_ctx = outer_ctx;
+    ctx.trigger_runner = has_triggers ? &runner : nullptr;
     bool used_index = false;
     auto scan = build_scan_executor(ctx, table, stmt.where_clause.get(), used_index);
     UpdateExecutor exec(ctx, table, std::move(scan), stmt);
 
     if (auto r = exec.init(); !r) {
+        if (owns_txn) (void)txn_manager_->abort(*eff_txn);
         return std::unexpected(r.error());
     }
     auto out = exec.next();
     if (!out) {
+        if (owns_txn) (void)txn_manager_->abort(*eff_txn);
         return std::unexpected(out.error());
+    }
+    if (owns_txn) {
+        if (auto cr = txn_manager_->commit(*eff_txn); !cr) {
+            return std::unexpected(cr.error());
+        }
     }
 
     QueryResult res{};
@@ -5313,7 +6557,8 @@ Result<QueryResult> QueryEngine::exec_update(const UpdateStmt& stmt,
 
 Result<QueryResult> QueryEngine::exec_delete(const DeleteStmt& stmt,
                                              transaction::Transaction* txn,
-                                             const std::vector<Value>* params)
+                                             const std::vector<Value>* params,
+                                             const OuterRowContext* outer_ctx)
 {
     auto table = catalog_->get_table(stmt.table_name);
     if (table == nullptr) {
@@ -5321,17 +6566,39 @@ Result<QueryResult> QueryEngine::exec_delete(const DeleteStmt& stmt,
                           "Table does not exist: " + stmt.table_name);
     }
 
-    ExecutionContext ctx = make_exec_ctx(buffer_pool_, catalog_, txn_manager_, txn, params);
+    const bool has_triggers =
+        !catalog_->triggers_for(table->name, TriggerTiming::BEFORE, TriggerEvent::DELETE).empty() ||
+        !catalog_->triggers_for(table->name, TriggerTiming::AFTER, TriggerEvent::DELETE).empty();
+    transaction::Transaction* eff_txn = txn;
+    bool owns_txn = false;
+    if (eff_txn == nullptr && has_triggers && txn_manager_ != nullptr) {
+        auto bt = txn_manager_->begin();
+        if (!bt) return std::unexpected(bt.error());
+        eff_txn = *bt;
+        owns_txn = true;
+    }
+
+    TriggerRunner runner = has_triggers ? make_trigger_runner(eff_txn) : TriggerRunner{};
+    ExecutionContext ctx = make_exec_ctx(buffer_pool_, catalog_, txn_manager_, eff_txn, params);
+    ctx.outer_ctx = outer_ctx;
+    ctx.trigger_runner = has_triggers ? &runner : nullptr;
     bool used_index = false;
     auto scan = build_scan_executor(ctx, table, stmt.where_clause.get(), used_index);
     DeleteExecutor exec(ctx, table, std::move(scan));
 
     if (auto r = exec.init(); !r) {
+        if (owns_txn) (void)txn_manager_->abort(*eff_txn);
         return std::unexpected(r.error());
     }
     auto out = exec.next();
     if (!out) {
+        if (owns_txn) (void)txn_manager_->abort(*eff_txn);
         return std::unexpected(out.error());
+    }
+    if (owns_txn) {
+        if (auto cr = txn_manager_->commit(*eff_txn); !cr) {
+            return std::unexpected(cr.error());
+        }
     }
 
     QueryResult res{};
@@ -5922,7 +7189,19 @@ Result<void> QueryEngine::bulk_load_rows(std::string_view table_name,
             return std::unexpected(rid.error());
         }
         for (std::size_t idx_pos = 0; idx_pos < table->indexes.size(); ++idx_pos) {
-            auto key = extract_index_key(table->indexes[idx_pos], row);
+            const auto& idx = table->indexes[idx_pos];
+            if (idx.is_fulltext) {
+                if (idx.column_index < row.size() && !is_null(row[idx.column_index])) {
+                    if (auto ir = index::FtsIndex::index_document(
+                            *trees[idx_pos], value_to_string(row[idx.column_index]), *rid, txn);
+                        !ir) {
+                        (void)txn_manager_->abort(*txn);
+                        return std::unexpected(ir.error());
+                    }
+                }
+                continue;
+            }
+            auto key = extract_index_key(idx, row);
             if (!key.has_value()) {
                 continue;
             }
@@ -5946,9 +7225,10 @@ std::optional<CompiledSelectPlan> QueryEngine::try_compile_select_plan(
     if (sel == nullptr) {
         return std::nullopt;
     }
-    if (!sel->ctes.empty() || sel->distinct || sel->table_name.empty() || sel->from_table.has_value() ||
-        !sel->joins.empty() || !sel->group_by.empty() || sel->having_clause != nullptr ||
-        !sel->order_by.empty() || sel->offset.has_value() || sel->where_clause == nullptr) {
+    if (!sel->ctes.empty() || !sel->set_ops.empty() || sel->distinct || sel->table_name.empty() ||
+        sel->from_table.has_value() || !sel->joins.empty() || !sel->group_by.empty() ||
+        sel->having_clause != nullptr || !sel->order_by.empty() || sel->offset.has_value() ||
+        sel->where_clause == nullptr) {
         return std::nullopt;
     }
     auto table = catalog_->get_table(sel->table_name);

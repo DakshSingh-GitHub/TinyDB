@@ -257,7 +257,7 @@ public final class TinyDBPreparedStatement extends TinyDBStatement implements Pr
         checkParamIndex(parameterIndex);
         params[parameterIndex - 1] = (x == null)
                 ? WireValue.NullValue.INSTANCE
-                : new WireValue.DoubleValue(x.doubleValue());
+                : new WireValue.NumericValue(x.toPlainString());
     }
 
     @Override

@@ -93,12 +93,24 @@ TokenType lookup_keyword(const std::string& upper)
         {"SERIALIZABLE", TokenType::KW_SERIALIZABLE},
         {"IF", TokenType::KW_IF},
         {"EXISTS", TokenType::KW_EXISTS},
+        {"UNION", TokenType::KW_UNION},
+        {"INTERSECT", TokenType::KW_INTERSECT},
+        {"EXCEPT", TokenType::KW_EXCEPT},
+        {"ALL", TokenType::KW_ALL},
+        {"VIEW", TokenType::KW_VIEW},
+        {"REPLACE", TokenType::KW_REPLACE},
+        {"OVER", TokenType::KW_OVER},
+        {"PARTITION", TokenType::KW_PARTITION},
         {"TRUE", TokenType::KW_TRUE},
         {"FALSE", TokenType::KW_FALSE},
         {"INT", TokenType::KW_INT},
         {"INTEGER", TokenType::KW_INT},
         {"BIGINT", TokenType::KW_INT},
         {"INT64", TokenType::KW_INT},
+        {"SERIAL", TokenType::KW_SERIAL},
+        {"BIGSERIAL", TokenType::KW_SERIAL},
+        {"AUTO_INCREMENT", TokenType::KW_AUTO_INCREMENT},
+        {"AUTOINCREMENT", TokenType::KW_AUTO_INCREMENT},
         {"DOUBLE", TokenType::KW_DOUBLE},
         {"FLOAT", TokenType::KW_DOUBLE},
         {"REAL", TokenType::KW_DOUBLE},
@@ -117,6 +129,16 @@ TokenType lookup_keyword(const std::string& upper)
         {"DATE", TokenType::KW_DATE},
         {"JSON", TokenType::KW_JSON},
         {"JSONB", TokenType::KW_JSON},
+        {"NUMERIC", TokenType::KW_NUMERIC},
+        {"DECIMAL", TokenType::KW_NUMERIC},
+        {"UUID", TokenType::KW_UUID},
+        {"TRIGGER", TokenType::KW_TRIGGER},
+        {"BEFORE", TokenType::KW_BEFORE},
+        {"AFTER", TokenType::KW_AFTER},
+        {"FOR", TokenType::KW_FOR},
+        {"EACH", TokenType::KW_EACH},
+        {"ROW", TokenType::KW_ROW},
+        {"FULLTEXT", TokenType::KW_FULLTEXT},
     };
     auto it = kKeywords.find(upper);
     return it != kKeywords.end() ? it->second : TokenType::IDENTIFIER;
@@ -198,9 +220,10 @@ Result<std::vector<Token>> Lexer::tokenize()
         }
         const std::size_t tok_line = line_;
         const std::size_t tok_col = col_;
+        const std::size_t tok_start = pos_;
 
         if (pos_ >= input_.size()) {
-            tokens.push_back(Token{TokenType::END_OF_FILE, "", tok_line, tok_col});
+            tokens.push_back(Token{TokenType::END_OF_FILE, "", tok_line, tok_col, tok_start, pos_});
             break;
         }
 
@@ -226,7 +249,8 @@ Result<std::vector<Token>> Lexer::tokenize()
                                       std::to_string(tok_line) + ", col " +
                                       std::to_string(tok_col));
             }
-            tokens.push_back(Token{TokenType::BLOB_LITERAL, std::move(hex), tok_line, tok_col});
+            tokens.push_back(
+                Token{TokenType::BLOB_LITERAL, std::move(hex), tok_line, tok_col, tok_start, pos_});
             continue;
         }
 
@@ -255,7 +279,8 @@ Result<std::vector<Token>> Lexer::tokenize()
                                       std::to_string(tok_line) + ", col " +
                                       std::to_string(tok_col));
             }
-            tokens.push_back(Token{TokenType::STRING_LITERAL, std::move(literal), tok_line, tok_col});
+            tokens.push_back(Token{TokenType::STRING_LITERAL, std::move(literal), tok_line, tok_col,
+                                   tok_start, pos_});
             continue;
         }
 
@@ -283,7 +308,8 @@ Result<std::vector<Token>> Lexer::tokenize()
                                   "Unterminated quoted identifier at line " +
                                       std::to_string(tok_line));
             }
-            tokens.push_back(Token{TokenType::IDENTIFIER, std::move(ident), tok_line, tok_col});
+            tokens.push_back(
+                Token{TokenType::IDENTIFIER, std::move(ident), tok_line, tok_col, tok_start, pos_});
             continue;
         }
 
@@ -323,6 +349,8 @@ Result<std::vector<Token>> Lexer::tokenize()
                 std::move(num),
                 tok_line,
                 tok_col,
+                tok_start,
+                pos_,
             });
             continue;
         }
@@ -337,7 +365,7 @@ Result<std::vector<Token>> Lexer::tokenize()
                 upper.push_back(static_cast<char>(std::toupper(static_cast<unsigned char>(ch))));
             }
             const TokenType tt = lookup_keyword(upper);
-            tokens.push_back(Token{tt, std::move(raw), tok_line, tok_col});
+            tokens.push_back(Token{tt, std::move(raw), tok_line, tok_col, tok_start, pos_});
             continue;
         }
 
@@ -345,31 +373,31 @@ Result<std::vector<Token>> Lexer::tokenize()
         if (c == '!' && peek(1) == '=') {
             advance();
             advance();
-            tokens.push_back(Token{TokenType::NEQ, "!=", tok_line, tok_col});
+            tokens.push_back(Token{TokenType::NEQ, "!=", tok_line, tok_col, tok_start, pos_});
             continue;
         }
         if (c == '<' && peek(1) == '>') {
             advance();
             advance();
-            tokens.push_back(Token{TokenType::NEQ, "<>", tok_line, tok_col});
+            tokens.push_back(Token{TokenType::NEQ, "<>", tok_line, tok_col, tok_start, pos_});
             continue;
         }
         if (c == '<' && peek(1) == '=') {
             advance();
             advance();
-            tokens.push_back(Token{TokenType::LTE, "<=", tok_line, tok_col});
+            tokens.push_back(Token{TokenType::LTE, "<=", tok_line, tok_col, tok_start, pos_});
             continue;
         }
         if (c == '>' && peek(1) == '=') {
             advance();
             advance();
-            tokens.push_back(Token{TokenType::GTE, ">=", tok_line, tok_col});
+            tokens.push_back(Token{TokenType::GTE, ">=", tok_line, tok_col, tok_start, pos_});
             continue;
         }
         if (c == '|' && peek(1) == '|') {
             advance();
             advance();
-            tokens.push_back(Token{TokenType::CONCAT, "||", tok_line, tok_col});
+            tokens.push_back(Token{TokenType::CONCAT, "||", tok_line, tok_col, tok_start, pos_});
             continue;
         }
 
@@ -380,54 +408,58 @@ Result<std::vector<Token>> Lexer::tokenize()
             while (std::isdigit(static_cast<unsigned char>(peek())) != 0) {
                 num.push_back(advance());
             }
-            tokens.push_back(Token{TokenType::PARAM_DOLLAR, std::move(num), tok_line, tok_col});
+            tokens.push_back(
+                Token{TokenType::PARAM_DOLLAR, std::move(num), tok_line, tok_col, tok_start, pos_});
             continue;
         }
 
         // Single-character operators and punctuation
         advance();
+        auto emit_single = [&](TokenType tt, std::string txt) {
+            tokens.push_back(Token{tt, std::move(txt), tok_line, tok_col, tok_start, pos_});
+        };
         switch (c) {
         case '=':
-            tokens.push_back(Token{TokenType::EQ, "=", tok_line, tok_col});
+            emit_single(TokenType::EQ, "=");
             break;
         case '<':
-            tokens.push_back(Token{TokenType::LT, "<", tok_line, tok_col});
+            emit_single(TokenType::LT, "<");
             break;
         case '>':
-            tokens.push_back(Token{TokenType::GT, ">", tok_line, tok_col});
+            emit_single(TokenType::GT, ">");
             break;
         case '+':
-            tokens.push_back(Token{TokenType::PLUS, "+", tok_line, tok_col});
+            emit_single(TokenType::PLUS, "+");
             break;
         case '-':
-            tokens.push_back(Token{TokenType::MINUS, "-", tok_line, tok_col});
+            emit_single(TokenType::MINUS, "-");
             break;
         case '*':
-            tokens.push_back(Token{TokenType::STAR, "*", tok_line, tok_col});
+            emit_single(TokenType::STAR, "*");
             break;
         case '/':
-            tokens.push_back(Token{TokenType::SLASH, "/", tok_line, tok_col});
+            emit_single(TokenType::SLASH, "/");
             break;
         case '%':
-            tokens.push_back(Token{TokenType::PERCENT, "%", tok_line, tok_col});
+            emit_single(TokenType::PERCENT, "%");
             break;
         case '(':
-            tokens.push_back(Token{TokenType::LPAREN, "(", tok_line, tok_col});
+            emit_single(TokenType::LPAREN, "(");
             break;
         case ')':
-            tokens.push_back(Token{TokenType::RPAREN, ")", tok_line, tok_col});
+            emit_single(TokenType::RPAREN, ")");
             break;
         case ',':
-            tokens.push_back(Token{TokenType::COMMA, ",", tok_line, tok_col});
+            emit_single(TokenType::COMMA, ",");
             break;
         case ';':
-            tokens.push_back(Token{TokenType::SEMICOLON, ";", tok_line, tok_col});
+            emit_single(TokenType::SEMICOLON, ";");
             break;
         case '.':
-            tokens.push_back(Token{TokenType::DOT, ".", tok_line, tok_col});
+            emit_single(TokenType::DOT, ".");
             break;
         case '?':
-            tokens.push_back(Token{TokenType::PARAM_QMARK, "?", tok_line, tok_col});
+            emit_single(TokenType::PARAM_QMARK, "?");
             break;
         default:
             return make_error(ErrorCode::SyntaxError,

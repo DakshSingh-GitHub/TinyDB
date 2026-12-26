@@ -275,6 +275,11 @@ inline int compare_encoded_key_with_value(std::span<const std::byte> enc,
             return 0;
         }
     }
+    if (lt == DataType::UUID && rt == DataType::UUID && enc.size() >= 17) {
+        const auto& bvec = std::get<UuidValue>(target).bytes;
+        const int cmp = std::memcmp(enc.data() + 1, bvec.data(), 16);
+        return (cmp < 0) ? -1 : (cmp > 0 ? 1 : 0);
+    }
     BinaryReader r(enc);
     auto v = r.read_value();
     if (!v) return -1;
@@ -301,7 +306,7 @@ inline Result<void> validate_raw_header(PageID expected_pid,
     }
     const uint16_t kc = raw_u16(page.data() + kHdrKeyCount);
     const auto kt = static_cast<uint8_t>(page[kHdrKeyType]);
-    if (kt > static_cast<uint8_t>(DataType::JSON)) {
+    if (kt > static_cast<uint8_t>(DataType::UUID)) {
         return make_error(ErrorCode::CorruptPage, "Invalid B+ Tree node key_type");
     }
     const bool is_leaf = (leaf_byte != 0U);

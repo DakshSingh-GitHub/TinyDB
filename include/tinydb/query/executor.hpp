@@ -31,7 +31,17 @@ struct QueryResult {
     double elapsed_ms{0.0};
 };
 
-using SubqueryEvaluator = std::function<Result<QueryResult>(const SelectStmt&)>;
+struct OuterRowContext {
+    const TableInfo* schema{nullptr};
+    const Tuple* tuple{nullptr};
+    const OuterRowContext* parent{nullptr};
+};
+
+using SubqueryEvaluator =
+    std::function<Result<QueryResult>(const SelectStmt&, const OuterRowContext*)>;
+
+using TriggerRunner = std::function<Result<void>(
+    TriggerTiming, TriggerEvent, const TableInfo&, const Tuple* old_row, const Tuple* new_row)>;
 
 struct ExecutionContext {
     storage::BufferPool* buffer_pool{nullptr};
@@ -41,6 +51,8 @@ struct ExecutionContext {
     transaction::Snapshot snapshot{};
     const std::vector<Value>* params{nullptr};
     const SubqueryEvaluator* subquery_eval{nullptr};
+    const OuterRowContext* outer_ctx{nullptr};
+    const TriggerRunner* trigger_runner{nullptr};
     std::size_t work_mem_bytes{4 * 1024 * 1024};
     std::filesystem::path temp_dir{};
 };
@@ -48,7 +60,8 @@ struct ExecutionContext {
 [[nodiscard]] Result<Value> evaluate_expr(const Expr& expr, const TableInfo* schema,
                                           const Tuple* tuple,
                                           const std::vector<Value>* params = nullptr,
-                                          const SubqueryEvaluator* subquery_eval = nullptr);
+                                          const SubqueryEvaluator* subquery_eval = nullptr,
+                                          const OuterRowContext* outer_ctx = nullptr);
 
 // Volcano pull-based iterator interface.
 class Executor {
@@ -160,7 +173,8 @@ class FilterExecutor : public Executor {
 public:
     FilterExecutor(std::unique_ptr<Executor> child, std::shared_ptr<const TableInfo> schema,
                    const Expr* predicate, const std::vector<Value>* params = nullptr,
-                   const SubqueryEvaluator* subquery_eval = nullptr);
+                   const SubqueryEvaluator* subquery_eval = nullptr,
+                   const OuterRowContext* outer_ctx = nullptr);
 
     [[nodiscard]] Result<void> init() override;
     [[nodiscard]] Result<std::optional<Tuple>> next() override;
@@ -177,6 +191,7 @@ private:
     const Expr* predicate_;
     const std::vector<Value>* params_{nullptr};
     const SubqueryEvaluator* subquery_eval_{nullptr};
+    const OuterRowContext* outer_ctx_{nullptr};
 };
 
 class ProjectExecutor : public Executor {
@@ -184,7 +199,8 @@ public:
     ProjectExecutor(std::unique_ptr<Executor> child, std::shared_ptr<const TableInfo> schema,
                     const std::vector<SelectItem>& select_list,
                     const std::vector<Value>* params = nullptr,
-                    const SubqueryEvaluator* subquery_eval = nullptr);
+                    const SubqueryEvaluator* subquery_eval = nullptr,
+                    const OuterRowContext* outer_ctx = nullptr);
 
     [[nodiscard]] Result<void> init() override;
     [[nodiscard]] Result<std::optional<Tuple>> next() override;
@@ -200,6 +216,7 @@ private:
     const std::vector<SelectItem>& select_list_;
     const std::vector<Value>* params_{nullptr};
     const SubqueryEvaluator* subquery_eval_{nullptr};
+    const OuterRowContext* outer_ctx_{nullptr};
     std::vector<std::string> columns_;
     Tuple child_buf_;
 };
@@ -294,6 +311,26 @@ private:
     std::size_t cursor_{0};
 };
 
+class SetOpExecutor : public Executor {
+public:
+    SetOpExecutor(SetOpKind op, std::unique_ptr<Executor> left, std::unique_ptr<Executor> right);
+
+    [[nodiscard]] Result<void> init() override;
+    [[nodiscard]] Result<std::optional<Tuple>> next() override;
+    [[nodiscard]] const std::vector<std::string>& output_columns() const override
+    {
+        return columns_;
+    }
+
+private:
+    SetOpKind op_;
+    std::unique_ptr<Executor> left_;
+    std::unique_ptr<Executor> right_;
+    std::vector<std::string> columns_;
+    std::vector<Tuple> rows_;
+    std::size_t cursor_{0};
+};
+
 class NestedLoopJoinExecutor : public Executor {
 public:
     NestedLoopJoinExecutor(std::unique_ptr<Executor> left, std::unique_ptr<Executor> right,
@@ -383,6 +420,34 @@ private:
     const std::vector<ExprPtr>* group_by_{nullptr};
     std::vector<const FunctionCallExpr*> aggregates_;
     const Expr* having_clause_{nullptr};
+    const std::vector<Value>* params_{nullptr};
+    const SubqueryEvaluator* subquery_eval_{nullptr};
+    std::shared_ptr<TableInfo> output_schema_;
+    std::vector<std::string> columns_;
+    std::vector<Tuple> output_rows_;
+    std::size_t cursor_{0};
+};
+
+class WindowExecutor : public Executor {
+public:
+    WindowExecutor(std::unique_ptr<Executor> child,
+                   std::shared_ptr<const TableInfo> input_schema,
+                   std::vector<const Expr*> window_exprs,
+                   const std::vector<Value>* params = nullptr,
+                   const SubqueryEvaluator* subquery_eval = nullptr);
+
+    [[nodiscard]] Result<void> init() override;
+    [[nodiscard]] Result<std::optional<Tuple>> next() override;
+    [[nodiscard]] const std::vector<std::string>& output_columns() const override
+    {
+        return columns_;
+    }
+    [[nodiscard]] std::shared_ptr<const TableInfo> output_schema() const { return output_schema_; }
+
+private:
+    std::unique_ptr<Executor> child_;
+    std::shared_ptr<const TableInfo> input_schema_;
+    std::vector<const Expr*> window_exprs_;
     const std::vector<Value>* params_{nullptr};
     const SubqueryEvaluator* subquery_eval_{nullptr};
     std::shared_ptr<TableInfo> output_schema_;
@@ -496,14 +561,18 @@ public:
         std::shared_ptr<SubqueryEvaluator> subquery_eval;
         std::shared_ptr<std::vector<Value>> owned_params;
         std::shared_ptr<SelectStmt> owned_stmt_keepalive;
+        std::vector<std::shared_ptr<void>> keepalives;
     };
 
     [[nodiscard]] Result<QueryResult> execute_statement(
         const Statement& stmt, transaction::Transaction* txn,
-        const std::vector<Value>* params = nullptr);
+        const std::vector<Value>* params = nullptr,
+        const OuterRowContext* outer_ctx = nullptr);
     [[nodiscard]] Result<BuiltSelectPlan> build_select_executor(
         const SelectStmt& stmt, transaction::Transaction* txn,
-        const std::vector<Value>* params = nullptr, const CteMap* outer_ctes = nullptr);
+        const std::vector<Value>* params = nullptr, const CteMap* outer_ctes = nullptr,
+        std::vector<std::string>* active_views = nullptr, bool skip_outer_clauses = false,
+        bool defer_init = false, const OuterRowContext* outer_ctx = nullptr);
     [[nodiscard]] Result<std::string> explain_statement(const Statement& stmt) const;
     [[nodiscard]] Result<void> load_stats_from_storage();
     [[nodiscard]] Result<void> bulk_load_rows(std::string_view table_name,
@@ -526,26 +595,39 @@ private:
                                                        transaction::Transaction* txn);
     [[nodiscard]] Result<QueryResult> exec_create_index(const CreateIndexStmt& stmt,
                                                         transaction::Transaction* txn);
+    [[nodiscard]] Result<QueryResult> exec_create_view(const CreateViewStmt& stmt,
+                                                       transaction::Transaction* txn);
+    [[nodiscard]] Result<QueryResult> exec_drop_view(const DropViewStmt& stmt,
+                                                     transaction::Transaction* txn);
+    [[nodiscard]] Result<QueryResult> exec_create_trigger(const CreateTriggerStmt& stmt,
+                                                          transaction::Transaction* txn);
+    [[nodiscard]] Result<QueryResult> exec_drop_trigger(const DropTriggerStmt& stmt,
+                                                        transaction::Transaction* txn);
+    [[nodiscard]] TriggerRunner make_trigger_runner(transaction::Transaction* txn);
     [[nodiscard]] Result<QueryResult> exec_insert(const InsertStmt& stmt,
                                                   transaction::Transaction* txn,
-                                                  const std::vector<Value>* params);
+                                                  const std::vector<Value>* params,
+                                                  const OuterRowContext* outer_ctx = nullptr);
     [[nodiscard]] Result<QueryResult> exec_select(const SelectStmt& stmt,
                                                   transaction::Transaction* txn,
-                                                  const std::vector<Value>* params);
+                                                  const std::vector<Value>* params,
+                                                  const OuterRowContext* outer_ctx = nullptr);
     [[nodiscard]] Result<QueryResult> exec_update(const UpdateStmt& stmt,
                                                   transaction::Transaction* txn,
-                                                  const std::vector<Value>* params);
+                                                  const std::vector<Value>* params,
+                                                  const OuterRowContext* outer_ctx = nullptr);
     [[nodiscard]] Result<QueryResult> exec_delete(const DeleteStmt& stmt,
                                                   transaction::Transaction* txn,
-                                                  const std::vector<Value>* params);
+                                                  const std::vector<Value>* params,
+                                                  const OuterRowContext* outer_ctx = nullptr);
     [[nodiscard]] Result<QueryResult> exec_vacuum(const VacuumStmt& stmt);
     [[nodiscard]] Result<QueryResult> exec_analyze(const AnalyzeStmt& stmt,
                                                    transaction::Transaction* txn);
 
-    [[nodiscard]] Result<QueryResult> exec_select_with_ctes(const SelectStmt& stmt,
-                                                            transaction::Transaction* txn,
-                                                            const std::vector<Value>* params,
-                                                            const CteMap* outer_ctes);
+    [[nodiscard]] Result<QueryResult> exec_select_with_ctes(
+        const SelectStmt& stmt, transaction::Transaction* txn, const std::vector<Value>* params,
+        const CteMap* outer_ctes, std::vector<std::string>* active_views = nullptr,
+        const OuterRowContext* outer_ctx = nullptr);
 
     std::unique_ptr<Executor> build_scan_executor(
         ExecutionContext ctx, std::shared_ptr<const TableInfo> table, const Expr* where_clause,
@@ -560,6 +642,7 @@ private:
     StatsCatalog* stats_catalog_{nullptr};
     std::size_t work_mem_bytes_{4 * 1024 * 1024};
     std::filesystem::path temp_dir_{};
+    std::size_t trigger_depth_{0};
 };
 
 } // namespace tinydb::query

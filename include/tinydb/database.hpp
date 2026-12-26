@@ -192,6 +192,8 @@ public:
     [[nodiscard]] storage::DiskManager* disk_manager() noexcept { return disk_manager_.get(); }
     [[nodiscard]] storage::BufferPool* buffer_pool() noexcept { return buffer_pool_.get(); }
     [[nodiscard]] transaction::WALManager* wal_manager() noexcept { return wal_manager_.get(); }
+    [[nodiscard]] query::Catalog* catalog() noexcept { return catalog_.get(); }
+    [[nodiscard]] const query::Catalog* catalog() const noexcept { return catalog_.get(); }
     [[nodiscard]] transaction::TransactionManager* transaction_manager() noexcept
     {
         return txn_manager_.get();

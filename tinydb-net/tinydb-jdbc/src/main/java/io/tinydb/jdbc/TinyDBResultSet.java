@@ -201,6 +201,8 @@ public final class TinyDBResultSet implements ResultSet {
             case WireValue.TimestampValue ts -> formatTimestamp(ts.microsSinceEpoch());
             case WireValue.DateValue dt -> LocalDate.ofEpochDay(dt.daysSinceEpoch()).toString();
             case WireValue.JsonValue jv -> jv.value();
+            case WireValue.NumericValue nv -> nv.value();
+            case WireValue.UuidValue uv -> uv.value();
         };
     }
 
@@ -219,6 +221,8 @@ public final class TinyDBResultSet implements ResultSet {
             case WireValue.DoubleValue dv -> dv.value() != 0.0;
             case WireValue.StringValue sv -> Boolean.parseBoolean(sv.value());
             case WireValue.JsonValue jv -> Boolean.parseBoolean(jv.value());
+            case WireValue.NumericValue nv -> new BigDecimal(nv.value()).compareTo(BigDecimal.ZERO) != 0;
+            case WireValue.UuidValue _ -> false;
             case WireValue.BlobValue bl -> bl.value().length > 0;
             case WireValue.TimestampValue ts -> ts.microsSinceEpoch() != 0L;
             case WireValue.DateValue dt -> dt.daysSinceEpoch() != 0;
@@ -237,6 +241,7 @@ public final class TinyDBResultSet implements ResultSet {
             case WireValue.NullValue _ -> 0;
             case WireValue.IntValue iv -> (int) iv.value();
             case WireValue.DoubleValue dv -> (int) dv.value();
+            case WireValue.NumericValue nv -> new BigDecimal(nv.value()).intValue();
             case WireValue.BoolValue bv -> bv.value() ? 1 : 0;
             case WireValue.StringValue sv -> {
                 try {
@@ -247,7 +252,7 @@ public final class TinyDBResultSet implements ResultSet {
             }
             case WireValue.DateValue dt -> dt.daysSinceEpoch();
             case WireValue.TimestampValue ts -> (int) ts.microsSinceEpoch();
-            case WireValue.BlobValue _, WireValue.JsonValue _ ->
+            case WireValue.BlobValue _, WireValue.JsonValue _, WireValue.UuidValue _ ->
                     throw new SQLException("Cannot convert " + cell.type() + " to int", "22018");
         };
     }
@@ -264,6 +269,7 @@ public final class TinyDBResultSet implements ResultSet {
             case WireValue.NullValue _ -> 0L;
             case WireValue.IntValue iv -> iv.value();
             case WireValue.DoubleValue dv -> (long) dv.value();
+            case WireValue.NumericValue nv -> new BigDecimal(nv.value()).longValue();
             case WireValue.BoolValue bv -> bv.value() ? 1L : 0L;
             case WireValue.StringValue sv -> {
                 try {
@@ -274,7 +280,7 @@ public final class TinyDBResultSet implements ResultSet {
             }
             case WireValue.DateValue dt -> (long) dt.daysSinceEpoch();
             case WireValue.TimestampValue ts -> ts.microsSinceEpoch();
-            case WireValue.BlobValue _, WireValue.JsonValue _ ->
+            case WireValue.BlobValue _, WireValue.JsonValue _, WireValue.UuidValue _ ->
                     throw new SQLException("Cannot convert " + cell.type() + " to long", "22018");
         };
     }
@@ -290,6 +296,7 @@ public final class TinyDBResultSet implements ResultSet {
         return switch (cell) {
             case WireValue.NullValue _ -> 0.0;
             case WireValue.DoubleValue dv -> dv.value();
+            case WireValue.NumericValue nv -> new BigDecimal(nv.value()).doubleValue();
             case WireValue.IntValue iv -> (double) iv.value();
             case WireValue.BoolValue bv -> bv.value() ? 1.0 : 0.0;
             case WireValue.StringValue sv -> {
@@ -301,7 +308,7 @@ public final class TinyDBResultSet implements ResultSet {
             }
             case WireValue.DateValue dt -> (double) dt.daysSinceEpoch();
             case WireValue.TimestampValue ts -> (double) ts.microsSinceEpoch();
-            case WireValue.BlobValue _, WireValue.JsonValue _ ->
+            case WireValue.BlobValue _, WireValue.JsonValue _, WireValue.UuidValue _ ->
                     throw new SQLException("Cannot convert " + cell.type() + " to double", "22018");
         };
     }
@@ -324,6 +331,8 @@ public final class TinyDBResultSet implements ResultSet {
             case WireValue.TimestampValue ts -> toSqlTimestamp(ts.microsSinceEpoch());
             case WireValue.DateValue dt -> Date.valueOf(LocalDate.ofEpochDay(dt.daysSinceEpoch()));
             case WireValue.JsonValue jv -> jv.value();
+            case WireValue.NumericValue nv -> new BigDecimal(nv.value());
+            case WireValue.UuidValue uv -> java.util.UUID.fromString(uv.value());
         };
     }
 
@@ -590,12 +599,20 @@ public final class TinyDBResultSet implements ResultSet {
 
     @Override
     public BigDecimal getBigDecimal(int columnIndex) throws SQLException {
-        throw new SQLFeatureNotSupportedException("getBigDecimal is not supported");
+        WireValue cell = readCell(columnIndex);
+        return switch (cell) {
+            case WireValue.NullValue _ -> null;
+            case WireValue.NumericValue nv -> new BigDecimal(nv.value());
+            case WireValue.IntValue iv -> BigDecimal.valueOf(iv.value());
+            case WireValue.DoubleValue dv -> BigDecimal.valueOf(dv.value());
+            case WireValue.StringValue sv -> new BigDecimal(sv.value().trim());
+            default -> throw new SQLException("Cannot convert " + cell.type() + " to BigDecimal", "22018");
+        };
     }
 
     @Override
     public BigDecimal getBigDecimal(String columnLabel) throws SQLException {
-        throw new SQLFeatureNotSupportedException("getBigDecimal is not supported");
+        return getBigDecimal(findColumn(columnLabel));
     }
 
     @Override

@@ -667,7 +667,7 @@ ScanPlanChoice Optimizer::choose_scan(const TableInfo& table, const Expr* where_
 
     // Evaluate all single-column indexes that match WHERE predicates.
     for (const auto& idx : table.indexes) {
-        if (idx.is_composite()) {
+        if (idx.is_composite() || idx.is_fulltext) {
             continue;
         }
         auto bounds = extract_index_bounds_for_index(&table, idx, where_clause, params);
@@ -780,7 +780,8 @@ ScanPlanChoice Optimizer::choose_scan(const TableInfo& table, const Expr* where_
 
             if (nulls_excluded) {
                 for (const auto& idx : table.indexes) {
-                    if (idx.is_composite() || idx.column_index != *order_col_idx) {
+                    if (idx.is_composite() || idx.is_fulltext ||
+                        idx.column_index != *order_col_idx) {
                         continue;
                     }
                     // Either WHERE is empty, or the chosen/available index is this same index.

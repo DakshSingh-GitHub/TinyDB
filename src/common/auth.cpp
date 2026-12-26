@@ -436,7 +436,11 @@ Result<void> authorize_statement(const AuthPrincipal& principal, const query::St
                                       "DDL statements require admin privileges");
                 }
                 return {};
-            } else if constexpr (std::is_same_v<T, query::DropIndexStmt>) {
+            } else if constexpr (std::is_same_v<T, query::DropIndexStmt> ||
+                                 std::is_same_v<T, query::CreateViewStmt> ||
+                                 std::is_same_v<T, query::DropViewStmt> ||
+                                 std::is_same_v<T, query::CreateTriggerStmt> ||
+                                 std::is_same_v<T, query::DropTriggerStmt>) {
                 if (!principal.is_privileged()) {
                     return make_error(ErrorCode::PermissionDenied,
                                       "DDL statements require admin privileges");
@@ -537,6 +541,11 @@ Result<void> authorize_statement(const AuthPrincipal& principal, const query::St
                             if (auto r = auth_expr(*ob.expr); !r) return r;
                         }
                     }
+                    for (const auto& so : sel.set_ops) {
+                        if (so.rhs != nullptr) {
+                            if (auto r = auth_select(*so.rhs); !r) return r;
+                        }
+                    }
                     return {};
                 };
                 auth_expr = [&](const query::Expr& e) -> Result<void> {
@@ -554,6 +563,18 @@ Result<void> authorize_statement(const AuthPrincipal& principal, const query::St
                                 for (const auto& a : node.args) {
                                     if (a) {
                                         if (auto r = auth_expr(*a); !r) return r;
+                                    }
+                                }
+                                if (node.window_spec.has_value()) {
+                                    for (const auto& p : node.window_spec->partition_by) {
+                                        if (p) {
+                                            if (auto r = auth_expr(*p); !r) return r;
+                                        }
+                                    }
+                                    for (const auto& ob : node.window_spec->order_by) {
+                                        if (ob.expr) {
+                                            if (auto r = auth_expr(*ob.expr); !r) return r;
+                                        }
                                     }
                                 }
                                 return {};

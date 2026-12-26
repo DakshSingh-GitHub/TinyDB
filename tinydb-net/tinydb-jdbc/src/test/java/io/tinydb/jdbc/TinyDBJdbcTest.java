@@ -599,6 +599,28 @@ class TinyDBJdbcTest {
                 try (ResultSet rs = md.getTables(null, null, "%", new String[]{"VIEW"})) {
                     assertFalse(rs.next());
                 }
+                stmt.executeUpdate("CREATE VIEW users_meta_view AS SELECT id, email FROM users_meta WHERE age >= 18");
+                try (ResultSet rs = md.getTables(null, null, "users_meta%", new String[]{"VIEW"})) {
+                    assertTrue(rs.next());
+                    assertEquals("users_meta_view", rs.getString("TABLE_NAME"));
+                    assertEquals("VIEW", rs.getString("TABLE_TYPE"));
+                    assertFalse(rs.next());
+                }
+                stmt.executeUpdate("DROP VIEW users_meta_view");
+
+                // Phase 9.3: AUTO_INCREMENT / SERIAL with Statement.RETURN_GENERATED_KEYS
+                stmt.executeUpdate("CREATE TABLE ai_items (id SERIAL PRIMARY KEY, label VARCHAR)");
+                int aiInserted = stmt.executeUpdate(
+                        "INSERT INTO ai_items (label) VALUES ('first'), ('second')",
+                        Statement.RETURN_GENERATED_KEYS);
+                assertEquals(2, aiInserted);
+                try (ResultSet keys = stmt.getGeneratedKeys()) {
+                    assertTrue(keys.next());
+                    assertEquals(1L, keys.getLong(1));
+                    assertTrue(keys.next());
+                    assertEquals(2L, keys.getLong(1));
+                    assertFalse(keys.next());
+                }
                 try (ResultSet rs = md.getColumns(null, null, "users_meta", "%")) {
                     List<String> colNames = new ArrayList<>();
                     while (rs.next()) {
@@ -622,7 +644,21 @@ class TinyDBJdbcTest {
                     while (rs.next()) {
                         typeCount++;
                     }
-                    assertEquals(8, typeCount);
+                    assertEquals(10, typeCount);
+                }
+
+                // Phase 9.4: NUMERIC exact BigDecimal and UUID round-trip via JDBC
+                stmt.executeUpdate("CREATE TABLE ledger_p9 (id UUID PRIMARY KEY, amt NUMERIC(18, 2))");
+                String uid = "550e8400-e29b-41d4-a716-446655440000";
+                try (java.sql.PreparedStatement ps = conn.prepareStatement("INSERT INTO ledger_p9 VALUES (?, ?)")) {
+                    ps.setString(1, uid);
+                    ps.setBigDecimal(2, new java.math.BigDecimal("12345.67"));
+                    assertEquals(1, ps.executeUpdate());
+                }
+                try (ResultSet rs = stmt.executeQuery("SELECT id, amt FROM ledger_p9")) {
+                    assertTrue(rs.next());
+                    assertEquals(uid, rs.getString(1));
+                    assertEquals(new java.math.BigDecimal("12345.67"), rs.getBigDecimal(2));
                 }
 
                 // Streamed ResultSet with setFetchSize(50) over 500 rows

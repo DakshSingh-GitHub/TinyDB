@@ -20,7 +20,7 @@ extern "C" {
 #define TINYDB_API
 #endif
 
-#define TINYDB_ABI_VERSION 4u
+#define TINYDB_ABI_VERSION 5u
 
 enum tinydb_data_type {
     TINYDB_TYPE_NULL = 0,
@@ -31,7 +31,9 @@ enum tinydb_data_type {
     TINYDB_TYPE_BLOB = 5,
     TINYDB_TYPE_TIMESTAMP = 6,
     TINYDB_TYPE_DATE = 7,
-    TINYDB_TYPE_JSON = 8
+    TINYDB_TYPE_JSON = 8,
+    TINYDB_TYPE_NUMERIC = 9,
+    TINYDB_TYPE_UUID = 10
 };
 
 enum tinydb_error_code {

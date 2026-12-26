@@ -377,6 +377,10 @@ function tagToDataType(tag: number): WireDataType {
       return "DATE";
     case 8:
       return "JSON";
+    case 9:
+      return "NUMERIC";
+    case 10:
+      return "UUID";
     default:
       throw new WireProtocolError(`Unknown DataType tag: ${tag}`);
   }
@@ -420,6 +424,18 @@ function readWireCell(reader: PayloadReader): WireCell {
     }
     case "JSON":
       return { type: "JSON", value: reader.readString() };
+    case "NUMERIC":
+      return { type: "NUMERIC", value: reader.readString() };
+    case "UUID": {
+      const len = reader.readNonNegativeInt32("uuid length");
+      const bytes = reader.readBytes(len);
+      const hex = bytes.toString("hex");
+      const formatted =
+        hex.length === 32
+          ? `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`
+          : hex;
+      return { type: "UUID", value: formatted };
+    }
   }
 }
 

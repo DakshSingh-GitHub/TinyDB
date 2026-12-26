@@ -221,6 +221,17 @@ Result<void> BinaryWriter::write_value(const Value& value) noexcept
         return write_u32(static_cast<uint32_t>(std::get<DateValue>(value).days_since_epoch));
     case DataType::JSON:
         return write_string(std::get<JsonValue>(value).json);
+    case DataType::NUMERIC: {
+        const auto& nv = std::get<NumericValue>(value);
+        if (auto r = write_i64(nv.hi); !r) return r;
+        if (auto r = write_u64(nv.lo); !r) return r;
+        return write_u8(nv.scale);
+    }
+    case DataType::UUID: {
+        const auto& uv = std::get<UuidValue>(value);
+        return write_bytes(std::span<const std::byte>(
+            reinterpret_cast<const std::byte*>(uv.bytes.data()), 16));
+    }
     }
     return make_error(ErrorCode::InvalidArgument, "Unknown Value type");
 }
@@ -427,6 +438,24 @@ Result<Value> BinaryReader::read_value()
         }
         return Value{JsonValue{std::move(*v)}};
     }
+    case DataType::NUMERIC: {
+        auto hi = read_i64();
+        auto lo = read_u64();
+        auto scale = read_u8();
+        if (!hi || !lo || !scale) {
+            return make_error(ErrorCode::CorruptPage, "Corrupt NUMERIC value in stream");
+        }
+        return Value{NumericValue{*hi, *lo, *scale}};
+    }
+    case DataType::UUID: {
+        auto bytes = read_bytes(16);
+        if (!bytes) {
+            return std::unexpected(bytes.error());
+        }
+        UuidValue uv{};
+        std::memcpy(uv.bytes.data(), bytes->data(), 16);
+        return Value{uv};
+    }
     }
     return make_error(ErrorCode::CorruptPage, "Unknown Value type tag in stream");
 }
@@ -470,6 +499,10 @@ std::size_t serialized_value_size(const Value& value) noexcept
         return 1 + 4;
     case DataType::JSON:
         return 1 + 4 + std::get<JsonValue>(value).json.size();
+    case DataType::NUMERIC:
+        return 1 + 17;
+    case DataType::UUID:
+        return 1 + 16;
     }
     return 1;
 }
@@ -595,6 +628,24 @@ Result<void> BinaryReader::read_value_into(Value& out)
             }
             out = JsonValue{std::move(s)};
         }
+        return {};
+    }
+    case DataType::NUMERIC: {
+        auto hi = read_i64();
+        auto lo = read_u64();
+        auto scale = read_u8();
+        if (!hi || !lo || !scale) {
+            return make_error(ErrorCode::CorruptPage, "Corrupt NUMERIC value in stream");
+        }
+        out = NumericValue{*hi, *lo, *scale};
+        return {};
+    }
+    case DataType::UUID: {
+        auto bytes = read_bytes(16);
+        if (!bytes) return std::unexpected(bytes.error());
+        UuidValue uv{};
+        std::memcpy(uv.bytes.data(), bytes->data(), 16);
+        out = uv;
         return {};
     }
     }

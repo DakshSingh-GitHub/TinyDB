@@ -177,7 +177,9 @@ std::string sql_literal(const Value& v)
     case DataType::VARCHAR:
     case DataType::TIMESTAMP:
     case DataType::DATE:
-    case DataType::JSON: {
+    case DataType::JSON:
+    case DataType::NUMERIC:
+    case DataType::UUID: {
         const std::string s = value_to_string(v);
         std::string out = "'";
         for (char c : s) {

@@ -72,6 +72,8 @@ public final class TinyDBDatabaseMetaData implements DatabaseMetaData {
             case INT64 -> Types.BIGINT;
             case DOUBLE -> Types.DOUBLE;
             case VARCHAR, JSON -> Types.VARCHAR;
+            case NUMERIC -> Types.NUMERIC;
+            case UUID -> Types.OTHER;
             case BOOL -> Types.BOOLEAN;
             case BLOB -> Types.VARBINARY;
             case TIMESTAMP -> Types.TIMESTAMP;
@@ -88,6 +90,8 @@ public final class TinyDBDatabaseMetaData implements DatabaseMetaData {
             case DATE -> 10;
             case TIMESTAMP -> 26;
             case VARCHAR, JSON, BLOB -> 65535;
+            case NUMERIC -> 38;
+            case UUID -> 36;
             case NULL -> 0;
         };
     }
@@ -120,7 +124,7 @@ public final class TinyDBDatabaseMetaData implements DatabaseMetaData {
     public ResultSet getTableTypes() {
         return emptyOrRows(
                 List.of("TABLE_TYPE"),
-                List.of(List.of(str("TABLE"))));
+                List.of(List.of(str("TABLE")), List.of(str("VIEW"))));
     }
 
     @Override
@@ -130,10 +134,14 @@ public final class TinyDBDatabaseMetaData implements DatabaseMetaData {
                 "TABLE_CAT", "TABLE_SCHEM", "TABLE_NAME", "TABLE_TYPE", "REMARKS",
                 "TYPE_CAT", "TYPE_SCHEM", "TYPE_NAME", "SELF_REFERENCING_COL_NAME", "REF_GENERATION");
 
+        boolean wantsTable = true;
+        boolean wantsView = true;
         if (types != null && types.length > 0) {
-            boolean wantsTable = Arrays.stream(types)
+            wantsTable = Arrays.stream(types)
                     .anyMatch(t -> t != null && "TABLE".equalsIgnoreCase(t));
-            if (!wantsTable) {
+            wantsView = Arrays.stream(types)
+                    .anyMatch(t -> t != null && "VIEW".equalsIgnoreCase(t));
+            if (!wantsTable && !wantsView) {
                 return emptyOrRows(cols, List.of());
             }
         }
@@ -143,14 +151,27 @@ public final class TinyDBDatabaseMetaData implements DatabaseMetaData {
 
         ProtocolMessage.SchemaInfoResponse schema = connection.fetchSchemaInfo();
         List<List<WireValue>> rows = new ArrayList<>();
-        for (ProtocolMessage.TableSchema tbl : schema.tables()) {
-            if (!matchesLike(tbl.name(), tableNamePattern)) {
-                continue;
+        if (wantsTable) {
+            for (ProtocolMessage.TableSchema tbl : schema.tables()) {
+                if (!matchesLike(tbl.name(), tableNamePattern)) {
+                    continue;
+                }
+                rows.add(List.of(
+                        str(DEFAULT_CATALOG), str(DEFAULT_SCHEMA), str(tbl.name()), str("TABLE"), str(""),
+                        WireValue.NullValue.INSTANCE, WireValue.NullValue.INSTANCE, WireValue.NullValue.INSTANCE,
+                        WireValue.NullValue.INSTANCE, WireValue.NullValue.INSTANCE));
             }
-            rows.add(List.of(
-                    str(DEFAULT_CATALOG), str(DEFAULT_SCHEMA), str(tbl.name()), str("TABLE"), str(""),
-                    WireValue.NullValue.INSTANCE, WireValue.NullValue.INSTANCE, WireValue.NullValue.INSTANCE,
-                    WireValue.NullValue.INSTANCE, WireValue.NullValue.INSTANCE));
+        }
+        if (wantsView) {
+            for (ProtocolMessage.ViewSchema view : schema.views()) {
+                if (!matchesLike(view.name(), tableNamePattern)) {
+                    continue;
+                }
+                rows.add(List.of(
+                        str(DEFAULT_CATALOG), str(DEFAULT_SCHEMA), str(view.name()), str("VIEW"), str(""),
+                        WireValue.NullValue.INSTANCE, WireValue.NullValue.INSTANCE, WireValue.NullValue.INSTANCE,
+                        WireValue.NullValue.INSTANCE, WireValue.NullValue.INSTANCE));
+            }
         }
         return emptyOrRows(cols, rows);
     }
@@ -255,9 +276,10 @@ public final class TinyDBDatabaseMetaData implements DatabaseMetaData {
         List<List<WireValue>> rows = new ArrayList<>();
         for (DataType dt : List.of(
                 DataType.INT64, DataType.DOUBLE, DataType.VARCHAR, DataType.BOOL,
-                DataType.BLOB, DataType.TIMESTAMP, DataType.DATE, DataType.JSON)) {
+                DataType.BLOB, DataType.TIMESTAMP, DataType.DATE, DataType.JSON,
+                DataType.NUMERIC, DataType.UUID)) {
             boolean quoted = dt == DataType.VARCHAR || dt == DataType.TIMESTAMP
-                    || dt == DataType.DATE || dt == DataType.JSON;
+                    || dt == DataType.DATE || dt == DataType.JSON || dt == DataType.UUID;
             rows.add(List.of(
                     str(dt.name()), i64(toJdbcType(dt)), i64(defaultColumnSize(dt)),
                     quoted ? str("'") : WireValue.NullValue.INSTANCE,
@@ -337,9 +359,9 @@ public final class TinyDBDatabaseMetaData implements DatabaseMetaData {
     @Override public boolean supportsSubqueriesInExists() { return true; }
     @Override public boolean supportsSubqueriesInIns() { return true; }
     @Override public boolean supportsSubqueriesInQuantifieds() { return false; }
-    @Override public boolean supportsCorrelatedSubqueries() { return false; }
-    @Override public boolean supportsUnion() { return false; }
-    @Override public boolean supportsUnionAll() { return false; }
+    @Override public boolean supportsCorrelatedSubqueries() { return true; }
+    @Override public boolean supportsUnion() { return true; }
+    @Override public boolean supportsUnionAll() { return true; }
     @Override public boolean supportsSelectForUpdate() { return false; }
     @Override public boolean supportsStoredProcedures() { return false; }
     @Override public boolean supportsMultipleResultSets() { return false; }

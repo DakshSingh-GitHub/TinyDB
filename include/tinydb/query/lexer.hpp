@@ -95,9 +95,19 @@ enum class TokenType : uint8_t {
     KW_SERIALIZABLE,
     KW_IF,
     KW_EXISTS,
+    KW_UNION,
+    KW_INTERSECT,
+    KW_EXCEPT,
+    KW_ALL,
+    KW_VIEW,
+    KW_REPLACE,
+    KW_OVER,
+    KW_PARTITION,
     KW_TRUE,
     KW_FALSE,
     KW_INT,
+    KW_SERIAL,
+    KW_AUTO_INCREMENT,
     KW_DOUBLE,
     KW_VARCHAR,
     KW_BOOL,
@@ -105,6 +115,15 @@ enum class TokenType : uint8_t {
     KW_TIMESTAMP,
     KW_DATE,
     KW_JSON,
+    KW_NUMERIC,
+    KW_UUID,
+    KW_TRIGGER,
+    KW_BEFORE,
+    KW_AFTER,
+    KW_FOR,
+    KW_EACH,
+    KW_ROW,
+    KW_FULLTEXT,
 
     // Identifiers & Literals
     IDENTIFIER,
@@ -144,6 +163,8 @@ struct Token {
     std::string text;
     std::size_t line{1};
     std::size_t column{1};
+    std::size_t start_offset{0};
+    std::size_t end_offset{0};
 };
 
 class Lexer {

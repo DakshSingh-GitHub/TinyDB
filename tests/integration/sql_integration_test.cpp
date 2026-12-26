@@ -1407,3 +1407,489 @@ TEST(SqlIntegration, Phase8VectorizedScanFilterAndAggregateMatchesVolcano)
     std::filesystem::remove(path);
     std::filesystem::remove(std::filesystem::path(path.string() + ".wal"));
 }
+
+TEST(SqlIntegration, Phase9SetOperationsAndViewsPersistence)
+{
+    const auto path = temp_db_path("phase9_setops_views");
+    std::filesystem::remove(path);
+    std::filesystem::remove(std::filesystem::path(path.string() + ".wal"));
+
+    {
+        auto db_res = Database::open(path);
+        ASSERT_TRUE(db_res.has_value()) << db_res.error().message;
+        Database& db = **db_res;
+
+        ASSERT_TRUE(db.execute("CREATE TABLE a (id INT, val VARCHAR);").has_value());
+        ASSERT_TRUE(db.execute("CREATE TABLE b (id INT, val VARCHAR);").has_value());
+        ASSERT_TRUE(db.execute("INSERT INTO a VALUES (1, 'x'), (2, 'y'), (2, 'y'), (3, 'z');").has_value());
+        ASSERT_TRUE(db.execute("INSERT INTO b VALUES (2, 'y'), (3, 'z'), (4, 'w');").has_value());
+
+        // UNION (dedup, column names from left)
+        auto u = db.execute("SELECT id AS k, val FROM a UNION SELECT id, val FROM b ORDER BY k;");
+        ASSERT_TRUE(u.has_value()) << u.error().message;
+        ASSERT_EQ(u->columns.size(), 2U);
+        EXPECT_EQ(u->columns[0], "k");
+        ASSERT_EQ(u->rows.size(), 4U);
+        EXPECT_EQ(std::get<int64_t>(u->rows[0][0]), 1);
+        EXPECT_EQ(std::get<int64_t>(u->rows[3][0]), 4);
+
+        // UNION ALL (keeps duplicates + LIMIT/OFFSET)
+        auto ua = db.execute("SELECT id FROM a UNION ALL SELECT id FROM b ORDER BY id LIMIT 4 OFFSET 1;");
+        ASSERT_TRUE(ua.has_value()) << ua.error().message;
+        ASSERT_EQ(ua->rows.size(), 4U);
+        EXPECT_EQ(std::get<int64_t>(ua->rows[0][0]), 2);
+        EXPECT_EQ(std::get<int64_t>(ua->rows[1][0]), 2);
+        EXPECT_EQ(std::get<int64_t>(ua->rows[2][0]), 2);
+        EXPECT_EQ(std::get<int64_t>(ua->rows[3][0]), 3);
+
+        // INTERSECT & INTERSECT ALL
+        auto inter = db.execute("SELECT id FROM a INTERSECT SELECT id FROM b ORDER BY id;");
+        ASSERT_TRUE(inter.has_value()) << inter.error().message;
+        ASSERT_EQ(inter->rows.size(), 2U);
+        EXPECT_EQ(std::get<int64_t>(inter->rows[0][0]), 2);
+        EXPECT_EQ(std::get<int64_t>(inter->rows[1][0]), 3);
+
+        // EXCEPT & EXCEPT ALL
+        auto exc = db.execute("SELECT id FROM a EXCEPT SELECT id FROM b ORDER BY id;");
+        ASSERT_TRUE(exc.has_value()) << exc.error().message;
+        ASSERT_EQ(exc->rows.size(), 1U);
+        EXPECT_EQ(std::get<int64_t>(exc->rows[0][0]), 1);
+
+        auto exc_all = db.execute("SELECT id FROM a EXCEPT ALL SELECT id FROM b ORDER BY id;");
+        ASSERT_TRUE(exc_all.has_value()) << exc_all.error().message;
+        ASSERT_EQ(exc_all->rows.size(), 2U);
+        EXPECT_EQ(std::get<int64_t>(exc_all->rows[0][0]), 1);
+        EXPECT_EQ(std::get<int64_t>(exc_all->rows[1][0]), 2);
+
+        // Column count mismatch rejected
+        auto bad_setop = db.execute("SELECT id, val FROM a UNION SELECT id FROM b;");
+        ASSERT_FALSE(bad_setop.has_value());
+        EXPECT_EQ(bad_setop.error().code, ErrorCode::SemanticError);
+
+        // CREATE VIEW + CREATE OR REPLACE VIEW + nested view
+        ASSERT_TRUE(db.execute("CREATE VIEW v_a AS SELECT id, val FROM a WHERE id >= 2;").has_value());
+        ASSERT_TRUE(db.execute("CREATE OR REPLACE VIEW v_a AS SELECT DISTINCT id, val FROM a WHERE id >= 2;").has_value());
+        ASSERT_TRUE(db.execute("CREATE VIEW v_combo AS SELECT id, val FROM v_a UNION SELECT id, val FROM b;").has_value());
+        auto vc = db.execute("SELECT id FROM v_combo ORDER BY id;");
+        ASSERT_TRUE(vc.has_value()) << vc.error().message;
+        ASSERT_EQ(vc->rows.size(), 3U);
+        EXPECT_EQ(std::get<int64_t>(vc->rows[0][0]), 2);
+        EXPECT_EQ(std::get<int64_t>(vc->rows[1][0]), 3);
+        EXPECT_EQ(std::get<int64_t>(vc->rows[2][0]), 4);
+
+        // Self-join on view works (not falsely rejected as cycle)
+        auto sj = db.execute("SELECT x.id FROM v_a x JOIN v_a y ON x.id = y.id ORDER BY x.id;");
+        ASSERT_TRUE(sj.has_value()) << sj.error().message;
+        EXPECT_EQ(sj->rows.size(), 2U);
+
+        // View cycle detection (v_cyc1 -> v_cyc2 -> v_cyc1)
+        ASSERT_TRUE(db.execute("CREATE VIEW v_cyc1 AS SELECT * FROM v_cyc2;").has_value());
+        ASSERT_TRUE(db.execute("CREATE VIEW v_cyc2 AS SELECT * FROM v_cyc1;").has_value());
+        auto cyc = db.execute("SELECT * FROM v_cyc1;");
+        ASSERT_FALSE(cyc.has_value());
+        EXPECT_EQ(cyc.error().code, ErrorCode::SemanticError);
+        ASSERT_TRUE(db.execute("DROP VIEW v_cyc2;").has_value());
+        ASSERT_TRUE(db.execute("DROP VIEW v_cyc1;").has_value());
+
+        // VACUUM FULL preserves views
+        ASSERT_TRUE(db.execute("VACUUM FULL;").has_value());
+        auto vc_after_vac = db.execute("SELECT id FROM v_combo ORDER BY id;");
+        ASSERT_TRUE(vc_after_vac.has_value()) << vc_after_vac.error().message;
+        EXPECT_EQ(vc_after_vac->rows.size(), 3U);
+    }
+
+    // Reopen persistence check (TDB4 tail)
+    {
+        auto db_res = Database::open(path);
+        ASSERT_TRUE(db_res.has_value()) << db_res.error().message;
+        Database& db = **db_res;
+        auto vres = db.execute("SELECT id FROM v_combo ORDER BY id;");
+        ASSERT_TRUE(vres.has_value()) << vres.error().message;
+        ASSERT_EQ(vres->rows.size(), 3U);
+        EXPECT_EQ(std::get<int64_t>(vres->rows[0][0]), 2);
+        EXPECT_EQ(std::get<int64_t>(vres->rows[2][0]), 4);
+        ASSERT_TRUE(db.execute("DROP VIEW v_combo;").has_value());
+        ASSERT_TRUE(db.execute("DROP VIEW IF EXISTS v_combo;").has_value());
+        EXPECT_FALSE(db.execute("DROP VIEW v_combo;").has_value());
+    }
+
+    std::filesystem::remove(path);
+    std::filesystem::remove(std::filesystem::path(path.string() + ".wal"));
+}
+
+TEST(SqlIntegration, Phase9WindowFunctionsPartitionRankLagRunningAgg)
+{
+    const auto path = temp_db_path("phase9_window_funcs");
+    std::filesystem::remove(path);
+    std::filesystem::remove(std::filesystem::path(path.string() + ".wal"));
+
+    {
+        auto db_res = Database::open(path);
+        ASSERT_TRUE(db_res.has_value()) << db_res.error().message;
+        Database& db = **db_res;
+
+        ASSERT_TRUE(db.execute("CREATE TABLE scores (id INT, dept VARCHAR, val INT);").has_value());
+        ASSERT_TRUE(db.execute(
+            "INSERT INTO scores VALUES "
+            "(1, 'eng', 100), (2, 'eng', 100), (3, 'eng', 80), "
+            "(4, 'sales', 50), (5, 'sales', NULL), (6, 'sales', 70);").has_value());
+
+        // ROW_NUMBER, RANK, DENSE_RANK with ties and partitions
+        auto rk = db.execute(
+            "SELECT id, "
+            "ROW_NUMBER() OVER (PARTITION BY dept ORDER BY val DESC, id ASC) AS rn, "
+            "RANK() OVER (PARTITION BY dept ORDER BY val DESC) AS r, "
+            "DENSE_RANK() OVER (PARTITION BY dept ORDER BY val DESC) AS dr "
+            "FROM scores WHERE dept = 'eng' ORDER BY id;");
+        ASSERT_TRUE(rk.has_value()) << rk.error().message;
+        ASSERT_EQ(rk->rows.size(), 3U);
+        EXPECT_EQ(std::get<int64_t>(rk->rows[0][1]), 1);
+        EXPECT_EQ(std::get<int64_t>(rk->rows[0][2]), 1);
+        EXPECT_EQ(std::get<int64_t>(rk->rows[0][3]), 1);
+        EXPECT_EQ(std::get<int64_t>(rk->rows[1][1]), 2);
+        EXPECT_EQ(std::get<int64_t>(rk->rows[1][2]), 1); // tie
+        EXPECT_EQ(std::get<int64_t>(rk->rows[1][3]), 1); // tie
+        EXPECT_EQ(std::get<int64_t>(rk->rows[2][1]), 3);
+        EXPECT_EQ(std::get<int64_t>(rk->rows[2][2]), 3); // gap
+        EXPECT_EQ(std::get<int64_t>(rk->rows[2][3]), 2); // no gap
+
+        // LAG, LEAD with custom offset & default, FIRST_VALUE, LAST_VALUE
+        auto ll = db.execute(
+            "SELECT id, "
+            "LAG(val, 1, -1) OVER (PARTITION BY dept ORDER BY id) AS prev_v, "
+            "LEAD(val, 2, -2) OVER (PARTITION BY dept ORDER BY id) AS next2_v, "
+            "FIRST_VALUE(val) OVER (PARTITION BY dept ORDER BY id) AS fv, "
+            "LAST_VALUE(val) OVER (PARTITION BY dept ORDER BY id) AS lv "
+            "FROM scores WHERE dept = 'eng' ORDER BY id;");
+        ASSERT_TRUE(ll.has_value()) << ll.error().message;
+        ASSERT_EQ(ll->rows.size(), 3U);
+        EXPECT_EQ(std::get<int64_t>(ll->rows[0][1]), -1);
+        EXPECT_EQ(std::get<int64_t>(ll->rows[0][2]), 80);
+        EXPECT_EQ(std::get<int64_t>(ll->rows[0][3]), 100);
+        EXPECT_EQ(std::get<int64_t>(ll->rows[0][4]), 100);
+        EXPECT_EQ(std::get<int64_t>(ll->rows[1][1]), 100);
+        EXPECT_EQ(std::get<int64_t>(ll->rows[1][2]), -2);
+        EXPECT_EQ(std::get<int64_t>(ll->rows[2][4]), 80);
+
+        // Running SUM/AVG/COUNT with peer grouping + empty OVER ()
+        auto run = db.execute(
+            "SELECT id, "
+            "SUM(val) OVER (PARTITION BY dept ORDER BY val DESC) AS run_sum, "
+            "COUNT(val) OVER (PARTITION BY dept ORDER BY val DESC) AS run_cnt, "
+            "AVG(val) OVER () AS total_avg, "
+            "COUNT(*) OVER () AS total_rows "
+            "FROM scores WHERE dept = 'eng' ORDER BY id;");
+        ASSERT_TRUE(run.has_value()) << run.error().message;
+        ASSERT_EQ(run->rows.size(), 3U);
+        EXPECT_EQ(std::get<int64_t>(run->rows[0][1]), 200); // peer group (100, 100)
+        EXPECT_EQ(std::get<int64_t>(run->rows[1][1]), 200);
+        EXPECT_EQ(std::get<int64_t>(run->rows[2][1]), 280);
+        EXPECT_EQ(std::get<int64_t>(run->rows[2][2]), 3);
+        EXPECT_NEAR(std::get<double>(run->rows[0][3]), 280.0 / 3.0, 1e-6);
+        EXPECT_EQ(std::get<int64_t>(run->rows[0][4]), 3);
+
+        // NULL handling in sales partition (NULLS FIRST in ORDER BY val ASC)
+        auto snull = db.execute(
+            "SELECT id, COUNT(val) OVER (PARTITION BY dept) AS non_null_cnt, "
+            "SUM(val) OVER (PARTITION BY dept) AS ssum, "
+            "MIN(val) OVER (PARTITION BY dept) AS smin, "
+            "MAX(val) OVER (PARTITION BY dept) AS smax "
+            "FROM scores WHERE dept = 'sales' ORDER BY id;");
+        ASSERT_TRUE(snull.has_value()) << snull.error().message;
+        ASSERT_EQ(snull->rows.size(), 3U);
+        EXPECT_EQ(std::get<int64_t>(snull->rows[0][1]), 2);
+        EXPECT_EQ(std::get<int64_t>(snull->rows[0][2]), 120);
+        EXPECT_EQ(std::get<int64_t>(snull->rows[0][3]), 50);
+        EXPECT_EQ(std::get<int64_t>(snull->rows[0][4]), 70);
+    }
+
+    std::filesystem::remove(path);
+    std::filesystem::remove(std::filesystem::path(path.string() + ".wal"));
+}
+
+TEST(SqlIntegration, Phase9CorrelatedSubqueriesAndAutoIncrement)
+{
+    const auto path = temp_db_path("phase9_correlated_autoinc");
+    std::filesystem::remove(path);
+    std::filesystem::remove(std::filesystem::path(path.string() + ".wal"));
+
+    {
+        auto db_res = Database::open(path);
+        ASSERT_TRUE(db_res.has_value()) << db_res.error().message;
+        Database& db = **db_res;
+
+        // SERIAL & AUTO_INCREMENT schemas
+        ASSERT_TRUE(db.execute("CREATE TABLE users (id SERIAL PRIMARY KEY, name VARCHAR);").has_value());
+        ASSERT_TRUE(db.execute("CREATE TABLE orders (id INT PRIMARY KEY AUTO_INCREMENT, user_id INT, amount INT);").has_value());
+
+        // Omitted AUTO_INCREMENT + RETURNING
+        auto r1 = db.execute("INSERT INTO users (name) VALUES ('Alice') RETURNING id, name;");
+        ASSERT_TRUE(r1.has_value()) << r1.error().message;
+        ASSERT_EQ(r1->rows.size(), 1U);
+        EXPECT_EQ(std::get<int64_t>(r1->rows[0][0]), 1);
+
+        auto r2 = db.execute("INSERT INTO users VALUES (NULL, 'Bob'), (10, 'Carol'), (NULL, 'Dave') RETURNING id;");
+        ASSERT_TRUE(r2.has_value()) << r2.error().message;
+        ASSERT_EQ(r2->rows.size(), 3U);
+        EXPECT_EQ(std::get<int64_t>(r2->rows[0][0]), 2);
+        EXPECT_EQ(std::get<int64_t>(r2->rows[1][0]), 10);
+        EXPECT_EQ(std::get<int64_t>(r2->rows[2][0]), 11);
+
+        ASSERT_TRUE(db.execute("INSERT INTO orders (user_id, amount) VALUES (1, 100), (1, 250), (2, 50), (10, 500);").has_value());
+
+        // Correlated EXISTS
+        auto ex = db.execute(
+            "SELECT u.name FROM users u "
+            "WHERE EXISTS (SELECT 1 FROM orders o WHERE o.user_id = u.id AND o.amount >= 200) "
+            "ORDER BY u.id;");
+        ASSERT_TRUE(ex.has_value()) << ex.error().message;
+        ASSERT_EQ(ex->rows.size(), 2U);
+        EXPECT_EQ(std::get<std::string>(ex->rows[0][0]), "Alice");
+        EXPECT_EQ(std::get<std::string>(ex->rows[1][0]), "Carol");
+
+        // Correlated NOT EXISTS
+        auto nex = db.execute(
+            "SELECT u.name FROM users u "
+            "WHERE NOT EXISTS (SELECT 1 FROM orders o WHERE o.user_id = u.id) "
+            "ORDER BY u.id;");
+        ASSERT_TRUE(nex.has_value()) << nex.error().message;
+        ASSERT_EQ(nex->rows.size(), 1U);
+        EXPECT_EQ(std::get<std::string>(nex->rows[0][0]), "Dave");
+
+        // Correlated scalar subquery in SELECT list
+        auto sc = db.execute(
+            "SELECT u.name, (SELECT MAX(o.amount) FROM orders o WHERE o.user_id = u.id) AS max_amt "
+            "FROM users u ORDER BY u.id;");
+        ASSERT_TRUE(sc.has_value()) << sc.error().message;
+        ASSERT_EQ(sc->rows.size(), 4U);
+        EXPECT_EQ(std::get<int64_t>(sc->rows[0][1]), 250);
+        EXPECT_EQ(std::get<int64_t>(sc->rows[1][1]), 50);
+        EXPECT_EQ(std::get<int64_t>(sc->rows[2][1]), 500);
+        EXPECT_TRUE(std::holds_alternative<std::monostate>(sc->rows[3][1]));
+
+        // Correlated IN subquery + nested correlation
+        auto nest = db.execute(
+            "SELECT u.name FROM users u "
+            "WHERE EXISTS ("
+            "  SELECT 1 FROM orders o WHERE o.user_id = u.id "
+            "  AND o.amount = (SELECT MAX(o2.amount) FROM orders o2 WHERE o2.user_id = u.id) "
+            "  AND o.amount >= 100"
+            ") ORDER BY u.id;");
+        ASSERT_TRUE(nest.has_value()) << nest.error().message;
+        ASSERT_EQ(nest->rows.size(), 2U);
+        EXPECT_EQ(std::get<std::string>(nest->rows[0][0]), "Alice");
+        EXPECT_EQ(std::get<std::string>(nest->rows[1][0]), "Carol");
+
+        // VACUUM FULL preserves auto_increment counter
+        ASSERT_TRUE(db.execute("VACUUM FULL;").has_value());
+        auto r3 = db.execute("INSERT INTO users (name) VALUES ('Eve') RETURNING id;");
+        ASSERT_TRUE(r3.has_value()) << r3.error().message;
+        EXPECT_EQ(std::get<int64_t>(r3->rows[0][0]), 12);
+    }
+
+    // Reopen preserves auto_increment counter (TDB4 TLV tag 2)
+    {
+        auto db_res = Database::open(path);
+        ASSERT_TRUE(db_res.has_value()) << db_res.error().message;
+        Database& db = **db_res;
+        auto r4 = db.execute("INSERT INTO users (name) VALUES ('Frank') RETURNING id;");
+        ASSERT_TRUE(r4.has_value()) << r4.error().message;
+        EXPECT_EQ(std::get<int64_t>(r4->rows[0][0]), 13);
+    }
+
+    std::filesystem::remove(path);
+    std::filesystem::remove(std::filesystem::path(path.string() + ".wal"));
+}
+
+TEST(SqlIntegration, Phase9NumericDecimalExactArithmeticAndUuidRoundTrip)
+{
+    const auto path = temp_db_path("phase9_numeric_uuid");
+    std::filesystem::remove(path);
+    std::filesystem::remove(std::filesystem::path(path.string() + ".wal"));
+
+    {
+        auto db_res = Database::open(path);
+        ASSERT_TRUE(db_res.has_value()) << db_res.error().message;
+        Database& db = **db_res;
+
+        ASSERT_TRUE(db.execute(
+            "CREATE TABLE ledger (id UUID PRIMARY KEY, amount NUMERIC(18, 2));").has_value());
+        ASSERT_TRUE(db.execute(
+            "INSERT INTO ledger VALUES "
+            "('550e8400-e29b-41d4-a716-446655440001', '0.10'), "
+            "('550e8400-e29b-41d4-a716-446655440002', '0.20'), "
+            "('550e8400-e29b-41d4-a716-446655440003', '100.55');").has_value());
+
+        // Exact decimal arithmetic: 0.10 + 0.20 == 0.30 (zero binary float drift!)
+        auto sum_res = db.execute(
+            "SELECT SUM(amount), AVG(amount), MIN(amount), MAX(amount) FROM ledger;");
+        ASSERT_TRUE(sum_res.has_value()) << sum_res.error().message;
+        EXPECT_EQ(value_to_string(sum_res->rows[0][0]), "100.85");
+        EXPECT_EQ(value_to_string(sum_res->rows[0][2]), "0.10");
+        EXPECT_EQ(value_to_string(sum_res->rows[0][3]), "100.55");
+
+        auto exact = db.execute(
+            "SELECT CAST('0.10' AS NUMERIC(10, 2)) + CAST('0.20' AS NUMERIC(10, 2)), "
+            "CAST('12.345' AS NUMERIC(10, 2)), "
+            "CAST('10.00' AS NUMERIC(10, 2)) * CAST('1.08' AS NUMERIC(10, 2)), "
+            "CAST('10.00' AS NUMERIC(10, 2)) / CAST('4' AS NUMERIC(10, 0));");
+        ASSERT_TRUE(exact.has_value()) << exact.error().message;
+        EXPECT_EQ(value_to_string(exact->rows[0][0]), "0.30");
+        EXPECT_EQ(value_to_string(exact->rows[0][1]), "12.35");
+        EXPECT_EQ(value_to_string(exact->rows[0][2]), "10.8000");
+
+        // Indexed UUID point lookup
+        auto lk = db.execute(
+            "SELECT amount FROM ledger WHERE id = '550e8400-e29b-41d4-a716-446655440002';");
+        ASSERT_TRUE(lk.has_value()) << lk.error().message;
+        EXPECT_TRUE(lk->used_index);
+        ASSERT_EQ(lk->rows.size(), 1U);
+        EXPECT_EQ(value_to_string(lk->rows[0][0]), "0.20");
+
+        // GEN_RANDOM_UUID() generates valid distinct v4 UUIDs
+        auto gen = db.execute("SELECT GEN_RANDOM_UUID(), GEN_RANDOM_UUID();");
+        ASSERT_TRUE(gen.has_value()) << gen.error().message;
+        const std::string u1 = value_to_string(gen->rows[0][0]);
+        const std::string u2 = value_to_string(gen->rows[0][1]);
+        EXPECT_EQ(u1.size(), 36U);
+        EXPECT_EQ(u1[14], '4');
+        EXPECT_NE(u1, u2);
+    }
+
+    // Reopen persistence check
+    {
+        auto db_res = Database::open(path);
+        ASSERT_TRUE(db_res.has_value()) << db_res.error().message;
+        auto q = (*db_res)->execute(
+            "SELECT id, amount FROM ledger WHERE id = '550e8400-e29b-41d4-a716-446655440001';");
+        ASSERT_TRUE(q.has_value()) << q.error().message;
+        ASSERT_EQ(q->rows.size(), 1U);
+        EXPECT_EQ(value_to_string(q->rows[0][0]), "550e8400-e29b-41d4-a716-446655440001");
+        EXPECT_EQ(value_to_string(q->rows[0][1]), "0.10");
+    }
+
+    std::filesystem::remove(path);
+    std::filesystem::remove(std::filesystem::path(path.string() + ".wal"));
+}
+
+TEST(SqlIntegration, Phase9TriggersBeforeAfterInsertUpdateDeleteAndRollback)
+{
+    const auto path = temp_db_path("phase9_triggers");
+    std::filesystem::remove(path);
+    std::filesystem::remove(std::filesystem::path(path.string() + ".wal"));
+
+    {
+        auto db_res = Database::open(path);
+        ASSERT_TRUE(db_res.has_value()) << db_res.error().message;
+        Database& db = **db_res;
+
+        ASSERT_TRUE(db.execute("CREATE TABLE items (id INT PRIMARY KEY, qty INT CHECK (qty >= 0));").has_value());
+        ASSERT_TRUE(db.execute("CREATE TABLE audit_log (kind VARCHAR, item_id INT, old_qty INT, new_qty INT);").has_value());
+        ASSERT_TRUE(db.execute("CREATE TABLE guard (v INT CHECK (v > 0));").has_value());
+
+        auto t_ins = db.execute(
+            "CREATE TRIGGER trg_ins AFTER INSERT ON items FOR EACH ROW "
+            "BEGIN INSERT INTO audit_log VALUES ('INS', NEW.id, NULL, NEW.qty); END;");
+        ASSERT_TRUE(t_ins.has_value()) << t_ins.error().message;
+        auto t_upd = db.execute(
+            "CREATE TRIGGER trg_upd AFTER UPDATE ON items FOR EACH ROW "
+            "BEGIN INSERT INTO audit_log VALUES ('UPD', NEW.id, OLD.qty, NEW.qty); END;");
+        ASSERT_TRUE(t_upd.has_value()) << t_upd.error().message;
+        auto t_del = db.execute(
+            "CREATE TRIGGER trg_del AFTER DELETE ON items FOR EACH ROW "
+            "BEGIN INSERT INTO audit_log VALUES ('DEL', OLD.id, OLD.qty, NULL); END;");
+        ASSERT_TRUE(t_del.has_value()) << t_del.error().message;
+
+        // Trigger failure rolls back the triggering INSERT!
+        auto t_grd = db.execute(
+            "CREATE TRIGGER trg_guard BEFORE INSERT ON items FOR EACH ROW "
+            "BEGIN INSERT INTO guard VALUES (NEW.qty); END;");
+        ASSERT_TRUE(t_grd.has_value()) << t_grd.error().message;
+
+        ASSERT_TRUE(db.execute("INSERT INTO items VALUES (1, 10);").has_value());
+        auto bad_ins = db.execute("INSERT INTO items VALUES (2, 0);"); // fails guard CHECK (v > 0)
+        ASSERT_FALSE(bad_ins.has_value());
+        auto items_after_fail = db.execute("SELECT id FROM items ORDER BY id;");
+        ASSERT_TRUE(items_after_fail.has_value());
+        ASSERT_EQ(items_after_fail->rows.size(), 1U); // row 2 was rolled back!
+
+        ASSERT_TRUE(db.execute("UPDATE items SET qty = 25 WHERE id = 1;").has_value());
+        ASSERT_TRUE(db.execute("DELETE FROM items WHERE id = 1;").has_value());
+
+        auto log = db.execute("SELECT kind, item_id, old_qty, new_qty FROM audit_log;");
+        ASSERT_TRUE(log.has_value()) << log.error().message;
+        ASSERT_EQ(log->rows.size(), 3U);
+        EXPECT_EQ(std::get<std::string>(log->rows[0][0]), "INS");
+        EXPECT_EQ(std::get<int64_t>(log->rows[0][3]), 10);
+        EXPECT_EQ(std::get<std::string>(log->rows[1][0]), "UPD");
+        EXPECT_EQ(std::get<int64_t>(log->rows[1][2]), 10);
+        EXPECT_EQ(std::get<int64_t>(log->rows[1][3]), 25);
+        EXPECT_EQ(std::get<std::string>(log->rows[2][0]), "DEL");
+        EXPECT_EQ(std::get<int64_t>(log->rows[2][2]), 25);
+
+        // VACUUM FULL preserves triggers
+        ASSERT_TRUE(db.execute("VACUUM FULL;").has_value());
+        ASSERT_TRUE(db.execute("DROP TRIGGER trg_guard;").has_value());
+        ASSERT_TRUE(db.execute("DROP TRIGGER IF EXISTS trg_guard;").has_value());
+    }
+
+    // Reopen persistence check (TDB4 TLV tag 3)
+    {
+        auto db_res = Database::open(path);
+        ASSERT_TRUE(db_res.has_value()) << db_res.error().message;
+        ASSERT_TRUE((*db_res)->execute("INSERT INTO items VALUES (5, 7);").has_value());
+        auto log = (*db_res)->execute("SELECT kind, item_id FROM audit_log WHERE item_id = 5;");
+        ASSERT_TRUE(log.has_value()) << log.error().message;
+        ASSERT_EQ(log->rows.size(), 1U);
+    }
+
+    std::filesystem::remove(path);
+    std::filesystem::remove(std::filesystem::path(path.string() + ".wal"));
+}
+
+TEST(SqlIntegration, Phase9FullTextSearchIndexAndBm25Ranking)
+{
+    const auto path = temp_db_path("phase9_fts_bm25");
+    std::filesystem::remove(path);
+    std::filesystem::remove(std::filesystem::path(path.string() + ".wal"));
+
+    {
+        auto db_res = Database::open(path);
+        ASSERT_TRUE(db_res.has_value()) << db_res.error().message;
+        Database& db = **db_res;
+
+        ASSERT_TRUE(db.execute("CREATE TABLE docs (id INT PRIMARY KEY, body VARCHAR);").has_value());
+        ASSERT_TRUE(db.execute(
+            "INSERT INTO docs VALUES "
+            "(1, 'ACID transactions with MVCC snapshots and WAL recovery'), "
+            "(2, 'MVCC MVCC MVCC concurrency control and ACID ACID isolation'), "
+            "(3, 'BPlusTree page compression and buffer pool eviction');").has_value());
+        ASSERT_TRUE(db.execute("CREATE FULLTEXT INDEX idx_docs_body ON docs (body);").has_value());
+
+        auto q = db.execute(
+            "SELECT id, MATCH(body, 'acid mvcc') AS score FROM docs "
+            "WHERE MATCH(body, 'acid mvcc') > 0 "
+            "ORDER BY MATCH(body, 'acid mvcc') DESC;");
+        ASSERT_TRUE(q.has_value()) << q.error().message;
+        ASSERT_EQ(q->rows.size(), 2U);
+        EXPECT_EQ(std::get<int64_t>(q->rows[0][0]), 2); // higher term freq scores higher
+        EXPECT_EQ(std::get<int64_t>(q->rows[1][0]), 1);
+        EXPECT_GT(std::get<double>(q->rows[0][1]), std::get<double>(q->rows[1][1]));
+
+        // Update + delete maintain FTS index cleanly
+        ASSERT_TRUE(db.execute("INSERT INTO docs VALUES (4, 'ACID durability test');").has_value());
+        ASSERT_TRUE(db.execute("UPDATE docs SET body = 'unrelated text' WHERE id = 1;").has_value());
+        ASSERT_TRUE(db.execute("DELETE FROM docs WHERE id = 2;").has_value());
+
+        auto q2 = db.execute("SELECT id FROM docs WHERE MATCH(body, 'acid') > 0;");
+        ASSERT_TRUE(q2.has_value()) << q2.error().message;
+        ASSERT_EQ(q2->rows.size(), 1U);
+        EXPECT_EQ(std::get<int64_t>(q2->rows[0][0]), 4);
+
+        ASSERT_TRUE(db.execute("VACUUM FULL;").has_value());
+        ASSERT_TRUE(db.execute("DROP INDEX idx_docs_body;").has_value());
+    }
+
+    std::filesystem::remove(path);
+    std::filesystem::remove(std::filesystem::path(path.string() + ".wal"));
+}

@@ -571,6 +571,10 @@ public final class TinyDBServer implements AutoCloseable {
                 bytes += 5 + sv.value().length() * 3;
             } else if (v instanceof WireValue.JsonValue jv) {
                 bytes += 5 + jv.value().length() * 3;
+            } else if (v instanceof WireValue.NumericValue nv) {
+                bytes += 5 + nv.value().length() * 3;
+            } else if (v instanceof WireValue.UuidValue) {
+                bytes += 21;
             } else if (v instanceof WireValue.BlobValue bl) {
                 bytes += 5 + bl.value().length;
             }
@@ -754,6 +758,8 @@ public final class TinyDBServer implements AutoCloseable {
             case WireValue.TimestampValue ts -> new CellValue.TimestampVal(ts.microsSinceEpoch());
             case WireValue.DateValue dt -> new CellValue.DateVal(dt.daysSinceEpoch());
             case WireValue.JsonValue jv -> new CellValue.JsonVal(jv.value());
+            case WireValue.NumericValue nv -> new CellValue.NumericVal(nv.value());
+            case WireValue.UuidValue uv -> new CellValue.UuidVal(uv.value());
         };
     }
 
@@ -1262,6 +1268,8 @@ public final class TinyDBServer implements AutoCloseable {
             case CellValue.TimestampVal ts -> new WireValue.TimestampValue(ts.microsSinceEpoch());
             case CellValue.DateVal dt -> new WireValue.DateValue(dt.daysSinceEpoch());
             case CellValue.JsonVal jv -> new WireValue.JsonValue(jv.value());
+            case CellValue.NumericVal nv -> new WireValue.NumericValue(nv.value());
+            case CellValue.UuidVal uv -> new WireValue.UuidValue(uv.value());
         };
     }
 

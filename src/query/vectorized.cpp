@@ -34,6 +34,8 @@ void ColumnVector::reset(DataType t, std::size_t cap)
         break;
     case DataType::VARCHAR:
     case DataType::JSON:
+    case DataType::NUMERIC:
+    case DataType::UUID:
     case DataType::BLOB:
         if (str_views.capacity() < cap) str_views.reserve(cap);
         break;
@@ -413,6 +415,8 @@ bool decode_tuple_projected_into_batch(std::span<const std::byte> payload,
         }
         case DataType::VARCHAR:
         case DataType::JSON:
+    case DataType::NUMERIC:
+    case DataType::UUID:
         case DataType::BLOB: {
             if (off + 4 > len) return false;
             const uint32_t slen = rd_u32(payload.data() + off);
@@ -578,10 +582,10 @@ std::optional<Result<QueryResult>> try_execute_vectorized(
     const SelectStmt& stmt, ExecutionContext ctx, std::shared_ptr<const TableInfo> table,
     const std::vector<Value>* params)
 {
-    // Eligibility gate: single base table, no joins/CTEs/DISTINCT/HAVING/ORDER BY/subqueries.
-    if (table == nullptr || !stmt.ctes.empty() || stmt.distinct || stmt.from_table.has_value() ||
-        !stmt.joins.empty() || stmt.having_clause != nullptr || !stmt.order_by.empty() ||
-        stmt.offset.has_value()) {
+    // Eligibility gate: single base table, no joins/CTEs/DISTINCT/HAVING/ORDER BY/set ops/subqueries.
+    if (table == nullptr || !stmt.ctes.empty() || !stmt.set_ops.empty() || stmt.distinct ||
+        stmt.from_table.has_value() || !stmt.joins.empty() || stmt.having_clause != nullptr ||
+        !stmt.order_by.empty() || stmt.offset.has_value()) {
         return std::nullopt;
     }
     if (stmt.group_by.size() > 1) {
@@ -637,8 +641,13 @@ std::optional<Result<QueryResult>> try_execute_vectorized(
             continue;
         }
         if (item.expr == nullptr) return std::nullopt;
+        if (std::holds_alternative<SubqueryExpr>(item.expr->node) ||
+            std::holds_alternative<InSubqueryExpr>(item.expr->node) ||
+            std::holds_alternative<ExistsExpr>(item.expr->node)) {
+            return std::nullopt;
+        }
         if (const auto* fn = std::get_if<FunctionCallExpr>(&item.expr->node)) {
-            if (fn->distinct) return std::nullopt;
+            if (fn->distinct || fn->window_spec.has_value()) return std::nullopt;
             has_agg = true;
             AggSpec spec{};
             spec.output_name = item.alias.has_value() ? *item.alias : fn->name;

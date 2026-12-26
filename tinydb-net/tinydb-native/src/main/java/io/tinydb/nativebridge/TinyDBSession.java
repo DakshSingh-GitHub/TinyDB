@@ -289,6 +289,28 @@ public final class TinyDBSession implements AutoCloseable {
                 NativeBindings.CELL_STR_VAL.set(cellsSeg, offset, buf);
                 NativeBindings.CELL_STR_LEN.set(cellsSeg, offset, (long) utf8.length);
             }
+            case CellValue.NumericVal nv -> {
+                byte[] utf8 = nv.value().getBytes(StandardCharsets.UTF_8);
+                MemorySegment buf = arena.allocate(utf8.length + 1L, 1);
+                if (utf8.length > 0) {
+                    MemorySegment.copy(utf8, 0, buf, ValueLayout.JAVA_BYTE, 0, utf8.length);
+                }
+                buf.set(ValueLayout.JAVA_BYTE, utf8.length, (byte) 0);
+                NativeBindings.CELL_TYPE.set(cellsSeg, offset, (byte) CellValue.TYPE_NUMERIC);
+                NativeBindings.CELL_STR_VAL.set(cellsSeg, offset, buf);
+                NativeBindings.CELL_STR_LEN.set(cellsSeg, offset, (long) utf8.length);
+            }
+            case CellValue.UuidVal uv -> {
+                byte[] utf8 = uv.value().getBytes(StandardCharsets.UTF_8);
+                MemorySegment buf = arena.allocate(utf8.length + 1L, 1);
+                if (utf8.length > 0) {
+                    MemorySegment.copy(utf8, 0, buf, ValueLayout.JAVA_BYTE, 0, utf8.length);
+                }
+                buf.set(ValueLayout.JAVA_BYTE, utf8.length, (byte) 0);
+                NativeBindings.CELL_TYPE.set(cellsSeg, offset, (byte) CellValue.TYPE_UUID);
+                NativeBindings.CELL_STR_VAL.set(cellsSeg, offset, buf);
+                NativeBindings.CELL_STR_LEN.set(cellsSeg, offset, (long) utf8.length);
+            }
         }
     }
 

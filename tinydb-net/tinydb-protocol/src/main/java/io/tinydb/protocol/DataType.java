@@ -12,7 +12,9 @@ public enum DataType {
     BLOB((byte) 5),
     TIMESTAMP((byte) 6),
     DATE((byte) 7),
-    JSON((byte) 8);
+    JSON((byte) 8),
+    NUMERIC((byte) 9),
+    UUID((byte) 10);
 
     private final byte tag;
 
@@ -35,6 +37,8 @@ public enum DataType {
             case 6 -> TIMESTAMP;
             case 7 -> DATE;
             case 8 -> JSON;
+            case 9 -> NUMERIC;
+            case 10 -> UUID;
             default -> throw new ProtocolException("Unknown wire DataType tag: " + Byte.toUnsignedInt(tag));
         };
     }

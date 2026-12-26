@@ -13,7 +13,7 @@ Result<std::vector<Statement>> Parser::parse_sql(std::string_view sql)
     if (!tokens) {
         return std::unexpected(tokens.error());
     }
-    Parser parser(std::move(*tokens));
+    Parser parser(std::move(*tokens), sql);
     return parser.parse_all();
 }
 
@@ -39,7 +39,7 @@ Result<std::pair<Statement, uint32_t>> Parser::parse_prepared(std::string_view s
     if (!tokens) {
         return std::unexpected(tokens.error());
     }
-    Parser parser(std::move(*tokens));
+    Parser parser(std::move(*tokens), sql);
     auto stmts = parser.parse_all();
     if (!stmts) {
         return std::unexpected(stmts.error());
@@ -99,6 +99,9 @@ Result<Token> Parser::expect(TokenType type, std::string_view expected_desc)
 
 Result<std::string> Parser::parse_identifier(std::string_view role)
 {
+    if (check(TokenType::KW_REPLACE) || check(TokenType::KW_PARTITION)) {
+        return advance().text;
+    }
     auto tok = expect(TokenType::IDENTIFIER, role);
     if (!tok) {
         return std::unexpected(tok.error());
@@ -281,21 +284,137 @@ Result<Statement> Parser::parse_statement()
 Result<Statement> Parser::parse_create()
 {
     advance(); // CREATE
+    if (match(TokenType::KW_OR)) {
+        if (auto r = expect(TokenType::KW_REPLACE, "REPLACE"); !r) {
+            return std::unexpected(r.error());
+        }
+        if (auto v = expect(TokenType::KW_VIEW, "VIEW"); !v) {
+            return std::unexpected(v.error());
+        }
+        return parse_create_view(true);
+    }
+    if (match(TokenType::KW_VIEW)) {
+        return parse_create_view(false);
+    }
+    if (match(TokenType::KW_TRIGGER)) {
+        return parse_create_trigger();
+    }
+    if (match(TokenType::KW_FULLTEXT)) {
+        if (auto r = expect(TokenType::KW_INDEX, "INDEX"); !r) {
+            return std::unexpected(r.error());
+        }
+        return parse_create_index(false, true);
+    }
     if (match(TokenType::KW_UNIQUE)) {
         if (auto r = expect(TokenType::KW_INDEX, "INDEX"); !r) {
             return std::unexpected(r.error());
         }
-        return parse_create_index(true);
+        return parse_create_index(true, false);
     }
     if (match(TokenType::KW_TABLE)) {
         return parse_create_table();
     }
     if (match(TokenType::KW_INDEX)) {
-        return parse_create_index(false);
+        return parse_create_index(false, false);
     }
     return make_error(ErrorCode::SyntaxError,
-                      "Expected TABLE or INDEX after CREATE at line " +
+                      "Expected TABLE, INDEX, VIEW, or TRIGGER after CREATE at line " +
                           std::to_string(peek().line));
+}
+
+Result<Statement> Parser::parse_create_trigger()
+{
+    CreateTriggerStmt stmt{};
+    auto name = parse_identifier("trigger name");
+    if (!name) return std::unexpected(name.error());
+    stmt.trigger_name = std::move(*name);
+
+    if (match(TokenType::KW_BEFORE)) {
+        stmt.timing = TriggerTiming::BEFORE;
+    } else if (match(TokenType::KW_AFTER)) {
+        stmt.timing = TriggerTiming::AFTER;
+    } else {
+        return make_error(ErrorCode::SyntaxError, "Expected BEFORE or AFTER in CREATE TRIGGER");
+    }
+
+    if (match(TokenType::KW_INSERT)) {
+        stmt.event = TriggerEvent::INSERT;
+    } else if (match(TokenType::KW_UPDATE)) {
+        stmt.event = TriggerEvent::UPDATE;
+    } else if (match(TokenType::KW_DELETE)) {
+        stmt.event = TriggerEvent::DELETE;
+    } else {
+        return make_error(ErrorCode::SyntaxError,
+                          "Expected INSERT, UPDATE, or DELETE in CREATE TRIGGER");
+    }
+
+    if (auto on = expect(TokenType::KW_ON, "ON"); !on) return std::unexpected(on.error());
+    auto tname = parse_identifier("table name");
+    if (!tname) return std::unexpected(tname.error());
+    stmt.table_name = std::move(*tname);
+
+    if (auto f = expect(TokenType::KW_FOR, "FOR"); !f) return std::unexpected(f.error());
+    if (auto e = expect(TokenType::KW_EACH, "EACH"); !e) return std::unexpected(e.error());
+    if (auto rw = expect(TokenType::KW_ROW, "ROW"); !rw) return std::unexpected(rw.error());
+    if (auto bg = expect(TokenType::KW_BEGIN, "BEGIN"); !bg) return std::unexpected(bg.error());
+
+    const std::size_t body_start = peek().start_offset;
+    std::size_t body_end = body_start;
+    int depth = 1;
+    while (!check(TokenType::END_OF_FILE) && depth > 0) {
+        if (check(TokenType::KW_CASE) || check(TokenType::KW_BEGIN)) {
+            ++depth;
+            body_end = advance().end_offset;
+        } else if (check(TokenType::KW_END)) {
+            --depth;
+            if (depth == 0) {
+                advance(); // consume closing END
+                break;
+            }
+            body_end = advance().end_offset;
+        } else {
+            body_end = advance().end_offset;
+        }
+    }
+    if (depth != 0) {
+        return make_error(ErrorCode::SyntaxError, "Unterminated BEGIN...END in CREATE TRIGGER");
+    }
+    if (!raw_sql_.empty() && body_start <= body_end && body_end <= raw_sql_.size()) {
+        stmt.body_sql = std::string(raw_sql_.substr(body_start, body_end - body_start));
+    }
+    return Statement{std::move(stmt)};
+}
+
+Result<Statement> Parser::parse_create_view(bool or_replace)
+{
+    CreateViewStmt stmt{};
+    stmt.or_replace = or_replace;
+    if (match(TokenType::KW_IF)) {
+        if (auto n = expect(TokenType::KW_NOT, "NOT"); !n) return std::unexpected(n.error());
+        if (auto e = expect(TokenType::KW_EXISTS, "EXISTS"); !e) return std::unexpected(e.error());
+        stmt.if_not_exists = true;
+    }
+    auto vname = parse_identifier("view name");
+    if (!vname) return std::unexpected(vname.error());
+    stmt.view_name = std::move(*vname);
+
+    if (auto as_tok = expect(TokenType::KW_AS, "AS"); !as_tok) {
+        return std::unexpected(as_tok.error());
+    }
+
+    const std::size_t sql_start = peek().start_offset;
+    if (check(TokenType::KW_WITH)) {
+        auto ws = parse_with();
+        if (!ws) return std::unexpected(ws.error());
+    } else {
+        auto sel = parse_select_stmt();
+        if (!sel) return std::unexpected(sel.error());
+    }
+    const std::size_t sql_end = (pos_ > 0) ? tokens_[pos_ - 1].end_offset : sql_start;
+    if (!raw_sql_.empty() && sql_start <= sql_end && sql_end <= raw_sql_.size()) {
+        stmt.select_sql = std::string(raw_sql_.substr(sql_start, sql_end - sql_start));
+    }
+    return Statement{std::move(stmt)};
 }
 
 Result<transaction::IsolationLevel> Parser::parse_isolation_level()
@@ -356,10 +475,29 @@ Result<DataType> Parser::parse_data_type()
     case TokenType::KW_JSON:
         advance();
         return DataType::JSON;
+    case TokenType::KW_NUMERIC:
+        advance();
+        if (match(TokenType::LPAREN)) {
+            if (auto p = expect(TokenType::INT_LITERAL, "NUMERIC precision"); !p) {
+                return std::unexpected(p.error());
+            }
+            if (match(TokenType::COMMA)) {
+                if (auto s = expect(TokenType::INT_LITERAL, "NUMERIC scale"); !s) {
+                    return std::unexpected(s.error());
+                }
+            }
+            if (auto rp = expect(TokenType::RPAREN, "')'"); !rp) {
+                return std::unexpected(rp.error());
+            }
+        }
+        return DataType::NUMERIC;
+    case TokenType::KW_UUID:
+        advance();
+        return DataType::UUID;
     default:
         return make_error(
             ErrorCode::SyntaxError,
-            "Expected data type (INT/DOUBLE/VARCHAR/BOOL/BLOB/TIMESTAMP/DATE/JSON), found '" +
+            "Expected data type (INT/DOUBLE/VARCHAR/BOOL/BLOB/TIMESTAMP/DATE/JSON/NUMERIC/UUID), found '" +
                 tok.text + "' at line " + std::to_string(tok.line));
     }
 }
@@ -510,14 +648,23 @@ Result<Statement> Parser::parse_create_table()
 
         auto cname = parse_identifier("column name");
         if (!cname) return std::unexpected(cname.error());
-        auto ctype = parse_data_type();
-        if (!ctype) return std::unexpected(ctype.error());
+        bool is_serial = false;
+        DataType col_type = DataType::INT64;
+        if (match(TokenType::KW_SERIAL)) {
+            is_serial = true;
+            col_type = DataType::INT64;
+        } else {
+            auto ctype = parse_data_type();
+            if (!ctype) return std::unexpected(ctype.error());
+            col_type = *ctype;
+        }
 
         ColumnDef col{};
         col.name = std::move(*cname);
-        col.type = *ctype;
-        col.nullable = true;
+        col.type = col_type;
+        col.nullable = !is_serial;
         col.primary_key = false;
+        col.auto_increment = is_serial;
 
         while (true) {
             if (match(TokenType::KW_PRIMARY)) {
@@ -526,6 +673,12 @@ Result<Statement> Parser::parse_create_table()
                 }
                 col.primary_key = true;
                 col.nullable = false;
+            } else if (match(TokenType::KW_AUTO_INCREMENT)) {
+                if (col.type != DataType::INT64) {
+                    return make_error(ErrorCode::SyntaxError,
+                                      "AUTO_INCREMENT requires an INT/BIGINT column");
+                }
+                col.auto_increment = true;
             } else if (match(TokenType::KW_NOT)) {
                 if (auto n = expect(TokenType::KW_NULL, "NULL"); !n) {
                     return std::unexpected(n.error());
@@ -587,10 +740,11 @@ Result<Statement> Parser::parse_create_table()
     return Statement{std::move(stmt)};
 }
 
-Result<Statement> Parser::parse_create_index(bool unique)
+Result<Statement> Parser::parse_create_index(bool unique, bool is_fulltext)
 {
     CreateIndexStmt stmt{};
     stmt.unique = unique;
+    stmt.is_fulltext = is_fulltext;
 
     auto iname = parse_identifier("index name");
     if (!iname) return std::unexpected(iname.error());
@@ -617,6 +771,32 @@ Result<Statement> Parser::parse_create_index(bool unique)
 Result<Statement> Parser::parse_drop()
 {
     advance(); // DROP
+    if (match(TokenType::KW_TRIGGER)) {
+        DropTriggerStmt stmt{};
+        if (match(TokenType::KW_IF)) {
+            if (auto e = expect(TokenType::KW_EXISTS, "EXISTS"); !e) {
+                return std::unexpected(e.error());
+            }
+            stmt.if_exists = true;
+        }
+        auto tname = parse_identifier("trigger name");
+        if (!tname) return std::unexpected(tname.error());
+        stmt.trigger_name = std::move(*tname);
+        return Statement{std::move(stmt)};
+    }
+    if (match(TokenType::KW_VIEW)) {
+        DropViewStmt stmt{};
+        if (match(TokenType::KW_IF)) {
+            if (auto e = expect(TokenType::KW_EXISTS, "EXISTS"); !e) {
+                return std::unexpected(e.error());
+            }
+            stmt.if_exists = true;
+        }
+        auto vname = parse_identifier("view name");
+        if (!vname) return std::unexpected(vname.error());
+        stmt.view_name = std::move(*vname);
+        return Statement{std::move(stmt)};
+    }
     if (match(TokenType::KW_INDEX)) {
         DropIndexStmt stmt{};
         if (match(TokenType::KW_IF)) {
@@ -630,7 +810,7 @@ Result<Statement> Parser::parse_drop()
         stmt.index_name = std::move(*iname);
         return Statement{std::move(stmt)};
     }
-    if (auto t = expect(TokenType::KW_TABLE, "TABLE or INDEX"); !t) {
+    if (auto t = expect(TokenType::KW_TABLE, "TABLE, INDEX, or VIEW"); !t) {
         return std::unexpected(t.error());
     }
     DropTableStmt stmt{};
@@ -910,6 +1090,78 @@ Result<Statement> Parser::parse_select()
 
 Result<SelectStmt> Parser::parse_select_stmt()
 {
+    auto base = parse_select_core();
+    if (!base) return std::unexpected(base.error());
+    SelectStmt stmt = std::move(*base);
+
+    while (true) {
+        std::optional<SetOpKind> op;
+        if (match(TokenType::KW_UNION)) {
+            op = match(TokenType::KW_ALL) ? SetOpKind::UNION_ALL : SetOpKind::UNION;
+        } else if (match(TokenType::KW_INTERSECT)) {
+            op = match(TokenType::KW_ALL) ? SetOpKind::INTERSECT_ALL : SetOpKind::INTERSECT;
+        } else if (match(TokenType::KW_EXCEPT)) {
+            op = match(TokenType::KW_ALL) ? SetOpKind::EXCEPT_ALL : SetOpKind::EXCEPT;
+        } else {
+            break;
+        }
+        auto rhs = parse_select_core();
+        if (!rhs) return std::unexpected(rhs.error());
+        stmt.set_ops.push_back(SetOpClause{*op, std::make_unique<SelectStmt>(std::move(*rhs))});
+    }
+
+    if (match(TokenType::KW_ORDER)) {
+        if (auto by = expect(TokenType::KW_BY, "BY"); !by) return std::unexpected(by.error());
+        do {
+            auto expr = parse_expr();
+            if (!expr) return std::unexpected(expr.error());
+            bool asc = true;
+            if (match(TokenType::KW_ASC)) {
+                asc = true;
+            } else if (match(TokenType::KW_DESC)) {
+                asc = false;
+            }
+            std::string col_name;
+            if (const auto* cr = std::get_if<ColumnRefExpr>(&(*expr)->node)) {
+                col_name = cr->table_name.empty() ? cr->column_name
+                                                  : (cr->table_name + "." + cr->column_name);
+            }
+            stmt.order_by.push_back(OrderByItem{std::move(col_name), asc, std::move(*expr)});
+        } while (match(TokenType::COMMA));
+    }
+
+    // Parse optional LIMIT and OFFSET in either order.
+    for (int i = 0; i < 2; ++i) {
+        if (match(TokenType::KW_LIMIT)) {
+            auto lim = expect(TokenType::INT_LITERAL, "LIMIT integer");
+            if (!lim) return std::unexpected(lim.error());
+            uint64_t val = 0;
+            const auto [ptr, ec] =
+                std::from_chars(lim->text.data(), lim->text.data() + lim->text.size(), val);
+            if (ec != std::errc{} || ptr != lim->text.data() + lim->text.size()) {
+                return make_error(ErrorCode::SyntaxError, "Invalid LIMIT value: " + lim->text);
+            }
+            stmt.limit = val;
+        } else if (match(TokenType::KW_OFFSET)) {
+            auto off = expect(TokenType::INT_LITERAL, "OFFSET integer");
+            if (!off) return std::unexpected(off.error());
+            uint64_t val = 0;
+            const auto [ptr, ec] =
+                std::from_chars(off->text.data(), off->text.data() + off->text.size(), val);
+            if (ec != std::errc{} || ptr != off->text.data() + off->text.size()) {
+                return make_error(ErrorCode::SyntaxError, "Invalid OFFSET value: " + off->text);
+            }
+            stmt.offset = val;
+        } else {
+            break;
+        }
+    }
+
+    return stmt;
+}
+
+Result<SelectStmt> Parser::parse_select_core()
+{
     if (auto sel_tok = expect(TokenType::KW_SELECT, "SELECT"); !sel_tok) {
         return std::unexpected(sel_tok.error());
     }
@@ -1021,53 +1273,6 @@ Result<SelectStmt> Parser::parse_select_stmt()
         auto hav = parse_expr();
         if (!hav) return std::unexpected(hav.error());
         stmt.having_clause = std::move(*hav);
-    }
-
-    if (match(TokenType::KW_ORDER)) {
-        if (auto by = expect(TokenType::KW_BY, "BY"); !by) return std::unexpected(by.error());
-        do {
-            auto expr = parse_expr();
-            if (!expr) return std::unexpected(expr.error());
-            bool asc = true;
-            if (match(TokenType::KW_ASC)) {
-                asc = true;
-            } else if (match(TokenType::KW_DESC)) {
-                asc = false;
-            }
-            std::string col_name;
-            if (const auto* cr = std::get_if<ColumnRefExpr>(&(*expr)->node)) {
-                col_name = cr->table_name.empty() ? cr->column_name
-                                                  : (cr->table_name + "." + cr->column_name);
-            }
-            stmt.order_by.push_back(OrderByItem{std::move(col_name), asc, std::move(*expr)});
-        } while (match(TokenType::COMMA));
-    }
-
-    // Parse optional LIMIT and OFFSET in either order.
-    for (int i = 0; i < 2; ++i) {
-        if (match(TokenType::KW_LIMIT)) {
-            auto lim = expect(TokenType::INT_LITERAL, "LIMIT integer");
-            if (!lim) return std::unexpected(lim.error());
-            uint64_t val = 0;
-            const auto [ptr, ec] =
-                std::from_chars(lim->text.data(), lim->text.data() + lim->text.size(), val);
-            if (ec != std::errc{} || ptr != lim->text.data() + lim->text.size()) {
-                return make_error(ErrorCode::SyntaxError, "Invalid LIMIT value: " + lim->text);
-            }
-            stmt.limit = val;
-        } else if (match(TokenType::KW_OFFSET)) {
-            auto off = expect(TokenType::INT_LITERAL, "OFFSET integer");
-            if (!off) return std::unexpected(off.error());
-            uint64_t val = 0;
-            const auto [ptr, ec] =
-                std::from_chars(off->text.data(), off->text.data() + off->text.size(), val);
-            if (ec != std::errc{} || ptr != off->text.data() + off->text.size()) {
-                return make_error(ErrorCode::SyntaxError, "Invalid OFFSET value: " + off->text);
-            }
-            stmt.offset = val;
-        } else {
-            break;
-        }
     }
 
     return stmt;
@@ -1481,10 +1686,37 @@ Result<ExprPtr> Parser::parse_primary()
         if (auto as_tok = expect(TokenType::KW_AS, "AS"); !as_tok) {
             return std::unexpected(as_tok.error());
         }
-        auto target = parse_data_type();
-        if (!target) return std::unexpected(target.error());
+        int32_t target_scale = -1;
+        DataType target = DataType::VARCHAR;
+        if (match(TokenType::KW_NUMERIC)) {
+            target = DataType::NUMERIC;
+            if (match(TokenType::LPAREN)) {
+                auto p = expect(TokenType::INT_LITERAL, "NUMERIC precision");
+                if (!p) return std::unexpected(p.error());
+                if (match(TokenType::COMMA)) {
+                    auto s = expect(TokenType::INT_LITERAL, "NUMERIC scale");
+                    if (!s) return std::unexpected(s.error());
+                    int32_t sc = 0;
+                    const auto [ptr, ec] =
+                        std::from_chars(s->text.data(), s->text.data() + s->text.size(), sc);
+                    if (ec != std::errc{} || ptr != s->text.data() + s->text.size() || sc < 0 ||
+                        sc > 38) {
+                        return make_error(ErrorCode::SyntaxError,
+                                          "Invalid NUMERIC scale: " + s->text);
+                    }
+                    target_scale = sc;
+                }
+                if (auto rp = expect(TokenType::RPAREN, "')'"); !rp) {
+                    return std::unexpected(rp.error());
+                }
+            }
+        } else {
+            auto t = parse_data_type();
+            if (!t) return std::unexpected(t.error());
+            target = *t;
+        }
         if (auto rp = expect(TokenType::RPAREN, "')'"); !rp) return std::unexpected(rp.error());
-        return std::make_unique<Expr>(Expr{CastExpr{std::move(*inner), *target}});
+        return std::make_unique<Expr>(Expr{CastExpr{std::move(*inner), target, target_scale}});
     }
     case TokenType::KW_CASE: {
         advance(); // CASE
@@ -1536,6 +1768,7 @@ Result<ExprPtr> Parser::parse_primary()
     }
     case TokenType::KW_LEFT:
     case TokenType::KW_RIGHT:
+    case TokenType::KW_REPLACE:
     case TokenType::IDENTIFIER: {
         std::string first = advance().text;
         if (match(TokenType::LPAREN)) {
@@ -1557,6 +1790,49 @@ Result<ExprPtr> Parser::parse_primary()
             }
             if (auto rp = expect(TokenType::RPAREN, "')'"); !rp) {
                 return std::unexpected(rp.error());
+            }
+            if (match(TokenType::KW_OVER)) {
+                if (auto lp = expect(TokenType::LPAREN, "'('"); !lp) {
+                    return std::unexpected(lp.error());
+                }
+                WindowSpec ws{};
+                if (match(TokenType::KW_PARTITION)) {
+                    if (auto by = expect(TokenType::KW_BY, "BY"); !by) {
+                        return std::unexpected(by.error());
+                    }
+                    do {
+                        auto pexpr = parse_expr();
+                        if (!pexpr) return pexpr;
+                        ws.partition_by.push_back(std::move(*pexpr));
+                    } while (match(TokenType::COMMA));
+                }
+                if (match(TokenType::KW_ORDER)) {
+                    if (auto by = expect(TokenType::KW_BY, "BY"); !by) {
+                        return std::unexpected(by.error());
+                    }
+                    do {
+                        auto oexpr = parse_expr();
+                        if (!oexpr) return oexpr;
+                        bool asc = true;
+                        if (match(TokenType::KW_ASC)) {
+                            asc = true;
+                        } else if (match(TokenType::KW_DESC)) {
+                            asc = false;
+                        }
+                        std::string col_name;
+                        if (const auto* cr = std::get_if<ColumnRefExpr>(&(*oexpr)->node)) {
+                            col_name = cr->table_name.empty()
+                                           ? cr->column_name
+                                           : (cr->table_name + "." + cr->column_name);
+                        }
+                        ws.order_by.push_back(
+                            OrderByItem{std::move(col_name), asc, std::move(*oexpr)});
+                    } while (match(TokenType::COMMA));
+                }
+                if (auto rp2 = expect(TokenType::RPAREN, "')'"); !rp2) {
+                    return std::unexpected(rp2.error());
+                }
+                fn.window_spec = std::move(ws);
             }
             return std::make_unique<Expr>(Expr{std::move(fn)});
         }

@@ -8,7 +8,8 @@ import java.util.Objects;
  */
 public sealed interface WireValue permits WireValue.NullValue, WireValue.IntValue,
         WireValue.DoubleValue, WireValue.StringValue, WireValue.BoolValue,
-        WireValue.BlobValue, WireValue.TimestampValue, WireValue.DateValue, WireValue.JsonValue {
+        WireValue.BlobValue, WireValue.TimestampValue, WireValue.DateValue, WireValue.JsonValue,
+        WireValue.NumericValue, WireValue.UuidValue {
 
     DataType type();
 
@@ -102,6 +103,28 @@ public sealed interface WireValue permits WireValue.NullValue, WireValue.IntValu
         @Override
         public DataType type() {
             return DataType.JSON;
+        }
+    }
+
+    record NumericValue(String value) implements WireValue {
+        public NumericValue {
+            Objects.requireNonNull(value, "value must not be null");
+        }
+
+        @Override
+        public DataType type() {
+            return DataType.NUMERIC;
+        }
+    }
+
+    record UuidValue(String value) implements WireValue {
+        public UuidValue {
+            Objects.requireNonNull(value, "value must not be null");
+        }
+
+        @Override
+        public DataType type() {
+            return DataType.UUID;
         }
     }
 }

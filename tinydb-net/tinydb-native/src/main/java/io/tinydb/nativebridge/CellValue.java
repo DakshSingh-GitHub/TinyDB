@@ -8,7 +8,8 @@ import java.util.Objects;
  */
 public sealed interface CellValue permits CellValue.NullVal, CellValue.IntVal,
         CellValue.DoubleVal, CellValue.StringVal, CellValue.BoolVal,
-        CellValue.BlobVal, CellValue.TimestampVal, CellValue.DateVal, CellValue.JsonVal {
+        CellValue.BlobVal, CellValue.TimestampVal, CellValue.DateVal, CellValue.JsonVal,
+        CellValue.NumericVal, CellValue.UuidVal {
 
     int TYPE_NULL = 0;
     int TYPE_INT64 = 1;
@@ -19,6 +20,8 @@ public sealed interface CellValue permits CellValue.NullVal, CellValue.IntVal,
     int TYPE_TIMESTAMP = 6;
     int TYPE_DATE = 7;
     int TYPE_JSON = 8;
+    int TYPE_NUMERIC = 9;
+    int TYPE_UUID = 10;
 
     record NullVal() implements CellValue {
         public static final NullVal INSTANCE = new NullVal();
@@ -69,6 +72,18 @@ public sealed interface CellValue permits CellValue.NullVal, CellValue.IntVal,
 
     record JsonVal(String value) implements CellValue {
         public JsonVal {
+            Objects.requireNonNull(value, "value must not be null");
+        }
+    }
+
+    record NumericVal(String value) implements CellValue {
+        public NumericVal {
+            Objects.requireNonNull(value, "value must not be null");
+        }
+    }
+
+    record UuidVal(String value) implements CellValue {
+        public UuidVal {
             Objects.requireNonNull(value, "value must not be null");
         }
     }

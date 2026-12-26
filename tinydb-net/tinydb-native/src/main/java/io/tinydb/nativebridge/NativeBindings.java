@@ -27,7 +27,7 @@ import java.util.concurrent.ConcurrentHashMap;
  */
 final class NativeBindings {
 
-    static final int EXPECTED_ABI_VERSION = 4;
+    static final int EXPECTED_ABI_VERSION = 5;
 
     static final StructLayout CELL_LAYOUT = MemoryLayout.structLayout(
             ValueLayout.JAVA_LONG.withName("int_val"),

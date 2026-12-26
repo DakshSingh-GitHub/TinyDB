@@ -22,6 +22,8 @@ public final class PgTypeOid {
     public static final int FLOAT8 = 701;
     public static final int DATE = 1082;
     public static final int TIMESTAMP = 1114;
+    public static final int NUMERIC = 1700;
+    public static final int UUID = 2950;
 
     private static final DateTimeFormatter TS_FMT =
             DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss").withZone(ZoneOffset.UTC);
@@ -38,6 +40,8 @@ public final class PgTypeOid {
         if (val instanceof CellValue.TimestampVal) return TIMESTAMP;
         if (val instanceof CellValue.DateVal) return DATE;
         if (val instanceof CellValue.JsonVal) return JSON;
+        if (val instanceof CellValue.NumericVal) return NUMERIC;
+        if (val instanceof CellValue.UuidVal) return UUID;
         return TEXT;
     }
 
@@ -79,6 +83,10 @@ public final class PgTypeOid {
             text = LocalDate.ofEpochDay(dt.daysSinceEpoch()).toString();
         } else if (val instanceof CellValue.JsonVal jv) {
             text = jv.value();
+        } else if (val instanceof CellValue.NumericVal nv) {
+            text = nv.value();
+        } else if (val instanceof CellValue.UuidVal uv) {
+            text = uv.value();
         } else {
             text = "";
         }
@@ -136,6 +144,8 @@ public final class PgTypeOid {
                 yield new CellValue.BlobVal(bytes);
             }
             case JSON -> new CellValue.JsonVal(text);
+            case NUMERIC -> new CellValue.NumericVal(text.trim());
+            case UUID -> new CellValue.UuidVal(text.trim());
             case DATE -> {
                 try {
                     yield new CellValue.DateVal((int) LocalDate.parse(text.trim()).toEpochDay());

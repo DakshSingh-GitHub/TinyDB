@@ -77,6 +77,8 @@ static_assert(static_cast<uint8_t>(tinydb::DataType::BLOB) == TINYDB_TYPE_BLOB);
 static_assert(static_cast<uint8_t>(tinydb::DataType::TIMESTAMP) == TINYDB_TYPE_TIMESTAMP);
 static_assert(static_cast<uint8_t>(tinydb::DataType::DATE) == TINYDB_TYPE_DATE);
 static_assert(static_cast<uint8_t>(tinydb::DataType::JSON) == TINYDB_TYPE_JSON);
+static_assert(static_cast<uint8_t>(tinydb::DataType::NUMERIC) == TINYDB_TYPE_NUMERIC);
+static_assert(static_cast<uint8_t>(tinydb::DataType::UUID) == TINYDB_TYPE_UUID);
 
 static_assert(static_cast<int32_t>(tinydb::ErrorCode::IOError) == TINYDB_ERR_IO);
 static_assert(static_cast<int32_t>(tinydb::ErrorCode::CorruptPage) == TINYDB_ERR_CORRUPT_PAGE);
@@ -254,6 +256,24 @@ tinydb_result_t* marshal_query_result(const tinydb::Result<tinydb::QueryResult>&
                         return make_error_result(TINYDB_ERR_OUT_OF_MEMORY,
                                                  "Failed to allocate json cell");
                     }
+                } else if (const auto* nv = std::get_if<tinydb::NumericValue>(&val)) {
+                    cell.type = TINYDB_TYPE_NUMERIC;
+                    const std::string ns = tinydb::format_numeric(*nv);
+                    cell.str_len = ns.size();
+                    cell.str_val = dup_string(ns);
+                    if (cell.str_val == nullptr) {
+                        return make_error_result(TINYDB_ERR_OUT_OF_MEMORY,
+                                                 "Failed to allocate numeric cell");
+                    }
+                } else if (const auto* uv = std::get_if<tinydb::UuidValue>(&val)) {
+                    cell.type = TINYDB_TYPE_UUID;
+                    const std::string us = tinydb::format_uuid(*uv);
+                    cell.str_len = us.size();
+                    cell.str_val = dup_string(us);
+                    if (cell.str_val == nullptr) {
+                        return make_error_result(TINYDB_ERR_OUT_OF_MEMORY,
+                                                 "Failed to allocate uuid cell");
+                    }
                 } else {
                     cell.type = TINYDB_TYPE_NULL;
                 }
@@ -322,6 +342,34 @@ tinydb::Result<std::vector<tinydb::Value>> marshal_cells_to_values(const tinydb_
                                           "Invalid JSON parameter value");
             }
             bound.emplace_back(tinydb::JsonValue{std::move(j)});
+            break;
+        }
+        case TINYDB_TYPE_NUMERIC: {
+            if (cell.str_len > 0 && cell.str_val == nullptr) {
+                return tinydb::make_error(tinydb::ErrorCode::InvalidArgument,
+                                          "NUMERIC param has NULL str_val with non-zero length");
+            }
+            std::string ns(cell.str_val ? cell.str_val : "", cell.str_len);
+            auto parsed = tinydb::parse_numeric(ns);
+            if (!parsed.has_value()) {
+                return tinydb::make_error(tinydb::ErrorCode::InvalidArgument,
+                                          "Invalid NUMERIC parameter value: " + ns);
+            }
+            bound.emplace_back(*parsed);
+            break;
+        }
+        case TINYDB_TYPE_UUID: {
+            if (cell.str_len > 0 && cell.str_val == nullptr) {
+                return tinydb::make_error(tinydb::ErrorCode::InvalidArgument,
+                                          "UUID param has NULL str_val with non-zero length");
+            }
+            std::string us(cell.str_val ? cell.str_val : "", cell.str_len);
+            auto parsed = tinydb::parse_uuid(us);
+            if (!parsed.has_value()) {
+                return tinydb::make_error(tinydb::ErrorCode::InvalidArgument,
+                                          "Invalid UUID parameter value: " + us);
+            }
+            bound.emplace_back(*parsed);
             break;
         }
         default:
@@ -703,6 +751,34 @@ tinydb_result_t* tinydb_session_exec_prepared(tinydb_session_t* session,
                 bound.emplace_back(tinydb::JsonValue{std::move(j)});
                 break;
             }
+            case TINYDB_TYPE_NUMERIC: {
+                if (cell.str_len > 0 && cell.str_val == nullptr) {
+                    return make_error_result(TINYDB_ERR_INVALID_ARGUMENT,
+                                             "NUMERIC param has NULL str_val with non-zero length");
+                }
+                std::string ns(cell.str_val ? cell.str_val : "", cell.str_len);
+                auto parsed = tinydb::parse_numeric(ns);
+                if (!parsed.has_value()) {
+                    return make_error_result(TINYDB_ERR_INVALID_ARGUMENT,
+                                             "Invalid NUMERIC parameter value: " + ns);
+                }
+                bound.emplace_back(*parsed);
+                break;
+            }
+            case TINYDB_TYPE_UUID: {
+                if (cell.str_len > 0 && cell.str_val == nullptr) {
+                    return make_error_result(TINYDB_ERR_INVALID_ARGUMENT,
+                                             "UUID param has NULL str_val with non-zero length");
+                }
+                std::string us(cell.str_val ? cell.str_val : "", cell.str_len);
+                auto parsed = tinydb::parse_uuid(us);
+                if (!parsed.has_value()) {
+                    return make_error_result(TINYDB_ERR_INVALID_ARGUMENT,
+                                             "Invalid UUID parameter value: " + us);
+                }
+                bound.emplace_back(*parsed);
+                break;
+            }
             default:
                 return make_error_result(TINYDB_ERR_INVALID_ARGUMENT,
                                          "Unknown parameter DataType tag");
@@ -1073,7 +1149,23 @@ int32_t tinydb_schema_json(tinydb_handle_t* handle, char** out_json, char** out_
                 json.push_back('}');
             }
         }
-        json += "],\"views\":[]}";
+        json += "],\"views\":[";
+        if (auto* cat = handle->db->catalog(); cat != nullptr) {
+            const auto views = cat->list_views();
+            for (std::size_t vi = 0; vi < views.size(); ++vi) {
+                if (vi > 0) {
+                    json.push_back(',');
+                }
+                json += "{\"name\":";
+                append_json_string(json, views[vi].name);
+                json += ",\"definition\":";
+                append_json_string(json, views[vi].select_sql);
+                json += ",\"sql\":";
+                append_json_string(json, views[vi].select_sql);
+                json.push_back('}');
+            }
+        }
+        json += "]}";
 
         char* dup = dup_string(json);
         if (dup == nullptr) {
