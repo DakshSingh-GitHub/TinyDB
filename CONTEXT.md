@@ -217,7 +217,7 @@ A full codebase audit across the C++23 core (`include/`, `src/`), Java 25 FFM/se
 
 - **GCP Project:** `vlyxir-96a0b`
 - **Cloud Run Service:** `tinydb-studio` (`us-central1`, `--max-instances 1`)
-- **Latest Deployed Revision:** `tinydb-studio-00025-6tt` (`sha256:8ed63035a6afd317124e3ac6f2e109360cd50f023b8b9ae6bbecb9d9979d7e79`, 100% traffic)
+- **Latest Deployed Revision:** `tinydb-studio-00026-2wg` (`sha256:6a487e803b51011849be261247e2c80d96b45ea5747d85a4a5f3978beaee3a1d`, 100% traffic)
 - **Service URL:** `https://tinydb-studio-1010324864813.us-central1.run.app`
 - **Firebase Hosting Site:** `tinydb-net` (`https://tinydb-net.web.app`) rewriting `**` → Cloud Run `tinydb-studio`
 - **Container (`Dockerfile`):** Multi-stage build compiling C++23 `libtinydb.so`, Java 25 `tinydb-server.jar` + minimal `jlink` JRE on `ubuntu:24.04`, and Next.js 15 standalone `tdb-net`, launched together via `docker/entrypoint.sh`. Headless server image available in `Dockerfile.server`.
@@ -250,4 +250,4 @@ A full codebase audit across the C++23 core (`include/`, `src/`), Java 25 FFM/se
 
 ## 11. Status
 
-Phases 1–8 in [`implementation_plan.md`](./implementation_plan.md) are **completed**. Next up: **Phase 9 (Remaining SQL Surface Completeness)** in [`CURRENT_PHASES.md`](./CURRENT_PHASES.md).
+Phases 1–8 in [`implementation_plan.md`](./implementation_plan.md) and **Phase 9 (SQL Surface Completeness, ABI v5)** in [`CURRENT_PHASES.md`](./CURRENT_PHASES.md) are **completed** and deployed to Cloud Run revision `tinydb-studio-00026-2wg`.
