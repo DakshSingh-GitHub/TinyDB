@@ -6,6 +6,7 @@
 #include <queue>
 #include <utility>
 
+#include "tinydb/index/bplus_tree.hpp"
 #include "tinydb/storage/slotted_page.hpp"
 
 namespace tinydb::transaction {
@@ -220,6 +221,70 @@ Result<LSN> TransactionManager::log_page_write(Transaction& txn, PageID page_id,
     return log_update(txn, page_id, FULL_PAGE_SLOT, before_image, after_image);
 }
 
+Result<LSN> TransactionManager::log_btree_insert(Transaction& txn, PageID page_id,
+                                                 std::span<const std::byte> entry_bytes)
+{
+    if (txn.state != TxnState::ACTIVE) {
+        return make_error(ErrorCode::TxAborted, "Transaction is not active");
+    }
+
+    LogRecord rec{};
+    rec.txn_id = txn.txn_id;
+    rec.prev_lsn = txn.last_lsn;
+    rec.type = LogRecordType::BTREE_INSERT;
+    rec.page_id = page_id;
+    rec.slot_id = 0;
+    rec.after_image.assign(entry_bytes.begin(), entry_bytes.end());
+
+    auto lsn = wal_manager_->append_record(rec);
+    if (!lsn) {
+        return std::unexpected(lsn.error());
+    }
+
+    txn.write_set.push_back(UndoEntry{
+        LogRecordType::BTREE_INSERT,
+        *lsn,
+        txn.last_lsn,
+        page_id,
+        0,
+        rec.after_image,
+    });
+    txn.last_lsn = *lsn;
+    return *lsn;
+}
+
+Result<LSN> TransactionManager::log_btree_delete(Transaction& txn, PageID page_id,
+                                                 std::span<const std::byte> entry_bytes)
+{
+    if (txn.state != TxnState::ACTIVE) {
+        return make_error(ErrorCode::TxAborted, "Transaction is not active");
+    }
+
+    LogRecord rec{};
+    rec.txn_id = txn.txn_id;
+    rec.prev_lsn = txn.last_lsn;
+    rec.type = LogRecordType::BTREE_DELETE;
+    rec.page_id = page_id;
+    rec.slot_id = 0;
+    rec.before_image.assign(entry_bytes.begin(), entry_bytes.end());
+
+    auto lsn = wal_manager_->append_record(rec);
+    if (!lsn) {
+        return std::unexpected(lsn.error());
+    }
+
+    txn.write_set.push_back(UndoEntry{
+        LogRecordType::BTREE_DELETE,
+        *lsn,
+        txn.last_lsn,
+        page_id,
+        0,
+        rec.before_image,
+    });
+    txn.last_lsn = *lsn;
+    return *lsn;
+}
+
 Result<void> TransactionManager::commit(Transaction& txn)
 {
     if (txn.state != TxnState::ACTIVE) {
@@ -257,10 +322,14 @@ Result<void> TransactionManager::commit(Transaction& txn)
 
     txn.state = TxnState::COMMITTED;
     const TxnID tid = txn.txn_id;
+    std::vector<PageID> freed = std::move(txn.pending_free_pages);
     lock_manager_.unlock_all(tid);
     {
         std::lock_guard lock(mutex_);
         active_txns_.erase(tid);
+    }
+    if (!freed.empty() && on_free_pages_) {
+        on_free_pages_(freed);
     }
     return {};
 }
@@ -283,6 +352,21 @@ Result<void> TransactionManager::apply_undo_mutation(LogRecordType original_type
             return make_error(ErrorCode::CorruptPage, "Invalid full-page undo image size");
         }
         std::memcpy(guard->data().data(), before_image.data(), PAGE_SIZE);
+        storage::write_page_lsn(guard->data(), clr_lsn);
+        return {};
+    }
+
+    if (original_type == LogRecordType::BTREE_INSERT) {
+        if (auto res = index::BPlusTree::apply_leaf_delete(guard->data(), before_image); !res) {
+            return res;
+        }
+        storage::write_page_lsn(guard->data(), clr_lsn);
+        return {};
+    }
+    if (original_type == LogRecordType::BTREE_DELETE) {
+        if (auto res = index::BPlusTree::apply_leaf_insert(guard->data(), before_image); !res) {
+            return res;
+        }
         storage::write_page_lsn(guard->data(), clr_lsn);
         return {};
     }
@@ -339,6 +423,12 @@ Result<void> TransactionManager::undo_write_set_range(Transaction& txn, std::siz
             clr.after_image = entry.before_image;
         } else if (entry.original_type == LogRecordType::FORWARD) {
             clr.clr_action = ClrAction::UNDO_FORWARD;
+            clr.after_image = entry.before_image;
+        } else if (entry.original_type == LogRecordType::BTREE_INSERT) {
+            clr.clr_action = ClrAction::UNDO_BTREE_INSERT;
+            clr.after_image = entry.before_image;
+        } else if (entry.original_type == LogRecordType::BTREE_DELETE) {
+            clr.clr_action = ClrAction::UNDO_BTREE_DELETE;
             clr.after_image = entry.before_image;
         }
 
@@ -526,7 +616,11 @@ Result<void> TransactionManager::commit_prepared(std::string_view gid)
     }
 
     txn->state = TxnState::COMMITTED;
+    std::vector<PageID> freed = std::move(txn->pending_free_pages);
     lock_manager_.unlock_all(txn->txn_id);
+    if (!freed.empty() && on_free_pages_) {
+        on_free_pages_(freed);
+    }
     return {};
 }
 
@@ -622,6 +716,25 @@ Result<void> TransactionManager::apply_redo_record(const LogRecord& rec)
         return {};
     }
 
+    if (rec.type == LogRecordType::BTREE_INSERT ||
+        (rec.type == LogRecordType::CLR && rec.clr_action == ClrAction::UNDO_BTREE_DELETE)) {
+        if (auto res = index::BPlusTree::apply_leaf_insert(guard->data(), rec.after_image); !res) {
+            return res;
+        }
+        storage::write_page_lsn(guard->data(), rec.lsn);
+        return {};
+    }
+    if (rec.type == LogRecordType::BTREE_DELETE ||
+        (rec.type == LogRecordType::CLR && rec.clr_action == ClrAction::UNDO_BTREE_INSERT)) {
+        const auto& payload =
+            (rec.type == LogRecordType::BTREE_DELETE) ? rec.before_image : rec.after_image;
+        if (auto res = index::BPlusTree::apply_leaf_delete(guard->data(), payload); !res) {
+            return res;
+        }
+        storage::write_page_lsn(guard->data(), rec.lsn);
+        return {};
+    }
+
     storage::SlottedPage page(guard->data());
     // If replaying onto a newly allocated zeroed page that never reached disk,
     // initialize its slotted-page header so page_id, flags, and links are valid.
@@ -675,6 +788,8 @@ Result<void> TransactionManager::apply_redo_record(const LogRecord& rec)
             }
             std::memcpy(guard->data().data(), rec.after_image.data(), PAGE_SIZE);
             break;
+        case ClrAction::UNDO_BTREE_INSERT:
+        case ClrAction::UNDO_BTREE_DELETE:
         case ClrAction::NONE:
             break;
         }
@@ -720,6 +835,8 @@ Result<RecoveryStats> TransactionManager::recover()
         case LogRecordType::UPDATE:
         case LogRecordType::DELETE:
         case LogRecordType::FORWARD:
+        case LogRecordType::BTREE_INSERT:
+        case LogRecordType::BTREE_DELETE:
         case LogRecordType::CLR:
             loser_txns[rec.txn_id] = rec.lsn;
             if (rec.page_id != INVALID_PAGE_ID &&
@@ -785,7 +902,7 @@ Result<RecoveryStats> TransactionManager::recover()
             }
             max_lsn = std::max(max_lsn, storage::read_page_lsn(page_buf));
             storage::ConstSlottedPage sp(page_buf);
-            if (sp.flags() != storage::PAGE_FLAG_HEAP) {
+            if ((sp.flags() & storage::PAGE_FLAG_HEAP) == 0U) {
                 continue;
             }
             const uint16_t slots = sp.slot_count();
@@ -836,14 +953,16 @@ Result<RecoveryStats> TransactionManager::recover()
                 continue;
             }
             if (rec.type == LogRecordType::INSERT || rec.type == LogRecordType::UPDATE ||
-                rec.type == LogRecordType::DELETE || rec.type == LogRecordType::FORWARD) {
+                rec.type == LogRecordType::DELETE || rec.type == LogRecordType::FORWARD ||
+                rec.type == LogRecordType::BTREE_INSERT ||
+                rec.type == LogRecordType::BTREE_DELETE) {
                 reversed_ops.push_back(UndoEntry{
                     rec.type,
                     rec.lsn,
                     rec.prev_lsn,
                     rec.page_id,
                     rec.slot_id,
-                    rec.before_image,
+                    rec.type == LogRecordType::BTREE_INSERT ? rec.after_image : rec.before_image,
                 });
             }
             cur = rec.prev_lsn;
@@ -874,7 +993,8 @@ Result<RecoveryStats> TransactionManager::recover()
             }
             if (rec.type != LogRecordType::INSERT && rec.type != LogRecordType::UPDATE &&
                 rec.type != LogRecordType::DELETE && rec.type != LogRecordType::FORWARD &&
-                rec.type != LogRecordType::CLR) {
+                rec.type != LogRecordType::BTREE_INSERT &&
+                rec.type != LogRecordType::BTREE_DELETE && rec.type != LogRecordType::CLR) {
                 continue;
             }
             auto dpt_it = dirty_page_table.find(rec.page_id);
@@ -957,7 +1077,9 @@ Result<RecoveryStats> TransactionManager::recover()
             }
 
             if (rec.type == LogRecordType::INSERT || rec.type == LogRecordType::UPDATE ||
-                rec.type == LogRecordType::DELETE || rec.type == LogRecordType::FORWARD) {
+                rec.type == LogRecordType::DELETE || rec.type == LogRecordType::FORWARD ||
+                rec.type == LogRecordType::BTREE_INSERT ||
+                rec.type == LogRecordType::BTREE_DELETE) {
                 LogRecord clr{};
                 clr.txn_id = tid;
                 clr.prev_lsn = txn_last_lsn[tid];
@@ -965,6 +1087,9 @@ Result<RecoveryStats> TransactionManager::recover()
                 clr.undo_next_lsn = rec.prev_lsn;
                 clr.page_id = rec.page_id;
                 clr.slot_id = rec.slot_id;
+
+                const std::vector<std::byte>& undo_img =
+                    (rec.type == LogRecordType::BTREE_INSERT) ? rec.after_image : rec.before_image;
 
                 if (rec.slot_id == FULL_PAGE_SLOT) {
                     clr.clr_action = ClrAction::UNDO_PAGE_WRITE;
@@ -980,6 +1105,12 @@ Result<RecoveryStats> TransactionManager::recover()
                 } else if (rec.type == LogRecordType::FORWARD) {
                     clr.clr_action = ClrAction::UNDO_FORWARD;
                     clr.after_image = rec.before_image;
+                } else if (rec.type == LogRecordType::BTREE_INSERT) {
+                    clr.clr_action = ClrAction::UNDO_BTREE_INSERT;
+                    clr.after_image = rec.after_image;
+                } else if (rec.type == LogRecordType::BTREE_DELETE) {
+                    clr.clr_action = ClrAction::UNDO_BTREE_DELETE;
+                    clr.after_image = rec.before_image;
                 }
 
                 auto clr_lsn = wal_manager_->append_record(clr);
@@ -988,8 +1119,8 @@ Result<RecoveryStats> TransactionManager::recover()
                 }
                 txn_last_lsn[tid] = *clr_lsn;
 
-                if (auto res = apply_undo_mutation(rec.type, rec.page_id, rec.slot_id,
-                                                   rec.before_image, *clr_lsn);
+                if (auto res = apply_undo_mutation(rec.type, rec.page_id, rec.slot_id, undo_img,
+                                                   *clr_lsn);
                     !res) {
                     return std::unexpected(res.error());
                 }

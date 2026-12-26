@@ -60,8 +60,9 @@ Catalog::Catalog(storage::BufferPool* buffer_pool, transaction::TransactionManag
 
 Result<std::vector<std::byte>> Catalog::serialize_catalog() const
 {
+    const auto free_pages = buffer_pool_->snapshot_reusable_pages();
     // Estimate upper bound conservatively.
-    std::size_t estimated = 4;
+    std::size_t estimated = 4 + 4 + free_pages.size() * 4;
     for (const auto& [key, tp] : tables_) {
         (void)key;
         const TableInfo& t = *tp;
@@ -113,6 +114,14 @@ Result<std::vector<std::byte>> Catalog::serialize_catalog() const
             if (auto r = w.write_u32(idx.root_page_id); !r) return std::unexpected(r.error());
             if (auto r = w.write_bool(idx.is_unique); !r) return std::unexpected(r.error());
         }
+    }
+
+    // Format v2 tail: persisted reusable free-page list.
+    if (auto r = w.write_u32(static_cast<uint32_t>(free_pages.size())); !r) {
+        return std::unexpected(r.error());
+    }
+    for (PageID pid : free_pages) {
+        if (auto r = w.write_u32(pid); !r) return std::unexpected(r.error());
     }
 
     buf.resize(w.position());
@@ -186,6 +195,23 @@ Result<void> Catalog::deserialize_catalog(std::span<const std::byte> data)
     }
 
     tables_ = std::move(loaded);
+
+    // Optional v2 free-page list tail (absent in legacy v1 catalog payloads).
+    std::vector<PageID> free_pages;
+    if (r.remaining() >= 4) {
+        auto fp_cnt = r.read_u32();
+        if (fp_cnt && *fp_cnt <= r.remaining() / 4) {
+            free_pages.reserve(*fp_cnt);
+            for (uint32_t i = 0; i < *fp_cnt; ++i) {
+                auto pid = r.read_u32();
+                if (!pid) {
+                    return make_error(ErrorCode::CorruptPage, "Corrupt free-page list in catalog");
+                }
+                free_pages.push_back(*pid);
+            }
+        }
+    }
+    buffer_pool_->set_reusable_pages(std::move(free_pages));
     return {};
 }
 
@@ -237,7 +263,7 @@ Result<void> Catalog::reload()
     if (*magic != DB_MAGIC) {
         return make_error(ErrorCode::CorruptPage, "Invalid TinyDB file header magic");
     }
-    if (*version != DB_FORMAT_VERSION) {
+    if (*version != DB_FORMAT_VERSION_V1 && *version != DB_FORMAT_VERSION) {
         return make_error(ErrorCode::CorruptPage, "Unsupported TinyDB file format version");
     }
 
@@ -493,6 +519,55 @@ Result<IndexInfo*> Catalog::add_index(std::string_view table_name, IndexInfo idx
         return std::unexpected(res.error());
     }
     return &table->indexes.back();
+}
+
+Result<void> Catalog::update_table_heap_pages(TableInfo& table, PageID first_pid, PageID last_pid,
+                                              transaction::Transaction* txn)
+{
+    std::lock_guard lock(mutex_);
+    const PageID prev_first = table.first_heap_page_id;
+    const PageID prev_last = table.last_heap_page_id;
+    table.first_heap_page_id = first_pid;
+    table.last_heap_page_id = last_pid;
+    if (auto res = save(txn); !res) {
+        table.first_heap_page_id = prev_first;
+        table.last_heap_page_id = prev_last;
+        return res;
+    }
+    return {};
+}
+
+Result<void> Catalog::update_index_root(TableInfo& table, std::size_t idx_pos, PageID new_root,
+                                        transaction::Transaction* txn)
+{
+    std::lock_guard lock(mutex_);
+    if (idx_pos >= table.indexes.size()) {
+        return make_error(ErrorCode::InvalidArgument, "Index position out of range");
+    }
+    const PageID prev_root = table.indexes[idx_pos].root_page_id;
+    table.indexes[idx_pos].root_page_id = new_root;
+    if (auto res = save(txn); !res) {
+        table.indexes[idx_pos].root_page_id = prev_root;
+        return res;
+    }
+    return {};
+}
+
+PageID Catalog::get_table_first_heap_page(std::string_view table_name) const noexcept
+{
+    std::lock_guard lock(mutex_);
+    auto it = tables_.find(to_lower_ascii(table_name));
+    return it != tables_.end() ? it->second->first_heap_page_id : INVALID_PAGE_ID;
+}
+
+PageID Catalog::get_index_root_page(std::string_view table_name, std::size_t idx_pos) const noexcept
+{
+    std::lock_guard lock(mutex_);
+    auto it = tables_.find(to_lower_ascii(table_name));
+    if (it == tables_.end() || idx_pos >= it->second->indexes.size()) {
+        return INVALID_PAGE_ID;
+    }
+    return it->second->indexes[idx_pos].root_page_id;
 }
 
 std::shared_ptr<TableInfo> Catalog::get_table(std::string_view table_name) noexcept

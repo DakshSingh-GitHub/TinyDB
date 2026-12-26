@@ -131,7 +131,8 @@ bool BPlusTree::is_safe_for_remove(const Node& node) const noexcept
 
 BPlusTree::BPlusTree(storage::BufferPool* buffer_pool, PageID root_page_id, DataType key_type,
                      bool unique, transaction::TransactionManager* txn_manager,
-                     RootChangeCallback on_root_change, std::size_t max_order)
+                     RootChangeCallback on_root_change, std::size_t max_order,
+                     std::shared_ptr<std::shared_mutex> shared_latch)
     : buffer_pool_(buffer_pool)
     , root_page_id_(root_page_id)
     , key_type_(key_type)
@@ -139,15 +140,17 @@ BPlusTree::BPlusTree(storage::BufferPool* buffer_pool, PageID root_page_id, Data
     , txn_manager_(txn_manager)
     , on_root_change_(std::move(on_root_change))
     , max_order_(max_order)
+    , tree_latch_(shared_latch ? std::move(shared_latch) : std::make_shared<std::shared_mutex>())
 {}
 
 Result<BPlusTree> BPlusTree::create(storage::BufferPool* buffer_pool, DataType key_type,
                                     bool unique, transaction::TransactionManager* txn_manager,
                                     transaction::Transaction* txn,
-                                    RootChangeCallback on_root_change, std::size_t max_order)
+                                    RootChangeCallback on_root_change, std::size_t max_order,
+                                    std::shared_ptr<std::shared_mutex> shared_latch)
 {
     BPlusTree tree(buffer_pool, INVALID_PAGE_ID, key_type, unique, txn_manager,
-                   std::move(on_root_change), max_order);
+                   std::move(on_root_change), max_order, std::move(shared_latch));
     auto root = tree.allocate_node(true, txn);
     if (!root) {
         return std::unexpected(root.error());
@@ -173,12 +176,26 @@ Result<BPlusTree::Node> BPlusTree::parse_node(
     auto key_count = r.read_u16();
     auto ktype = r.read_u8();
     auto is_uniq = r.read_u8();
-    auto reserved = r.read_u16();
-    (void)reserved;
+    auto stored_checksum = r.read_u16();
 
     if (!stored_pid || !parent_pid || !next_pid || !prev_pid || !is_leaf || !key_count || !ktype ||
-        !is_uniq) {
+        !is_uniq || !stored_checksum) {
         return make_error(ErrorCode::CorruptPage, "Failed to read B+ Tree node header");
+    }
+
+    if (*stored_checksum != 0U) {
+        std::array<std::byte, PAGE_SIZE> tmp{};
+        std::memcpy(tmp.data(), page_bytes.data(), PAGE_SIZE);
+        std::memset(tmp.data(), 0, 8); // Exclude mutable LSN header bytes
+        tmp[30] = std::byte{0};
+        tmp[31] = std::byte{0};
+        const uint32_t crc = compute_crc32(tmp);
+        const uint16_t folded = static_cast<uint16_t>((crc >> 16U) ^ (crc & 0xFFFFU));
+        const uint16_t expected = folded == 0U ? static_cast<uint16_t>(0xFFFFU) : folded;
+        if (*stored_checksum != expected) {
+            return make_error(ErrorCode::CorruptPage,
+                              "B+ Tree node checksum mismatch on page " + std::to_string(page_id));
+        }
     }
 
     if (*stored_pid != page_id) {
@@ -293,9 +310,78 @@ Result<void> BPlusTree::write_node_to_guard(const Node& node, storage::WritePage
         }
     }
 
+    // Store 16-bit folded CRC32 checksum at bytes 30..31 (excluding mutable LSN bytes 0..7).
+    {
+        std::array<std::byte, PAGE_SIZE> tmp{};
+        std::memcpy(tmp.data(), guard.const_data().data(), PAGE_SIZE);
+        std::memset(tmp.data(), 0, 8);
+        tmp[30] = std::byte{0};
+        tmp[31] = std::byte{0};
+        const uint32_t crc = compute_crc32(tmp);
+        const uint16_t folded = static_cast<uint16_t>((crc >> 16U) ^ (crc & 0xFFFFU));
+        const uint16_t csum = folded == 0U ? static_cast<uint16_t>(0xFFFFU) : folded;
+        guard.data()[30] = static_cast<std::byte>(csum & 0xFFU);
+        guard.data()[31] = static_cast<std::byte>((csum >> 8U) & 0xFFU);
+    }
+
     if (txn != nullptr && txn_manager_ != nullptr) {
         auto lsn = txn_manager_->log_page_write(*txn, node.page_id, before_image,
                                                 guard.const_data());
+        if (!lsn) {
+            return std::unexpected(lsn.error());
+        }
+        storage::write_page_lsn(guard.data(), *lsn);
+    }
+    return {};
+}
+
+Result<void> BPlusTree::write_leaf_physiological(const Node& node, storage::WritePageGuard& guard,
+                                                 transaction::Transaction* txn, bool is_insert,
+                                                 const Value& key, RID rid)
+{
+    const LSN existing_lsn = storage::read_page_lsn(guard.const_data());
+    std::memset(guard.data().data(), 0, PAGE_SIZE);
+
+    BinaryWriter w(guard.data());
+    const uint16_t key_count = static_cast<uint16_t>(node.leaf_entries.size());
+
+    if (auto r = w.write_u64(existing_lsn); !r) return r;
+    if (auto r = w.write_u32(node.page_id); !r) return r;
+    if (auto r = w.write_u32(node.parent_page_id); !r) return r;
+    if (auto r = w.write_u32(node.next_page_id); !r) return r;
+    if (auto r = w.write_u32(node.prev_page_id); !r) return r;
+    if (auto r = w.write_u16(1U); !r) return r;
+    if (auto r = w.write_u16(key_count); !r) return r;
+    if (auto r = w.write_u8(static_cast<uint8_t>(node.key_type)); !r) return r;
+    if (auto r = w.write_u8(node.is_unique ? 1U : 0U); !r) return r;
+    if (auto r = w.write_u16(0U); !r) return r;
+
+    for (const auto& entry : node.leaf_entries) {
+        if (auto r = w.write_value(entry.key); !r) return r;
+        if (auto r = w.write_rid(entry.rid); !r) return r;
+    }
+
+    {
+        std::array<std::byte, PAGE_SIZE> tmp{};
+        std::memcpy(tmp.data(), guard.const_data().data(), PAGE_SIZE);
+        std::memset(tmp.data(), 0, 8);
+        tmp[30] = std::byte{0};
+        tmp[31] = std::byte{0};
+        const uint32_t crc = compute_crc32(tmp);
+        const uint16_t folded = static_cast<uint16_t>((crc >> 16U) ^ (crc & 0xFFFFU));
+        const uint16_t csum = folded == 0U ? static_cast<uint16_t>(0xFFFFU) : folded;
+        guard.data()[30] = static_cast<std::byte>(csum & 0xFFU);
+        guard.data()[31] = static_cast<std::byte>((csum >> 8U) & 0xFFU);
+    }
+
+    if (txn != nullptr && txn_manager_ != nullptr) {
+        std::vector<std::byte> entry_buf(serialized_value_size(key) + 6);
+        BinaryWriter ew(entry_buf);
+        if (auto r = ew.write_value(key); !r) return r;
+        if (auto r = ew.write_rid(rid); !r) return r;
+
+        auto lsn = is_insert ? txn_manager_->log_btree_insert(*txn, node.page_id, entry_buf)
+                             : txn_manager_->log_btree_delete(*txn, node.page_id, entry_buf);
         if (!lsn) {
             return std::unexpected(lsn.error());
         }
@@ -653,7 +739,8 @@ Result<void> BPlusTree::insert(const Value& key, RID rid, transaction::Transacti
             }
             leaf.leaf_entries.insert(pos, IndexEntry{key, rid});
             if (!node_overflows(leaf)) {
-                return write_node_to_guard(leaf, *leaf_guard, txn);
+                return write_leaf_physiological(leaf, *leaf_guard, txn, /*is_insert=*/true, key,
+                                                rid);
             }
         }
     }
@@ -743,6 +830,9 @@ Result<void> BPlusTree::insert(const Value& key, RID rid, transaction::Transacti
     leaf.leaf_entries.insert(pos, IndexEntry{key, rid});
 
     if (!node_overflows(leaf)) {
+        if (auto it = held_latches.find(leaf.page_id); it != held_latches.end()) {
+            return write_leaf_physiological(leaf, it->second, txn, /*is_insert=*/true, key, rid);
+        }
         return write_node(leaf, txn, &held_latches);
     }
 
@@ -963,7 +1053,9 @@ Result<bool> BPlusTree::remove(const Value& key, RID rid, transaction::Transacti
                 compare_composite(CompositeKey{it->key, it->rid}, target) == 0) {
                 leaf.leaf_entries.erase(it);
                 if (!node_underflows(leaf)) {
-                    if (auto res = write_node_to_guard(leaf, *leaf_guard, txn); !res) {
+                    if (auto res = write_leaf_physiological(leaf, *leaf_guard, txn,
+                                                            /*is_insert=*/false, key, rid);
+                        !res) {
                         return std::unexpected(res.error());
                     }
                     return true;
@@ -1037,6 +1129,16 @@ Result<bool> BPlusTree::remove(const Value& key, RID rid, transaction::Transacti
     }
 
     leaf.leaf_entries.erase(it);
+    if (!node_underflows(leaf)) {
+        if (auto lh = held_latches.find(leaf.page_id); lh != held_latches.end()) {
+            if (auto res = write_leaf_physiological(leaf, lh->second, txn, /*is_insert=*/false,
+                                                    key, rid);
+                !res) {
+                return std::unexpected(res.error());
+            }
+            return true;
+        }
+    }
     if (auto res = write_node(leaf, txn, &held_latches); !res) {
         return std::unexpected(res.error());
     }
@@ -1431,6 +1533,173 @@ Result<std::size_t> BPlusTree::count_entries() const
         ++count;
     }
     return count;
+}
+
+Result<std::vector<PageID>> BPlusTree::collect_all_pages() const
+{
+    std::shared_lock<std::shared_mutex> tree_lk(*tree_latch_);
+    std::vector<PageID> pages;
+    if (root_page_id_ == INVALID_PAGE_ID) {
+        return pages;
+    }
+    std::unordered_set<PageID> visited;
+    std::vector<PageID> stack{root_page_id_};
+    while (!stack.empty()) {
+        const PageID pid = stack.back();
+        stack.pop_back();
+        if (pid == INVALID_PAGE_ID || !visited.insert(pid).second) {
+            continue;
+        }
+        pages.push_back(pid);
+        auto node = read_node(pid);
+        if (!node) {
+            return std::unexpected(node.error());
+        }
+        if (!node->is_leaf) {
+            for (PageID child : node->children) {
+                if (child != INVALID_PAGE_ID) {
+                    stack.push_back(child);
+                }
+            }
+        }
+    }
+    return pages;
+}
+
+Result<void> BPlusTree::apply_leaf_insert(std::span<std::byte, PAGE_SIZE> page_bytes,
+                                          std::span<const std::byte> entry_bytes)
+{
+    BinaryReader er(entry_bytes);
+    auto key = er.read_value();
+    auto rid = er.read_rid();
+    if (!key || !rid) {
+        return make_error(ErrorCode::CorruptPage, "Corrupt physiological B+ Tree insert record");
+    }
+
+    BinaryReader hdr_r(page_bytes);
+    auto existing_lsn = hdr_r.read_u64();
+    auto pid = hdr_r.read_u32();
+    if (!existing_lsn || !pid) {
+        return make_error(ErrorCode::CorruptPage, "Corrupt B+ Tree page header during redo/undo");
+    }
+
+    BPlusTree helper(nullptr, *pid, DataType::INT64);
+    auto node_res = helper.parse_node(*pid, page_bytes);
+    if (!node_res) {
+        return std::unexpected(node_res.error());
+    }
+    Node& leaf = *node_res;
+    if (!leaf.is_leaf) {
+        return make_error(ErrorCode::CorruptPage, "Physiological B+ Tree insert on non-leaf page");
+    }
+
+    const CompositeKey target{*key, *rid};
+    auto pos = std::lower_bound(
+        leaf.leaf_entries.begin(), leaf.leaf_entries.end(), target,
+        [](const IndexEntry& e, const CompositeKey& t) {
+            return compare_composite(CompositeKey{e.key, e.rid}, t) < 0;
+        });
+    if (pos == leaf.leaf_entries.end() ||
+        compare_composite(CompositeKey{pos->key, pos->rid}, target) != 0) {
+        leaf.leaf_entries.insert(pos, IndexEntry{std::move(*key), *rid});
+    }
+
+    std::memset(page_bytes.data(), 0, PAGE_SIZE);
+    BinaryWriter w(page_bytes);
+    if (auto r = w.write_u64(*existing_lsn); !r) return r;
+    if (auto r = w.write_u32(leaf.page_id); !r) return r;
+    if (auto r = w.write_u32(leaf.parent_page_id); !r) return r;
+    if (auto r = w.write_u32(leaf.next_page_id); !r) return r;
+    if (auto r = w.write_u32(leaf.prev_page_id); !r) return r;
+    if (auto r = w.write_u16(1U); !r) return r;
+    if (auto r = w.write_u16(static_cast<uint16_t>(leaf.leaf_entries.size())); !r) return r;
+    if (auto r = w.write_u8(static_cast<uint8_t>(leaf.key_type)); !r) return r;
+    if (auto r = w.write_u8(leaf.is_unique ? 1U : 0U); !r) return r;
+    if (auto r = w.write_u16(0U); !r) return r;
+    for (const auto& entry : leaf.leaf_entries) {
+        if (auto r = w.write_value(entry.key); !r) return r;
+        if (auto r = w.write_rid(entry.rid); !r) return r;
+    }
+
+    std::array<std::byte, PAGE_SIZE> tmp{};
+    std::memcpy(tmp.data(), page_bytes.data(), PAGE_SIZE);
+    std::memset(tmp.data(), 0, 8);
+    tmp[30] = std::byte{0};
+    tmp[31] = std::byte{0};
+    const uint32_t crc = compute_crc32(tmp);
+    const uint16_t folded = static_cast<uint16_t>((crc >> 16U) ^ (crc & 0xFFFFU));
+    const uint16_t csum = folded == 0U ? static_cast<uint16_t>(0xFFFFU) : folded;
+    page_bytes[30] = static_cast<std::byte>(csum & 0xFFU);
+    page_bytes[31] = static_cast<std::byte>((csum >> 8U) & 0xFFU);
+    return {};
+}
+
+Result<void> BPlusTree::apply_leaf_delete(std::span<std::byte, PAGE_SIZE> page_bytes,
+                                          std::span<const std::byte> entry_bytes)
+{
+    BinaryReader er(entry_bytes);
+    auto key = er.read_value();
+    auto rid = er.read_rid();
+    if (!key || !rid) {
+        return make_error(ErrorCode::CorruptPage, "Corrupt physiological B+ Tree delete record");
+    }
+
+    BinaryReader hdr_r(page_bytes);
+    auto existing_lsn = hdr_r.read_u64();
+    auto pid = hdr_r.read_u32();
+    if (!existing_lsn || !pid) {
+        return make_error(ErrorCode::CorruptPage, "Corrupt B+ Tree page header during redo/undo");
+    }
+
+    BPlusTree helper(nullptr, *pid, DataType::INT64);
+    auto node_res = helper.parse_node(*pid, page_bytes);
+    if (!node_res) {
+        return std::unexpected(node_res.error());
+    }
+    Node& leaf = *node_res;
+    if (!leaf.is_leaf) {
+        return make_error(ErrorCode::CorruptPage, "Physiological B+ Tree delete on non-leaf page");
+    }
+
+    const CompositeKey target{*key, *rid};
+    auto pos = std::lower_bound(
+        leaf.leaf_entries.begin(), leaf.leaf_entries.end(), target,
+        [](const IndexEntry& e, const CompositeKey& t) {
+            return compare_composite(CompositeKey{e.key, e.rid}, t) < 0;
+        });
+    if (pos != leaf.leaf_entries.end() &&
+        compare_composite(CompositeKey{pos->key, pos->rid}, target) == 0) {
+        leaf.leaf_entries.erase(pos);
+    }
+
+    std::memset(page_bytes.data(), 0, PAGE_SIZE);
+    BinaryWriter w(page_bytes);
+    if (auto r = w.write_u64(*existing_lsn); !r) return r;
+    if (auto r = w.write_u32(leaf.page_id); !r) return r;
+    if (auto r = w.write_u32(leaf.parent_page_id); !r) return r;
+    if (auto r = w.write_u32(leaf.next_page_id); !r) return r;
+    if (auto r = w.write_u32(leaf.prev_page_id); !r) return r;
+    if (auto r = w.write_u16(1U); !r) return r;
+    if (auto r = w.write_u16(static_cast<uint16_t>(leaf.leaf_entries.size())); !r) return r;
+    if (auto r = w.write_u8(static_cast<uint8_t>(leaf.key_type)); !r) return r;
+    if (auto r = w.write_u8(leaf.is_unique ? 1U : 0U); !r) return r;
+    if (auto r = w.write_u16(0U); !r) return r;
+    for (const auto& entry : leaf.leaf_entries) {
+        if (auto r = w.write_value(entry.key); !r) return r;
+        if (auto r = w.write_rid(entry.rid); !r) return r;
+    }
+
+    std::array<std::byte, PAGE_SIZE> tmp{};
+    std::memcpy(tmp.data(), page_bytes.data(), PAGE_SIZE);
+    std::memset(tmp.data(), 0, 8);
+    tmp[30] = std::byte{0};
+    tmp[31] = std::byte{0};
+    const uint32_t crc = compute_crc32(tmp);
+    const uint16_t folded = static_cast<uint16_t>((crc >> 16U) ^ (crc & 0xFFFFU));
+    const uint16_t csum = folded == 0U ? static_cast<uint16_t>(0xFFFFU) : folded;
+    page_bytes[30] = static_cast<std::byte>(csum & 0xFFU);
+    page_bytes[31] = static_cast<std::byte>((csum >> 8U) & 0xFFU);
+    return {};
 }
 
 } // namespace tinydb::index

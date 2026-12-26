@@ -25,7 +25,7 @@ public:
     DiskManager& operator=(DiskManager&&) = delete;
 
     [[nodiscard]] static Result<std::unique_ptr<DiskManager>> open(
-        const std::filesystem::path& db_path);
+        const std::filesystem::path& db_path, bool read_only = false);
 
     [[nodiscard]] Result<void> read_page(PageID page_id, std::span<std::byte, PAGE_SIZE> out);
     [[nodiscard]] Result<void> write_page(PageID page_id,
@@ -46,17 +46,27 @@ public:
 
     [[nodiscard]] const std::filesystem::path& db_path() const noexcept { return db_path_; }
     [[nodiscard]] const std::filesystem::path& wal_path() const noexcept { return wal_path_; }
+    [[nodiscard]] bool is_read_only() const noexcept { return read_only_; }
 
     void close() noexcept;
 
 private:
-    DiskManager(std::filesystem::path db_path, std::filesystem::path wal_path, int db_fd,
-                int wal_fd, PageID num_pages, uint64_t wal_size);
+#if defined(_WIN32)
+    using NativeHandle = void*;
+    static constexpr NativeHandle kInvalidHandle = nullptr;
+#else
+    using NativeHandle = int;
+    static constexpr NativeHandle kInvalidHandle = -1;
+#endif
+
+    DiskManager(std::filesystem::path db_path, std::filesystem::path wal_path, NativeHandle db_fd,
+                NativeHandle wal_fd, PageID num_pages, uint64_t wal_size, bool read_only);
 
     std::filesystem::path db_path_;
     std::filesystem::path wal_path_;
-    int db_fd_{-1};
-    int wal_fd_{-1};
+    NativeHandle db_fd_{kInvalidHandle};
+    NativeHandle wal_fd_{kInvalidHandle};
+    bool read_only_{false};
 
     mutable std::mutex db_mutex_;
     mutable std::mutex wal_mutex_;

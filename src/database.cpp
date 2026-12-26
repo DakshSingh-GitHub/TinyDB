@@ -12,61 +12,66 @@ namespace tinydb {
 
 Session::~Session()
 {
+    std::lock_guard<std::mutex> s_lock(session_mutex_);
     if (active_txn_ != nullptr && db_ != nullptr &&
         (db_alive_ == nullptr || db_alive_->load(std::memory_order_acquire)) &&
         !db_->crashed_ && db_->txn_manager_ != nullptr) {
-        std::lock_guard<std::mutex> lock(db_->mutex_);
-        (void)db_->txn_manager_->abort(*active_txn_);
+        if (active_txn_->touched_catalog) {
+            std::unique_lock<std::shared_mutex> schema_lk(db_->schema_latch_);
+            (void)db_->txn_manager_->abort(*active_txn_);
+            if (db_->catalog_ != nullptr) {
+                (void)db_->catalog_->reload();
+            }
+        } else {
+            std::shared_lock<std::shared_mutex> schema_lk(db_->schema_latch_);
+            (void)db_->txn_manager_->abort(*active_txn_);
+        }
         active_txn_ = nullptr;
     }
 }
 
 void Session::set_principal(AuthPrincipal principal)
 {
-    if (db_ != nullptr && (db_alive_ == nullptr || db_alive_->load(std::memory_order_acquire))) {
-        std::lock_guard<std::mutex> lock(db_->mutex_);
-        principal_ = std::move(principal);
-    } else {
-        principal_ = std::move(principal);
-    }
+    std::lock_guard<std::mutex> lock(session_mutex_);
+    principal_ = std::move(principal);
 }
 
 bool Session::in_transaction() const noexcept
 {
-    if (db_ != nullptr && (db_alive_ == nullptr || db_alive_->load(std::memory_order_acquire))) {
-        std::lock_guard<std::mutex> lock(db_->mutex_);
-        return active_txn_ != nullptr;
-    }
+    std::lock_guard<std::mutex> lock(session_mutex_);
     return active_txn_ != nullptr;
 }
 
 bool Database::in_transaction() const noexcept
 {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return active_txn_ != nullptr;
+    return default_session_.in_transaction();
 }
 
 Result<void> Session::authenticate(std::string_view username, std::string_view password)
 {
+    std::lock_guard<std::mutex> lock(session_mutex_);
     return db_->authenticate_session(*this, username, password);
 }
 
 Result<QueryResult> Session::execute(std::string_view sql)
 {
-    std::lock_guard<std::mutex> lock(db_->mutex_);
+    std::lock_guard<std::mutex> lock(session_mutex_);
     return db_->execute_on_session(*this, sql);
 }
 
 Result<std::string> Session::explain(std::string_view sql) const
 {
-    std::lock_guard<std::mutex> lock(db_->mutex_);
+    std::lock_guard<std::mutex> lock(session_mutex_);
     return db_->explain_on_session(*this, sql);
 }
 
 Result<void> Session::checkpoint()
 {
-    if (!principal_.is_privileged()) {
-        return make_error(ErrorCode::PermissionDenied, "CHECKPOINT requires admin privileges");
+    {
+        std::lock_guard<std::mutex> lock(session_mutex_);
+        if (!principal_.is_privileged()) {
+            return make_error(ErrorCode::PermissionDenied, "CHECKPOINT requires admin privileges");
+        }
     }
     return db_->checkpoint();
 }
@@ -83,16 +88,19 @@ Database::~Database()
         // Intentional abrupt exit without flushing dirty buffers or aborting active txn.
         return;
     }
-    if (active_txn_ != nullptr && txn_manager_ != nullptr) {
-        (void)txn_manager_->abort(*active_txn_);
-        active_txn_ = nullptr;
-        default_session_.active_txn_ = nullptr;
+    std::unique_lock<std::shared_mutex> schema_lk(schema_latch_);
+    {
+        std::lock_guard<std::mutex> s_lock(default_session_.session_mutex_);
+        if (default_session_.active_txn_ != nullptr && txn_manager_ != nullptr) {
+            (void)txn_manager_->abort(*default_session_.active_txn_);
+            default_session_.active_txn_ = nullptr;
+        }
     }
     bool remove_wal = false;
     std::filesystem::path wal_path_to_remove;
-    if (txn_manager_ != nullptr) {
+    if (disk_manager_ != nullptr && !disk_manager_->is_read_only() && txn_manager_ != nullptr) {
         if (txn_manager_->checkpoint() && !txn_manager_->has_pending_transactions() &&
-            wal_manager_ != nullptr && disk_manager_ != nullptr) {
+            wal_manager_ != nullptr) {
             if (wal_manager_->truncate()) {
                 remove_wal = true;
                 wal_path_to_remove = disk_manager_->wal_path();
@@ -113,7 +121,7 @@ Database::~Database()
 
 Result<std::unique_ptr<Database>> Database::open(const std::filesystem::path& db_path, Config cfg)
 {
-    auto dm = storage::DiskManager::open(db_path);
+    auto dm = storage::DiskManager::open(db_path, cfg.read_only);
     if (!dm) {
         return std::unexpected(dm.error());
     }
@@ -127,7 +135,8 @@ Result<std::unique_ptr<Database>> Database::open(const std::filesystem::path& db
     db->txn_manager_ = std::make_unique<transaction::TransactionManager>(
         db->buffer_pool_.get(), db->wal_manager_.get());
 
-    // Run ARIES 3-phase crash recovery on startup.
+    // Run ARIES 3-phase crash recovery on startup (in read-only mode this still
+    // recovers max_lsn and MVCC max_txn_id from heap pages without writing).
     auto rec_stats = db->txn_manager_->recover();
     if (!rec_stats) {
         return std::unexpected(rec_stats.error());
@@ -137,6 +146,14 @@ Result<std::unique_ptr<Database>> Database::open(const std::filesystem::path& db
     db->catalog_ = std::make_unique<query::Catalog>(db->buffer_pool_.get(), db->txn_manager_.get());
     if (auto load_res = db->catalog_->load(); !load_res) {
         return std::unexpected(load_res.error());
+    }
+
+    if (!cfg.read_only) {
+        db->txn_manager_->set_free_pages_callback(
+            [bp = db->buffer_pool_.get(), cat = db->catalog_.get()](std::span<const PageID> pages) {
+                bp->reclaim_pages(pages);
+                (void)cat->save(nullptr);
+            });
     }
 
     db->query_engine_ = std::make_unique<query::QueryEngine>(
@@ -157,7 +174,7 @@ void Database::start_vacuum_worker(std::chrono::milliseconds interval)
     }
     txn_manager_->mvcc_manager().start_vacuum_worker(
         [this]() {
-            std::lock_guard<std::mutex> lock(mutex_);
+            std::unique_lock<std::shared_mutex> lock(schema_latch_);
             if (query_engine_ != nullptr) {
                 (void)query_engine_->execute_statement(query::VacuumStmt{}, nullptr);
             }
@@ -195,6 +212,25 @@ Result<QueryResult> Database::execute_on_session(Session& session, std::string_v
 
     QueryResult last_result{};
     for (const auto& stmt : *stmts) {
+        const bool is_ddl_or_vacuum =
+            std::holds_alternative<query::CreateTableStmt>(stmt) ||
+            std::holds_alternative<query::DropTableStmt>(stmt) ||
+            std::holds_alternative<query::CreateIndexStmt>(stmt) ||
+            std::holds_alternative<query::VacuumStmt>(stmt) ||
+            std::holds_alternative<query::RollbackPreparedStmt>(stmt);
+        const bool is_catalog_tcl =
+            session.active_txn_ != nullptr && session.active_txn_->touched_catalog &&
+            (std::holds_alternative<query::CommitStmt>(stmt) ||
+             std::holds_alternative<query::RollbackStmt>(stmt) ||
+             std::holds_alternative<query::RollbackToSavepointStmt>(stmt));
+
+        std::unique_lock<std::shared_mutex> exclusive_lk(schema_latch_, std::defer_lock);
+        std::shared_lock<std::shared_mutex> shared_lk(schema_latch_, std::defer_lock);
+        if (is_ddl_or_vacuum || is_catalog_tcl) {
+            exclusive_lk.lock();
+        } else {
+            shared_lk.lock();
+        }
 
         if (const auto* begin_stmt = std::get_if<query::BeginStmt>(&stmt)) {
             if (session.active_txn_ != nullptr) {
@@ -393,20 +429,17 @@ Result<QueryResult> Database::execute_on_session(Session& session, std::string_v
 
 Result<QueryResult> Database::execute(std::string_view sql)
 {
-    std::lock_guard<std::mutex> lock(mutex_);
-    auto res = execute_on_session(default_session_, sql);
-    active_txn_ = default_session_.active_txn_;
-    return res;
+    return default_session_.execute(sql);
 }
 
 Result<std::string> Database::explain(std::string_view sql) const
 {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return explain_on_session(default_session_, sql);
+    return default_session_.explain(sql);
 }
 
 Result<std::string> Database::explain_on_session(const Session& session, std::string_view sql) const
 {
+    std::shared_lock<std::shared_mutex> lock(schema_latch_);
     auto stmts = query::Parser::parse_sql(sql);
     if (!stmts) {
         return std::unexpected(stmts.error());
@@ -434,13 +467,14 @@ Result<std::string> Database::explain_on_session(const Session& session, std::st
 
 Result<void> Database::checkpoint()
 {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::unique_lock<std::shared_mutex> lock(schema_latch_);
     return txn_manager_->checkpoint();
 }
 
 DatabaseStats Database::stats() const
 {
-    std::lock_guard<std::mutex> lock(mutex_);
+    const bool in_txn = default_session_.in_transaction();
+    std::shared_lock<std::shared_mutex> lock(schema_latch_);
     DatabaseStats s{};
     s.db_path = disk_manager_->db_path();
     s.num_pages = disk_manager_->num_pages();
@@ -452,14 +486,14 @@ DatabaseStats Database::stats() const
     s.buffer_evictions = buffer_pool_->eviction_count();
     s.pages_read = disk_manager_->pages_read();
     s.pages_written = disk_manager_->pages_written();
-    s.in_transaction = (active_txn_ != nullptr);
+    s.in_transaction = in_txn;
     s.last_recovery = last_recovery_;
     return s;
 }
 
 std::vector<std::string> Database::list_tables() const
 {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::shared_lock<std::shared_mutex> lock(schema_latch_);
     return catalog_->list_tables();
 }
 
@@ -468,7 +502,7 @@ std::optional<TableInfo> Database::table_schema(std::string_view table_name) con
     if (auth::is_internal_table(table_name)) {
         return std::nullopt;
     }
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::shared_lock<std::shared_mutex> lock(schema_latch_);
     auto t = catalog_->get_table(table_name);
     if (t == nullptr) {
         return std::nullopt;
@@ -553,7 +587,7 @@ Result<void> Database::authenticate_session(Session& session, std::string_view u
         }
     }
 
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::shared_lock<std::shared_mutex> lock(schema_latch_);
     if (catalog_->get_table(auth::kUsersTableName) == nullptr) {
         return make_error(ErrorCode::PermissionDenied, "Invalid username or password");
     }
@@ -654,7 +688,7 @@ Result<void> Database::upsert_user(const Session& actor, std::string_view userna
     const std::string encoded_tables = auth::serialize_allowed_tables(allowed_tables);
     const std::string role_str(auth::role_to_string(role));
 
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::unique_lock<std::shared_mutex> lock(schema_latch_);
     for (const auto& tbl : allowed_tables) {
         if (auth::is_internal_table(tbl) || catalog_->get_table(tbl) == nullptr) {
             return make_error(ErrorCode::SemanticError, "Table does not exist: " + tbl);
@@ -764,7 +798,7 @@ Result<void> Database::alter_user(const Session& actor, std::string_view usernam
         return auth::create_master_user(new_value);
     }
 
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::unique_lock<std::shared_mutex> lock(schema_latch_);
     if (attr == "role") {
         for (const auto& tbl : new_allowed_tables) {
             if (auth::is_internal_table(tbl) || catalog_->get_table(tbl) == nullptr) {
@@ -892,7 +926,7 @@ Result<std::vector<UserSummary>> Database::list_users(const Session& actor) cons
         return make_error(ErrorCode::PermissionDenied, "Listing users requires admin privileges");
     }
 
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::shared_lock<std::shared_mutex> lock(schema_latch_);
     if (catalog_->get_table(auth::kUsersTableName) == nullptr) {
         return std::vector<UserSummary>{};
     }

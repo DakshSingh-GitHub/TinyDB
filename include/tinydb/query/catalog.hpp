@@ -5,6 +5,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <shared_mutex>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -32,6 +33,7 @@ struct IndexInfo {
     DataType key_type{DataType::INT64};
     PageID root_page_id{INVALID_PAGE_ID};
     bool is_unique{false};
+    std::shared_ptr<std::shared_mutex> tree_latch{std::make_shared<std::shared_mutex>()};
 };
 
 struct TableInfo {
@@ -40,6 +42,7 @@ struct TableInfo {
     PageID first_heap_page_id{INVALID_PAGE_ID};
     PageID last_heap_page_id{INVALID_PAGE_ID};
     std::vector<IndexInfo> indexes;
+    std::shared_ptr<std::mutex> heap_mutex{std::make_shared<std::mutex>()};
 
     [[nodiscard]] std::optional<std::size_t> find_column(std::string_view col_name) const noexcept;
     [[nodiscard]] const IndexInfo* find_index_for_column(std::size_t col_idx) const noexcept;
@@ -63,6 +66,15 @@ public:
                                           transaction::Transaction* txn = nullptr);
     [[nodiscard]] Result<IndexInfo*> add_index(std::string_view table_name, IndexInfo idx,
                                                transaction::Transaction* txn = nullptr);
+    [[nodiscard]] Result<void> update_table_heap_pages(TableInfo& table, PageID first_pid,
+                                                       PageID last_pid,
+                                                       transaction::Transaction* txn = nullptr);
+    [[nodiscard]] Result<void> update_index_root(TableInfo& table, std::size_t idx_pos,
+                                                 PageID new_root,
+                                                 transaction::Transaction* txn = nullptr);
+    [[nodiscard]] PageID get_table_first_heap_page(std::string_view table_name) const noexcept;
+    [[nodiscard]] PageID get_index_root_page(std::string_view table_name,
+                                             std::size_t idx_pos) const noexcept;
 
     [[nodiscard]] std::shared_ptr<TableInfo> get_table(std::string_view table_name) noexcept;
     [[nodiscard]] std::shared_ptr<const TableInfo> get_table(

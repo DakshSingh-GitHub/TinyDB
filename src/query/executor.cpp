@@ -21,6 +21,169 @@ namespace {
     return static_cast<uint64_t>(std::hash<std::string>{}(table->name));
 }
 
+inline constexpr std::size_t kInlinePayloadThreshold = 2048;
+inline constexpr std::size_t kOverflowHeaderSize = 16;
+inline constexpr std::size_t kOverflowChunkCapacity = PAGE_SIZE - kOverflowHeaderSize;
+
+// Encodes an MVCC tuple; spills payloads > 2048 bytes into a WAL-logged overflow page chain.
+Result<std::vector<std::byte>> encode_mvcc_tuple(ExecutionContext ctx,
+                                                 transaction::MvccHeader hdr,
+                                                 std::span<const std::byte> payload)
+{
+    if (payload.size() <= kInlinePayloadThreshold) {
+        hdr.flags &= static_cast<uint16_t>(~transaction::MvccHeader::FLAG_OVERFLOW);
+        return transaction::MvccManager::encode_tuple(hdr, payload);
+    }
+
+    const std::size_t num_chunks =
+        (payload.size() + kOverflowChunkCapacity - 1) / kOverflowChunkCapacity;
+    std::vector<PageID> page_ids;
+    page_ids.reserve(num_chunks);
+    std::vector<storage::WritePageGuard> guards;
+    guards.reserve(num_chunks);
+
+    for (std::size_t i = 0; i < num_chunks; ++i) {
+        PageID pid = INVALID_PAGE_ID;
+        auto g = ctx.buffer_pool->new_page(pid);
+        if (!g) {
+            return std::unexpected(g.error());
+        }
+        page_ids.push_back(pid);
+        guards.push_back(std::move(*g));
+    }
+
+    std::size_t offset = 0;
+    for (std::size_t i = 0; i < num_chunks; ++i) {
+        const PageID next_pid = (i + 1 < num_chunks) ? page_ids[i + 1] : INVALID_PAGE_ID;
+        const std::size_t chunk_len = std::min(payload.size() - offset, kOverflowChunkCapacity);
+        std::array<std::byte, PAGE_SIZE> before{};
+        auto& guard = guards[i];
+        std::memset(guard.data().data(), 0, PAGE_SIZE);
+
+        BinaryWriter w(guard.data());
+        if (auto r = w.write_u64(INVALID_LSN); !r) return std::unexpected(r.error());
+        if (auto r = w.write_u32(next_pid); !r) return std::unexpected(r.error());
+        if (auto r = w.write_u16(static_cast<uint16_t>(chunk_len)); !r) {
+            return std::unexpected(r.error());
+        }
+        if (auto r = w.write_u16(storage::PAGE_FLAG_OVERFLOW); !r) {
+            return std::unexpected(r.error());
+        }
+        std::memcpy(guard.data().data() + kOverflowHeaderSize, payload.data() + offset, chunk_len);
+        offset += chunk_len;
+
+        if (ctx.txn != nullptr && ctx.txn_manager != nullptr) {
+            auto lsn = ctx.txn_manager->log_page_write(*ctx.txn, page_ids[i], before,
+                                                       guard.const_data());
+            if (!lsn) {
+                return std::unexpected(lsn.error());
+            }
+            storage::write_page_lsn(guard.data(), *lsn);
+        }
+    }
+
+    std::array<std::byte, 8> stub{};
+    BinaryWriter sw(stub);
+    if (auto r = sw.write_u32(static_cast<uint32_t>(payload.size())); !r) {
+        return std::unexpected(r.error());
+    }
+    if (auto r = sw.write_u32(page_ids.front()); !r) {
+        return std::unexpected(r.error());
+    }
+
+    hdr.flags |= transaction::MvccHeader::FLAG_OVERFLOW;
+    return transaction::MvccManager::encode_tuple(hdr, stub);
+}
+
+// Reassembles tuple payload (inline or overflow chain) and deserializes it.
+Result<Tuple> decode_mvcc_tuple(ExecutionContext ctx, std::span<const std::byte> raw)
+{
+    const auto hdr = transaction::MvccManager::decode_header(raw);
+    const auto inline_payload = transaction::MvccManager::decode_payload(raw);
+    if ((hdr.flags & transaction::MvccHeader::FLAG_OVERFLOW) == 0U) {
+        return deserialize_tuple(inline_payload);
+    }
+    if (inline_payload.size() < 8) {
+        return make_error(ErrorCode::CorruptPage, "Truncated overflow tuple stub");
+    }
+
+    BinaryReader sr(inline_payload);
+    auto total_len = sr.read_u32();
+    auto first_pid = sr.read_u32();
+    if (!total_len || !first_pid) {
+        return make_error(ErrorCode::CorruptPage, "Failed reading overflow tuple stub");
+    }
+
+    std::vector<std::byte> assembled;
+    assembled.reserve(*total_len);
+    PageID cur_pid = *first_pid;
+    std::unordered_set<PageID> visited;
+
+    while (assembled.size() < *total_len) {
+        if (cur_pid == INVALID_PAGE_ID) {
+            return make_error(ErrorCode::CorruptPage, "Truncated tuple overflow page chain");
+        }
+        if (!visited.insert(cur_pid).second) {
+            return make_error(ErrorCode::CorruptPage, "Cycle detected in tuple overflow chain");
+        }
+        auto og = ctx.buffer_pool->fetch_page_read(cur_pid);
+        if (!og) {
+            return std::unexpected(og.error());
+        }
+        BinaryReader ordr(og->data());
+        (void)ordr.read_u64(); // LSN
+        auto next_pid = ordr.read_u32();
+        auto chunk_len = ordr.read_u16();
+        auto flags = ordr.read_u16();
+        if (!next_pid || !chunk_len || !flags || *chunk_len > kOverflowChunkCapacity) {
+            return make_error(ErrorCode::CorruptPage, "Corrupt tuple overflow page header");
+        }
+        const std::size_t to_copy =
+            std::min<std::size_t>(*chunk_len, *total_len - assembled.size());
+        assembled.insert(assembled.end(), og->data().begin() + kOverflowHeaderSize,
+                         og->data().begin() + kOverflowHeaderSize +
+                             static_cast<std::ptrdiff_t>(to_copy));
+        cur_pid = *next_pid;
+    }
+
+    return deserialize_tuple(assembled);
+}
+
+void collect_overflow_pages(ExecutionContext ctx, std::span<const std::byte> raw,
+                            std::vector<PageID>& out)
+{
+    const auto hdr = transaction::MvccManager::decode_header(raw);
+    if ((hdr.flags & transaction::MvccHeader::FLAG_OVERFLOW) == 0U) {
+        return;
+    }
+    const auto inline_payload = transaction::MvccManager::decode_payload(raw);
+    if (inline_payload.size() < 8) {
+        return;
+    }
+    BinaryReader sr(inline_payload);
+    (void)sr.read_u32(); // total_len
+    auto first_pid = sr.read_u32();
+    if (!first_pid) {
+        return;
+    }
+    PageID cur_pid = *first_pid;
+    std::unordered_set<PageID> visited;
+    while (cur_pid != INVALID_PAGE_ID && visited.insert(cur_pid).second) {
+        out.push_back(cur_pid);
+        auto og = ctx.buffer_pool->fetch_page_read(cur_pid);
+        if (!og) {
+            break;
+        }
+        BinaryReader ordr(og->data());
+        (void)ordr.read_u64();
+        auto next_pid = ordr.read_u32();
+        if (!next_pid) {
+            break;
+        }
+        cur_pid = *next_pid;
+    }
+}
+
 [[nodiscard]] ExecutionContext make_exec_ctx(storage::BufferPool* bp, Catalog* cat,
                                              transaction::TransactionManager* tm,
                                              transaction::Transaction* txn)
@@ -37,6 +200,7 @@ namespace {
 Result<RID> heap_insert_tuple(ExecutionContext ctx, TableInfo* table,
                               std::span<const std::byte> tuple_bytes)
 {
+    std::lock_guard<std::mutex> heap_lk(*table->heap_mutex);
     auto allocate_and_link_page = [&]() -> Result<PageID> {
         PageID new_pid = INVALID_PAGE_ID;
         {
@@ -77,12 +241,12 @@ Result<RID> heap_insert_tuple(ExecutionContext ctx, TableInfo* table,
                 }
                 prev_sp.set_lsn(*lsn);
             }
-        } else {
-            table->first_heap_page_id = new_pid;
         }
 
-        table->last_heap_page_id = new_pid;
-        if (auto res = ctx.catalog->save(ctx.txn); !res) {
+        const PageID new_first =
+            (table->first_heap_page_id != INVALID_PAGE_ID) ? table->first_heap_page_id : new_pid;
+        if (auto res = ctx.catalog->update_table_heap_pages(*table, new_first, new_pid, ctx.txn);
+            !res) {
             return std::unexpected(res.error());
         }
         return new_pid;
@@ -149,12 +313,14 @@ Result<RID> heap_insert_tuple(ExecutionContext ctx, TableInfo* table,
 index::BPlusTree open_index_tree(ExecutionContext ctx, TableInfo* table, std::size_t idx_pos)
 {
     const IndexInfo& info = table->indexes[idx_pos];
+    const PageID root_pid =
+        (ctx.catalog != nullptr) ? ctx.catalog->get_index_root_page(table->name, idx_pos)
+                                 : info.root_page_id;
     auto on_root = [ctx, table, idx_pos](PageID new_root) -> Result<void> {
-        table->indexes[idx_pos].root_page_id = new_root;
-        return ctx.catalog->save(ctx.txn);
+        return ctx.catalog->update_index_root(*table, idx_pos, new_root, ctx.txn);
     };
-    return index::BPlusTree(ctx.buffer_pool, info.root_page_id, info.key_type, info.is_unique,
-                            ctx.txn_manager, std::move(on_root));
+    return index::BPlusTree(ctx.buffer_pool, root_pid, info.key_type, info.is_unique,
+                            ctx.txn_manager, std::move(on_root), 0, info.tree_latch);
 }
 
 Result<std::optional<RID>> resolve_forwarded_rid(ExecutionContext ctx, RID rid)
@@ -688,7 +854,9 @@ SeqScanExecutor::SeqScanExecutor(ExecutionContext ctx, std::shared_ptr<const Tab
 
 Result<void> SeqScanExecutor::init()
 {
-    current_page_id_ = table_->first_heap_page_id;
+    current_page_id_ = (ctx_.catalog != nullptr)
+                           ? ctx_.catalog->get_table_first_heap_page(table_->name)
+                           : table_->first_heap_page_id;
     current_slot_ = 0;
     last_rid_ = RID{};
     if (ctx_.txn_manager != nullptr && ctx_.txn != nullptr) {
@@ -746,8 +914,7 @@ Result<std::optional<Tuple>> SeqScanExecutor::next()
                 ctx_.txn->isolation_level == transaction::IsolationLevel::SERIALIZABLE) {
                 ctx_.txn_manager->mvcc_manager().record_siread_tuple(ctx_.txn->txn_id, rid);
             }
-            auto payload = transaction::MvccManager::decode_payload(*raw);
-            auto tuple = deserialize_tuple(payload);
+            auto tuple = decode_mvcc_tuple(ctx_, *raw);
             if (!tuple) {
                 return std::unexpected(tuple.error());
             }
@@ -783,9 +950,19 @@ IndexScanExecutor::IndexScanExecutor(ExecutionContext ctx, std::shared_ptr<const
 
 Result<void> IndexScanExecutor::init()
 {
-    tree_ = std::make_unique<index::BPlusTree>(ctx_.buffer_pool, index_info_.root_page_id,
+    PageID root_pid = index_info_.root_page_id;
+    if (ctx_.catalog != nullptr) {
+        for (std::size_t i = 0; i < table_->indexes.size(); ++i) {
+            if (table_->indexes[i].name == index_info_.name) {
+                root_pid = ctx_.catalog->get_index_root_page(table_->name, i);
+                break;
+            }
+        }
+    }
+    tree_ = std::make_unique<index::BPlusTree>(ctx_.buffer_pool, root_pid,
                                                index_info_.key_type, index_info_.is_unique,
-                                               ctx_.txn_manager);
+                                               ctx_.txn_manager, index::BPlusTree::RootChangeCallback{},
+                                               0, index_info_.tree_latch);
     iter_ = tree_->range_scan(low_, high_, low_inclusive_, high_inclusive_);
     last_rid_ = RID{};
     if (ctx_.txn_manager != nullptr && ctx_.txn != nullptr) {
@@ -844,8 +1021,7 @@ Result<std::optional<Tuple>> IndexScanExecutor::next()
                     ctx_.txn_manager->mvcc_manager().record_siread_tuple(ctx_.txn->txn_id,
                                                                          head_rid);
                 }
-                auto payload = transaction::MvccManager::decode_payload(*raw);
-                auto tuple = deserialize_tuple(payload);
+                auto tuple = decode_mvcc_tuple(ctx_, *raw);
                 if (!tuple) {
                     return std::unexpected(tuple.error());
                 }
@@ -1144,9 +1320,12 @@ Result<std::optional<Tuple>> InsertExecutor::next()
         }
         const transaction::MvccHeader hdr{writer_tid, INVALID_TXN_ID, RID{},
                                           transaction::MvccHeader::FLAG_NONE};
-        const auto mvcc_bytes = transaction::MvccManager::encode_tuple(hdr, *encoded);
+        auto mvcc_bytes = encode_mvcc_tuple(ctx_, hdr, *encoded);
+        if (!mvcc_bytes) {
+            return std::unexpected(mvcc_bytes.error());
+        }
 
-        auto rid = heap_insert_tuple(ctx_, table_.get(), mvcc_bytes);
+        auto rid = heap_insert_tuple(ctx_, table_.get(), *mvcc_bytes);
         if (!rid) {
             return std::unexpected(rid.error());
         }
@@ -1294,6 +1473,24 @@ Result<std::optional<Tuple>> UpdateExecutor::next()
                 !lk) {
                 return std::unexpected(lk.error());
             }
+            // Re-read the tuple after acquiring X lock in case another READ COMMITTED
+            // transaction committed while we waited.
+            {
+                auto rg = ctx_.buffer_pool->fetch_page_read(old_rid.page_id);
+                if (!rg) {
+                    return std::unexpected(rg.error());
+                }
+                storage::ConstSlottedPage sp(rg->data());
+                if (sp.is_slot_deleted(old_rid.slot_id) || sp.is_slot_forwarded(old_rid.slot_id)) {
+                    continue;
+                }
+                auto raw = sp.get_tuple(old_rid.slot_id);
+                if (!raw) {
+                    return std::unexpected(raw.error());
+                }
+                current_hdr = transaction::MvccManager::decode_header(*raw);
+                old_raw_bytes.assign(raw->begin(), raw->end());
+            }
             if (auto ssi = ctx_.txn_manager->mvcc_manager().on_tuple_write(
                     writer_tid, ctx_.snapshot, table_oid(table_.get()), old_rid, false);
                 !ssi) {
@@ -1306,9 +1503,11 @@ Result<std::optional<Tuple>> UpdateExecutor::next()
         if (ctx_.txn != nullptr && current_hdr.xmin != writer_tid) {
             transaction::MvccHeader old_ver_hdr = current_hdr;
             old_ver_hdr.xmax = writer_tid;
-            auto old_ver_bytes =
-                transaction::MvccManager::encode_tuple(old_ver_hdr, *old_bytes_res);
-            auto undo_rid = heap_insert_tuple(ctx_, table_.get(), old_ver_bytes);
+            auto old_ver_bytes = encode_mvcc_tuple(ctx_, old_ver_hdr, *old_bytes_res);
+            if (!old_ver_bytes) {
+                return std::unexpected(old_ver_bytes.error());
+            }
+            auto undo_rid = heap_insert_tuple(ctx_, table_.get(), *old_ver_bytes);
             if (!undo_rid) {
                 return std::unexpected(undo_rid.error());
             }
@@ -1316,8 +1515,11 @@ Result<std::optional<Tuple>> UpdateExecutor::next()
         }
 
         const transaction::MvccHeader new_hdr{writer_tid, INVALID_TXN_ID, prev_ver_rid, 0};
-        const auto new_mvcc_bytes =
-            transaction::MvccManager::encode_tuple(new_hdr, *new_bytes_res);
+        auto new_mvcc_bytes_res = encode_mvcc_tuple(ctx_, new_hdr, *new_bytes_res);
+        if (!new_mvcc_bytes_res) {
+            return std::unexpected(new_mvcc_bytes_res.error());
+        }
+        const auto& new_mvcc_bytes = *new_mvcc_bytes_res;
 
         RID new_rid = old_rid;
         bool updated_in_place = false;
@@ -1484,6 +1686,24 @@ Result<std::optional<Tuple>> DeleteExecutor::next()
                 !lk) {
                 return std::unexpected(lk.error());
             }
+            // Re-read the tuple after acquiring X lock in case another READ COMMITTED
+            // transaction committed while we waited.
+            {
+                auto rg = ctx_.buffer_pool->fetch_page_read(rid.page_id);
+                if (!rg) {
+                    return std::unexpected(rg.error());
+                }
+                storage::ConstSlottedPage sp(rg->data());
+                if (sp.is_slot_deleted(rid.slot_id) || sp.is_slot_forwarded(rid.slot_id)) {
+                    continue;
+                }
+                auto raw = sp.get_tuple(rid.slot_id);
+                if (!raw) {
+                    return std::unexpected(raw.error());
+                }
+                current_hdr = transaction::MvccManager::decode_header(*raw);
+                old_raw_bytes.assign(raw->begin(), raw->end());
+            }
             if (auto ssi = ctx_.txn_manager->mvcc_manager().on_tuple_write(
                     writer_tid, ctx_.snapshot, table_oid(table_.get()), rid, false);
                 !ssi) {
@@ -1524,10 +1744,19 @@ Result<std::optional<Tuple>> DeleteExecutor::next()
         }
         storage::SlottedPage sp(guard->data());
         if (ctx_.txn != nullptr && ctx_.txn_manager != nullptr) {
-            // Mark xmax = writer_tid for MVCC visibility; VACUUM will reclaim later.
+            // Mark xmax = writer_tid in-place on the existing tuple bytes (preserving
+            // any overflow stub without re-allocating overflow pages).
             current_hdr.xmax = writer_tid;
-            auto deleted_mvcc =
-                transaction::MvccManager::encode_tuple(current_hdr, *old_bytes);
+            std::vector<std::byte> deleted_mvcc = old_raw_bytes;
+            if (transaction::MvccManager::has_mvcc_header(deleted_mvcc)) {
+                transaction::MvccManager::write_header_in_place(deleted_mvcc, current_hdr);
+            } else {
+                auto encoded_del = encode_mvcc_tuple(ctx_, current_hdr, *old_bytes);
+                if (!encoded_del) {
+                    return std::unexpected(encoded_del.error());
+                }
+                deleted_mvcc = std::move(*encoded_del);
+            }
             if (auto upd = sp.update_tuple(rid.slot_id, deleted_mvcc); !upd) {
                 return std::unexpected(upd.error());
             }
@@ -1752,7 +1981,8 @@ Result<QueryResult> QueryEngine::exec_create_table(const CreateTableStmt& stmt,
 Result<QueryResult> QueryEngine::exec_drop_table(const DropTableStmt& stmt,
                                                  transaction::Transaction* txn)
 {
-    if (catalog_->get_table(stmt.table_name) == nullptr) {
+    auto table = catalog_->get_table(stmt.table_name);
+    if (table == nullptr) {
         if (stmt.if_exists) {
             QueryResult res{};
             res.message = "Table '" + stmt.table_name + "' does not exist";
@@ -1762,8 +1992,48 @@ Result<QueryResult> QueryEngine::exec_drop_table(const DropTableStmt& stmt,
                           "Table does not exist: " + stmt.table_name);
     }
 
+    // Collect all heap, overflow, and B+ Tree index pages for space reclamation.
+    std::vector<PageID> pages_to_reclaim;
+    ExecutionContext ctx = make_exec_ctx(buffer_pool_, catalog_, txn_manager_, txn);
+    PageID heap_pid = table->first_heap_page_id;
+    std::unordered_set<PageID> visited_heap;
+    while (heap_pid != INVALID_PAGE_ID && visited_heap.insert(heap_pid).second) {
+        pages_to_reclaim.push_back(heap_pid);
+        auto hg = buffer_pool_->fetch_page_read(heap_pid);
+        if (!hg) {
+            break;
+        }
+        storage::ConstSlottedPage sp(hg->data());
+        const uint16_t slots = sp.slot_count();
+        for (SlotID sid = 0; sid < slots; ++sid) {
+            if (sp.is_slot_deleted(sid) || sp.is_slot_forwarded(sid)) {
+                continue;
+            }
+            if (auto raw = sp.get_tuple(sid); raw.has_value()) {
+                collect_overflow_pages(ctx, *raw, pages_to_reclaim);
+            }
+        }
+        heap_pid = sp.next_page_id();
+    }
+    for (std::size_t idx_pos = 0; idx_pos < table->indexes.size(); ++idx_pos) {
+        auto tree = open_index_tree(ctx, table.get(), idx_pos);
+        if (auto idx_pages = tree.collect_all_pages(); idx_pages.has_value()) {
+            pages_to_reclaim.insert(pages_to_reclaim.end(), idx_pages->begin(), idx_pages->end());
+        }
+    }
+
     if (auto res = catalog_->drop_table(stmt.table_name, txn); !res) {
         return std::unexpected(res.error());
+    }
+
+    if (!pages_to_reclaim.empty()) {
+        if (txn != nullptr) {
+            txn->pending_free_pages.insert(txn->pending_free_pages.end(),
+                                           pages_to_reclaim.begin(), pages_to_reclaim.end());
+        } else {
+            buffer_pool_->reclaim_pages(pages_to_reclaim);
+            (void)catalog_->save(nullptr);
+        }
     }
 
     QueryResult res{};
@@ -1990,6 +2260,23 @@ Result<QueryResult> QueryEngine::exec_vacuum(const VacuumStmt& stmt)
             ? txn_manager_->mvcc_manager().oldest_active_xmin(txn_manager_->next_txn_id())
             : 1;
 
+    transaction::Transaction* vac_txn = nullptr;
+    if (txn_manager_ != nullptr) {
+        auto t = txn_manager_->begin(transaction::IsolationLevel::READ_COMMITTED);
+        if (!t) {
+            return std::unexpected(t.error());
+        }
+        vac_txn = *t;
+    }
+
+    auto abort_vac_if_needed = [&]() {
+        if (vac_txn != nullptr && txn_manager_ != nullptr) {
+            (void)txn_manager_->abort(*vac_txn);
+            vac_txn = nullptr;
+        }
+    };
+
+    ExecutionContext vac_ctx{buffer_pool_, catalog_, txn_manager_, vac_txn, {}};
     uint64_t reclaimed = 0;
     for (const auto& tname : target_tables) {
         auto table = catalog_->get_table(tname);
@@ -2001,7 +2288,12 @@ Result<QueryResult> QueryEngine::exec_vacuum(const VacuumStmt& stmt)
         while (pid != INVALID_PAGE_ID) {
             auto guard = buffer_pool_->fetch_page_write(pid);
             if (!guard) {
+                abort_vac_if_needed();
                 return std::unexpected(guard.error());
+            }
+            std::array<std::byte, PAGE_SIZE> before_image{};
+            if (vac_txn != nullptr) {
+                std::memcpy(before_image.data(), guard->const_data().data(), PAGE_SIZE);
             }
             storage::SlottedPage sp(guard->data());
             const uint16_t count = sp.slot_count();
@@ -2018,17 +2310,16 @@ Result<QueryResult> QueryEngine::exec_vacuum(const VacuumStmt& stmt)
                 const auto hdr = transaction::MvccManager::decode_header(*raw);
                 if (txn_manager_ != nullptr &&
                     txn_manager_->mvcc_manager().is_dead(hdr, oldest_active)) {
+                    if (vac_txn != nullptr) {
+                        collect_overflow_pages(vac_ctx, *raw, vac_txn->pending_free_pages);
+                    }
                     // Best-effort index cleanup for any dead version.
-                    auto payload = transaction::MvccManager::decode_payload(*raw);
-                    if (auto tup = deserialize_tuple(payload); tup.has_value()) {
+                    if (auto tup = decode_mvcc_tuple(vac_ctx, *raw); tup.has_value()) {
                         for (std::size_t idx_pos = 0; idx_pos < table->indexes.size(); ++idx_pos) {
                             const uint32_t col_idx = table->indexes[idx_pos].column_index;
                             if (col_idx < tup->size() && !is_null((*tup)[col_idx])) {
-                                auto tree = open_index_tree(
-                                    ExecutionContext{buffer_pool_, catalog_, txn_manager_, nullptr,
-                                                     {}},
-                                    table.get(), idx_pos);
-                                (void)tree.remove((*tup)[col_idx], RID{pid, sid}, nullptr);
+                                auto tree = open_index_tree(vac_ctx, table.get(), idx_pos);
+                                (void)tree.remove((*tup)[col_idx], RID{pid, sid}, vac_txn);
                             }
                         }
                     }
@@ -2040,9 +2331,25 @@ Result<QueryResult> QueryEngine::exec_vacuum(const VacuumStmt& stmt)
             }
             if (modified_page) {
                 (void)sp.compact();
+                if (vac_txn != nullptr && txn_manager_ != nullptr) {
+                    auto lsn = txn_manager_->log_page_write(*vac_txn, pid, before_image,
+                                                            guard->const_data());
+                    if (!lsn) {
+                        abort_vac_if_needed();
+                        return std::unexpected(lsn.error());
+                    }
+                    sp.set_lsn(*lsn);
+                }
             }
             pid = sp.next_page_id();
         }
+    }
+
+    if (vac_txn != nullptr && txn_manager_ != nullptr) {
+        if (auto c = txn_manager_->commit(*vac_txn); !c) {
+            return std::unexpected(c.error());
+        }
+        vac_txn = nullptr;
     }
 
     if (txn_manager_ != nullptr) {

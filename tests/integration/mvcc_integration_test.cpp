@@ -371,3 +371,153 @@ TEST(MvccIntegration, BeginExplicitReadCommittedOverridesSerializableSession)
     std::filesystem::remove(path);
     std::filesystem::remove(std::filesystem::path(path.string() + ".wal"));
 }
+
+
+TEST(MvccIntegration, ParallelMultiSessionReadWriteWorkload)
+{
+    const auto path = temp_db_path("parallel_sessions");
+    auto db_res = Database::open(path, Config{128, false});
+    ASSERT_TRUE(db_res.has_value());
+    auto& db = **db_res;
+
+    ASSERT_TRUE(db.execute("CREATE TABLE metrics (id INT PRIMARY KEY, v INT NOT NULL);").has_value());
+    ASSERT_TRUE(db.execute("CREATE INDEX idx_metrics_v ON metrics (v);").has_value());
+
+    std::atomic<int> errors{0};
+    std::vector<std::thread> workers;
+
+    // 4 concurrent writer sessions inserting disjoint ID ranges.
+    for (int w = 0; w < 4; ++w) {
+        workers.emplace_back([&, w]() {
+            auto sess = db.create_session();
+            const int base = w * 40 + 1;
+            for (int i = 0; i < 40; ++i) {
+                const int id = base + i;
+                auto res = sess->execute("INSERT INTO metrics VALUES (" + std::to_string(id) +
+                                         ", " + std::to_string(id * 3) + ");");
+                if (!res.has_value()) {
+                    ++errors;
+                    return;
+                }
+            }
+        });
+    }
+
+    // 4 concurrent reader sessions running indexed + sequential reads simultaneously.
+    for (int r = 0; r < 4; ++r) {
+        workers.emplace_back([&, r]() {
+            auto sess = db.create_session();
+            for (int i = 0; i < 50; ++i) {
+                auto q1 = sess->execute("SELECT id, v FROM metrics WHERE id = " +
+                                        std::to_string(((i + r) % 40) + 1) + ";");
+                auto q2 = sess->execute("SELECT id FROM metrics WHERE v >= 0;");
+                if (!q1.has_value() || !q2.has_value()) {
+                    ++errors;
+                    return;
+                }
+            }
+        });
+    }
+
+    for (auto& t : workers) {
+        t.join();
+    }
+    EXPECT_EQ(errors.load(), 0);
+
+    auto total = db.execute("SELECT id FROM metrics;");
+    ASSERT_TRUE(total.has_value());
+    EXPECT_EQ(total->rows.size(), 160U);
+
+    db_res->reset();
+    std::filesystem::remove(path);
+    std::filesystem::remove(std::filesystem::path(path.string() + ".wal"));
+}
+
+TEST(MvccIntegration, ReadCommittedLockWaitUnblocksOnCommit)
+{
+    const auto path = temp_db_path("rc_lock_wait");
+    auto db_res = Database::open(path, Config{64, false});
+    ASSERT_TRUE(db_res.has_value());
+    auto& db = **db_res;
+
+    ASSERT_TRUE(db.execute("CREATE TABLE counters (id INT PRIMARY KEY, n INT);").has_value());
+    ASSERT_TRUE(db.execute("INSERT INTO counters VALUES (1, 10);").has_value());
+
+    auto s1 = db.create_session();
+    auto s2 = db.create_session();
+
+    ASSERT_TRUE(s1->execute("BEGIN ISOLATION LEVEL READ COMMITTED;").has_value());
+    ASSERT_TRUE(s1->execute("UPDATE counters SET n = 100 WHERE id = 1;").has_value());
+
+    std::atomic<bool> s2_started{false};
+    std::atomic<bool> s2_ok{false};
+    std::thread t2([&]() {
+        s2_started.store(true, std::memory_order_release);
+        if (!s2->execute("BEGIN ISOLATION LEVEL READ COMMITTED;").has_value()) {
+            return;
+        }
+        if (!s2->execute("UPDATE counters SET n = 200 WHERE id = 1;").has_value()) {
+            return;
+        }
+        if (!s2->execute("COMMIT;").has_value()) {
+            return;
+        }
+        s2_ok.store(true, std::memory_order_release);
+    });
+
+    while (!s2_started.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+    }
+    // Give s2 time to block inside LockManager::lock() on tuple (id=1).
+    std::this_thread::sleep_for(std::chrono::milliseconds(40));
+
+    // s1 must NOT be blocked by s2's lock wait; COMMIT releases X lock and unblocks s2.
+    ASSERT_TRUE(s1->execute("COMMIT;").has_value());
+    t2.join();
+    EXPECT_TRUE(s2_ok.load(std::memory_order_acquire));
+
+    auto res = db.execute("SELECT n FROM counters WHERE id = 1;");
+    ASSERT_TRUE(res.has_value());
+    ASSERT_EQ(res->rows.size(), 1U);
+    EXPECT_EQ(std::get<int64_t>(res->rows[0][0]), 200);
+
+    db_res->reset();
+    std::filesystem::remove(path);
+    std::filesystem::remove(std::filesystem::path(path.string() + ".wal"));
+}
+
+TEST(MvccIntegration, SharedReadOnlyOpenAllowsConcurrentReadersAndRejectsWrites)
+{
+    const auto path = temp_db_path("shared_readonly");
+    {
+        auto rw = Database::open(path, Config{32, true, false});
+        ASSERT_TRUE(rw.has_value()) << rw.error().message;
+        ASSERT_TRUE((*rw)->execute("CREATE TABLE docs (id INT PRIMARY KEY, body VARCHAR);").has_value());
+        ASSERT_TRUE((*rw)->execute("INSERT INTO docs VALUES (1, 'hello'), (2, 'world');").has_value());
+    }
+
+    // Two concurrent read-only handles on the same .db file must both succeed.
+    auto ro1 = Database::open(path, Config{32, true, true});
+    ASSERT_TRUE(ro1.has_value()) << ro1.error().message;
+    auto ro2 = Database::open(path, Config{32, true, true});
+    ASSERT_TRUE(ro2.has_value()) << ro2.error().message;
+
+    auto q1 = (*ro1)->execute("SELECT id, body FROM docs ORDER BY id ASC;");
+    ASSERT_TRUE(q1.has_value()) << q1.error().message;
+    ASSERT_EQ(q1->rows.size(), 2U);
+
+    auto q2 = (*ro2)->execute("SELECT body FROM docs WHERE id = 2;");
+    ASSERT_TRUE(q2.has_value()) << q2.error().message;
+    ASSERT_EQ(q2->rows.size(), 1U);
+    EXPECT_EQ(std::get<std::string>(q2->rows[0][0]), "world");
+
+    // Writes must be rejected on read-only handles.
+    auto w = (*ro1)->execute("INSERT INTO docs VALUES (3, 'nope');");
+    ASSERT_FALSE(w.has_value());
+    EXPECT_EQ(w.error().code, ErrorCode::PermissionDenied);
+
+    ro1->reset();
+    ro2->reset();
+    std::filesystem::remove(path);
+    std::filesystem::remove(std::filesystem::path(path.string() + ".wal"));
+}

@@ -7,6 +7,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <shared_mutex>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -46,10 +47,16 @@ public:
     [[nodiscard]] Result<std::string> explain(std::string_view sql) const;
     [[nodiscard]] Result<void> checkpoint();
     [[nodiscard]] const AuthPrincipal& principal() const noexcept { return principal_; }
+    [[nodiscard]] AuthPrincipal principal_copy() const
+    {
+        std::lock_guard<std::mutex> lock(session_mutex_);
+        return principal_;
+    }
     void set_principal(AuthPrincipal principal);
     [[nodiscard]] bool in_transaction() const noexcept;
     [[nodiscard]] transaction::IsolationLevel isolation_level() const noexcept
     {
+        std::lock_guard<std::mutex> lock(session_mutex_);
         return isolation_level_;
     }
 
@@ -61,6 +68,7 @@ private:
 
     Database* db_{nullptr};
     std::shared_ptr<std::atomic<bool>> db_alive_;
+    mutable std::mutex session_mutex_;
     transaction::Transaction* active_txn_{nullptr};
     transaction::IsolationLevel isolation_level_{transaction::IsolationLevel::READ_COMMITTED};
     AuthPrincipal principal_{};
@@ -150,10 +158,9 @@ private:
 
     std::shared_ptr<std::atomic<bool>> alive_{std::make_shared<std::atomic<bool>>(true)};
     Session default_session_{this, alive_};
-    transaction::Transaction* active_txn_{nullptr};
     RecoveryStats last_recovery_{};
     bool crashed_{false};
-    mutable std::mutex mutex_;
+    mutable std::shared_mutex schema_latch_;
 };
 
 } // namespace tinydb

@@ -3,6 +3,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <span>
@@ -51,6 +52,7 @@ struct Transaction {
     LSN last_lsn{INVALID_LSN};
     std::vector<UndoEntry> write_set;
     std::vector<Savepoint> savepoints;
+    std::vector<PageID> pending_free_pages;
     std::string prepared_gid;
     bool touched_catalog{false};
 };
@@ -65,8 +67,12 @@ struct RecoveryStats {
 
 class TransactionManager {
 public:
+    using FreePagesCallback = std::function<void(std::span<const PageID>)>;
+
     TransactionManager(storage::BufferPool* buffer_pool, WALManager* wal_manager);
     ~TransactionManager() = default;
+
+    void set_free_pages_callback(FreePagesCallback cb) { on_free_pages_ = std::move(cb); }
 
     TransactionManager(const TransactionManager&) = delete;
     TransactionManager& operator=(const TransactionManager&) = delete;
@@ -112,6 +118,10 @@ public:
     [[nodiscard]] Result<LSN> log_page_write(Transaction& txn, PageID page_id,
                                              std::span<const std::byte, PAGE_SIZE> before_image,
                                              std::span<const std::byte, PAGE_SIZE> after_image);
+    [[nodiscard]] Result<LSN> log_btree_insert(Transaction& txn, PageID page_id,
+                                               std::span<const std::byte> entry_bytes);
+    [[nodiscard]] Result<LSN> log_btree_delete(Transaction& txn, PageID page_id,
+                                               std::span<const std::byte> entry_bytes);
 
     [[nodiscard]] Result<void> checkpoint();
     [[nodiscard]] Result<RecoveryStats> recover();
@@ -131,6 +141,7 @@ private:
     WALManager* wal_manager_;
     LockManager lock_manager_;
     MvccManager mvcc_manager_;
+    FreePagesCallback on_free_pages_;
 
     mutable std::mutex mutex_;
     std::atomic<TxnID> next_txn_id_{1};

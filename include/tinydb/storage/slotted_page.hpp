@@ -13,6 +13,8 @@ namespace tinydb::storage {
 
 // Page flags stored in SlottedPage header.
 inline constexpr uint16_t PAGE_FLAG_HEAP = 0x0001;
+inline constexpr uint16_t PAGE_FLAG_CHECKSUM = 0x0002;
+inline constexpr uint16_t PAGE_FLAG_OVERFLOW = 0x0004;
 
 // 4096-byte slotted page view:
 //   [0..27]    Header: lsn(8), page_id(4), next_page_id(4), prev_page_id(4),
@@ -125,5 +127,12 @@ private:
 // Universal page LSN helpers (every page type places its 8-byte LSN at offset 0).
 [[nodiscard]] LSN read_page_lsn(std::span<const std::byte, PAGE_SIZE> page_bytes) noexcept;
 void write_page_lsn(std::span<std::byte, PAGE_SIZE> page_bytes, LSN lsn) noexcept;
+
+// Backward-compatible 16-bit folded IEEE CRC32 checksum helpers (0 = legacy unchecksummed v1 page).
+[[nodiscard]] uint16_t compute_page_checksum16(std::span<const std::byte, PAGE_SIZE> page_bytes,
+                                               std::size_t checksum_offset) noexcept;
+void update_heap_page_checksum(std::span<std::byte, PAGE_SIZE> page_bytes) noexcept;
+[[nodiscard]] bool verify_heap_page_checksum(
+    std::span<const std::byte, PAGE_SIZE> page_bytes) noexcept;
 
 } // namespace tinydb::storage

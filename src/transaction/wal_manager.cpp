@@ -67,21 +67,26 @@ Result<LSN> WALManager::append_record(LogRecord& record)
 
 Result<void> WALManager::flush_locked()
 {
-    if (log_buffer_.empty()) {
-        return {};
+    std::vector<std::byte> batch;
+    LSN batch_max_lsn = INVALID_LSN;
+    {
+        std::lock_guard buf_lock(mutex_);
+        if (log_buffer_.empty()) {
+            return {};
+        }
+        batch.swap(log_buffer_);
+        batch_max_lsn = buffered_max_lsn_;
     }
-    if (auto res = disk_manager_->append_wal(log_buffer_); !res) {
+
+    if (auto res = disk_manager_->append_wal(batch); !res) {
         return std::unexpected(res.error());
     }
-    // Clear log_buffer_ immediately after append_wal succeeds so a subsequent
-    // sync_wal() failure cannot cause duplicate WAL records on retry.
-    log_buffer_.clear();
     if (sync_on_flush_) {
         if (auto res = disk_manager_->sync_wal(); !res) {
             return res;
         }
     }
-    flushed_lsn_.store(buffered_max_lsn_, std::memory_order_release);
+    flushed_lsn_.store(batch_max_lsn, std::memory_order_release);
     return {};
 }
 
@@ -91,7 +96,9 @@ Result<void> WALManager::flush_to(LSN target_lsn)
         flushed_lsn_.load(std::memory_order_acquire) >= target_lsn) {
         return {};
     }
-    std::lock_guard lock(mutex_);
+    // Group commit: serialize disk flush on flush_mutex_ while allowing concurrent
+    // transactions to keep appending to log_buffer_ under mutex_.
+    std::lock_guard flush_lock(flush_mutex_);
     if (flushed_lsn_.load(std::memory_order_acquire) >= target_lsn) {
         return {};
     }
@@ -100,7 +107,7 @@ Result<void> WALManager::flush_to(LSN target_lsn)
 
 Result<void> WALManager::flush_all()
 {
-    std::lock_guard lock(mutex_);
+    std::lock_guard flush_lock(flush_mutex_);
     return flush_locked();
 }
 
@@ -187,7 +194,7 @@ Result<std::vector<LogRecord>> WALManager::read_all_records() const
 
 Result<void> WALManager::truncate()
 {
-    std::lock_guard lock(mutex_);
+    std::scoped_lock lock(flush_mutex_, mutex_);
     log_buffer_.clear();
     return disk_manager_->truncate_wal(0);
 }

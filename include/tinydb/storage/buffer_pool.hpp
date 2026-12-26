@@ -111,6 +111,11 @@ public:
     [[nodiscard]] Result<void> flush_page(PageID page_id);
     [[nodiscard]] Result<void> flush_all();
 
+    void reclaim_pages(std::span<const PageID> pages);
+    [[nodiscard]] std::vector<PageID> snapshot_reusable_pages() const;
+    void set_reusable_pages(std::vector<PageID> pages);
+    [[nodiscard]] std::size_t reusable_page_count() const noexcept;
+
     [[nodiscard]] std::size_t pool_size() const noexcept { return frames_.size(); }
     [[nodiscard]] std::size_t pinned_count() const noexcept;
     [[nodiscard]] uint32_t pin_count(PageID page_id) const noexcept;
@@ -158,6 +163,7 @@ private:
     std::vector<Frame> frames_;
     std::unordered_map<PageID, FrameID> page_table_;
     std::vector<FrameID> free_list_;
+    std::vector<PageID> reusable_pages_;
     std::size_t clock_hand_{0};
     ARCReplacer arc_replacer_;
 

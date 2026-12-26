@@ -1,5 +1,6 @@
 #include "tinydb/storage/buffer_pool.hpp"
 
+#include <algorithm>
 #include <cstring>
 #include <utility>
 
@@ -127,6 +128,10 @@ Result<void> BufferPool::flush_frame_unlocked(Frame& frame)
         if (auto res = log_flusher_->flush_to(page_lsn); !res) {
             return res;
         }
+    }
+
+    if (frame.page_id != CATALOG_PAGE_ID) {
+        update_heap_page_checksum(frame.data);
     }
 
     if (auto res = disk_manager_->write_page(frame.page_id, frame.data); !res) {
@@ -290,6 +295,10 @@ Result<FrameID> BufferPool::fetch_frame(PageID page_id)
 
         lock.unlock();
         auto read_res = disk_manager_->read_page(page_id, frame.data);
+        if (read_res && page_id != CATALOG_PAGE_ID && !verify_heap_page_checksum(frame.data)) {
+            read_res = make_error(ErrorCode::CorruptPage,
+                                  "Heap page checksum mismatch on page " + std::to_string(page_id));
+        }
         lock.lock();
 
         if (!read_res) {
@@ -370,14 +379,30 @@ Result<WritePageGuard> BufferPool::new_page(PageID& out_page_id)
         return std::unexpected(victim.error());
     }
 
-    auto alloc = disk_manager_->allocate_page();
-    if (!alloc) {
-        free_list_.push_back(*victim);
-        return std::unexpected(alloc.error());
+    PageID pid = INVALID_PAGE_ID;
+    while (!reusable_pages_.empty()) {
+        const PageID cand = reusable_pages_.back();
+        reusable_pages_.pop_back();
+        if (cand == CATALOG_PAGE_ID || cand == INVALID_PAGE_ID) {
+            continue;
+        }
+        if (page_table_.find(cand) != page_table_.end()) {
+            continue;
+        }
+        pid = cand;
+        break;
+    }
+
+    if (pid == INVALID_PAGE_ID) {
+        auto alloc = disk_manager_->allocate_page();
+        if (!alloc) {
+            free_list_.push_back(*victim);
+            return std::unexpected(alloc.error());
+        }
+        pid = *alloc;
     }
 
     const FrameID fid = *victim;
-    const PageID pid = *alloc;
     Frame& frame = frames_[fid];
     std::memset(frame.data.data(), 0, PAGE_SIZE);
     frame.page_id = pid;
@@ -485,6 +510,56 @@ uint32_t BufferPool::pin_count(PageID page_id) const noexcept
         return 0;
     }
     return frames_[it->second].pin_count.load(std::memory_order_acquire);
+}
+
+void BufferPool::reclaim_pages(std::span<const PageID> pages)
+{
+    std::lock_guard lock(mutex_);
+    for (PageID pid : pages) {
+        if (pid == CATALOG_PAGE_ID || pid == INVALID_PAGE_ID) {
+            continue;
+        }
+        if (auto it = page_table_.find(pid); it != page_table_.end()) {
+            const FrameID fid = it->second;
+            Frame& frame = frames_[fid];
+            if (frame.state == FrameState::READY &&
+                frame.pin_count.load(std::memory_order_acquire) == 0) {
+                page_table_.erase(it);
+                if (policy_ == ReplacementPolicy::ARC) {
+                    arc_replacer_.remove(fid);
+                }
+                frame.page_id = INVALID_PAGE_ID;
+                frame.is_dirty.store(false, std::memory_order_release);
+                frame.state = FrameState::FREE;
+                free_list_.push_back(fid);
+            } else {
+                // Skip pages still pinned/in-flight; they won't be reused prematurely.
+                continue;
+            }
+        }
+        if (std::find(reusable_pages_.begin(), reusable_pages_.end(), pid) ==
+            reusable_pages_.end()) {
+            reusable_pages_.push_back(pid);
+        }
+    }
+}
+
+std::vector<PageID> BufferPool::snapshot_reusable_pages() const
+{
+    std::lock_guard lock(mutex_);
+    return reusable_pages_;
+}
+
+void BufferPool::set_reusable_pages(std::vector<PageID> pages)
+{
+    std::lock_guard lock(mutex_);
+    reusable_pages_ = std::move(pages);
+}
+
+std::size_t BufferPool::reusable_page_count() const noexcept
+{
+    std::lock_guard lock(mutex_);
+    return reusable_pages_.size();
 }
 
 void BufferPool::unpin_frame_locked(FrameID frame_id) noexcept

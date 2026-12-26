@@ -27,6 +27,8 @@ enum class LogRecordType : uint8_t {
     CHECKPOINT = 8,
     FORWARD = 9,
     PREPARE = 10,
+    BTREE_INSERT = 11,
+    BTREE_DELETE = 12,
 };
 
 enum class ClrAction : uint8_t {
@@ -36,6 +38,8 @@ enum class ClrAction : uint8_t {
     UNDO_DELETE = 3,
     UNDO_PAGE_WRITE = 4,
     UNDO_FORWARD = 5,
+    UNDO_BTREE_INSERT = 6,
+    UNDO_BTREE_DELETE = 7,
 };
 
 struct LogRecord {
@@ -76,6 +80,7 @@ private:
     bool sync_on_flush_{true};
 
     mutable std::mutex mutex_;
+    mutable std::mutex flush_mutex_;
     std::vector<std::byte> log_buffer_;
     LSN buffered_max_lsn_{INVALID_LSN};
     std::atomic<LSN> next_lsn_{1};

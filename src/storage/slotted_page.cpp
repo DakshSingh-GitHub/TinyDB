@@ -5,6 +5,8 @@
 #include <cstring>
 #include <vector>
 
+#include "tinydb/common/serializer.hpp"
+
 namespace tinydb::storage {
 
 namespace {
@@ -16,6 +18,7 @@ inline constexpr std::size_t OFF_PREV_PAGE = 16;
 inline constexpr std::size_t OFF_SLOT_COUNT = 20;
 inline constexpr std::size_t OFF_FREE_SPACE_OFF = 22;
 inline constexpr std::size_t OFF_FLAGS = 24;
+inline constexpr std::size_t OFF_CHECKSUM = 26;
 
 uint16_t load_u16(std::span<const std::byte, PAGE_SIZE> buf, std::size_t off) noexcept
 {
@@ -74,6 +77,51 @@ void write_page_lsn(std::span<std::byte, PAGE_SIZE> page_bytes, LSN lsn) noexcep
     store_u64(page_bytes, OFF_LSN, lsn);
 }
 
+uint16_t compute_page_checksum16(std::span<const std::byte, PAGE_SIZE> page_bytes,
+                                 std::size_t checksum_offset) noexcept
+{
+    std::array<std::byte, PAGE_SIZE> tmp{};
+    std::memcpy(tmp.data(), page_bytes.data(), PAGE_SIZE);
+    std::memset(tmp.data(), 0, 8); // Exclude mutable LSN header bytes 0..7
+    if (checksum_offset + 2 <= PAGE_SIZE) {
+        tmp[checksum_offset] = std::byte{0};
+        tmp[checksum_offset + 1] = std::byte{0};
+    }
+    const uint32_t crc = compute_crc32(tmp);
+    const uint16_t folded = static_cast<uint16_t>((crc >> 16U) ^ (crc & 0xFFFFU));
+    return folded == 0U ? static_cast<uint16_t>(0xFFFFU) : folded;
+}
+
+void update_heap_page_checksum(std::span<std::byte, PAGE_SIZE> page_bytes) noexcept
+{
+    const uint16_t flags = load_u16(page_bytes, OFF_FLAGS);
+    if (flags != static_cast<uint16_t>(PAGE_FLAG_HEAP | PAGE_FLAG_CHECKSUM)) {
+        return;
+    }
+    const uint16_t fso = load_u16(page_bytes, OFF_FREE_SPACE_OFF);
+    if (fso < SlottedPage::HEADER_SIZE || fso > PAGE_SIZE) {
+        return;
+    }
+    store_u16(page_bytes, OFF_CHECKSUM, compute_page_checksum16(page_bytes, OFF_CHECKSUM));
+}
+
+bool verify_heap_page_checksum(std::span<const std::byte, PAGE_SIZE> page_bytes) noexcept
+{
+    const uint16_t flags = load_u16(page_bytes, OFF_FLAGS);
+    if (flags != static_cast<uint16_t>(PAGE_FLAG_HEAP | PAGE_FLAG_CHECKSUM)) {
+        return true;
+    }
+    const uint16_t fso = load_u16(page_bytes, OFF_FREE_SPACE_OFF);
+    if (fso < SlottedPage::HEADER_SIZE || fso > PAGE_SIZE) {
+        return true;
+    }
+    const uint16_t stored = load_u16(page_bytes, OFF_CHECKSUM);
+    if (stored == 0U) {
+        return true; // Legacy v1 page without checksum
+    }
+    return stored == compute_page_checksum16(page_bytes, OFF_CHECKSUM);
+}
+
 void SlottedPage::init(PageID page_id, uint16_t flags) noexcept
 {
     std::memset(data_.data(), 0, PAGE_SIZE);
@@ -83,7 +131,7 @@ void SlottedPage::init(PageID page_id, uint16_t flags) noexcept
     set_prev_page_id(INVALID_PAGE_ID);
     set_slot_count(0);
     set_free_space_offset(static_cast<uint16_t>(PAGE_SIZE));
-    set_flags(flags);
+    set_flags(static_cast<uint16_t>(flags | PAGE_FLAG_CHECKSUM));
 }
 
 LSN SlottedPage::lsn() const noexcept { return load_u64(data_, OFF_LSN); }

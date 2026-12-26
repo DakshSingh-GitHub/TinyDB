@@ -445,6 +445,79 @@ class TinyDBServerTest {
         }
     }
 
+    @Test
+    void concurrentClientsOperateOnDifferentDatabasesSimultaneously() throws Exception {
+        Path dbDefault = tempDir.resolve("default.db");
+        Path dbAlpha = tempDir.resolve("alpha.db");
+        Path dbBeta = tempDir.resolve("beta.db");
+
+        try (TinyDBServer server = TinyDBServer.open(dbDefault, ServerConfig.onPort(0))) {
+            server.start();
+            int port = server.port();
+
+            try (RawClient clientA = new RawClient("127.0.0.1", port);
+                 RawClient clientB = new RawClient("127.0.0.1", port)) {
+
+                // Client A opens alpha.db and begins an explicit transaction.
+                ProtocolMessage.DbOpenedResponse openA = assertInstanceOf(
+                        ProtocolMessage.DbOpenedResponse.class,
+                        clientA.send(new ProtocolMessage.OpenDbRequest(dbAlpha.toString(), true)));
+                assertEquals(dbAlpha.toAbsolutePath().normalize().toString(), openA.activePath());
+                assertInstanceOf(ProtocolMessage.UpdateOkResponse.class,
+                        clientA.send(new ProtocolMessage.QueryRequest(
+                                "CREATE TABLE alpha_tbl (id INT PRIMARY KEY, label VARCHAR)")));
+                assertInstanceOf(ProtocolMessage.UpdateOkResponse.class,
+                        clientA.send(new ProtocolMessage.QueryRequest("BEGIN;")));
+                assertInstanceOf(ProtocolMessage.UpdateOkResponse.class,
+                        clientA.send(new ProtocolMessage.QueryRequest(
+                                "INSERT INTO alpha_tbl VALUES (1, 'from-alpha')")));
+
+                // Client B concurrently opens beta.db — must NOT close Client A's session or roll back A's txn!
+                ProtocolMessage.DbOpenedResponse openB = assertInstanceOf(
+                        ProtocolMessage.DbOpenedResponse.class,
+                        clientB.send(new ProtocolMessage.OpenDbRequest(dbBeta.toString(), true)));
+                assertEquals(dbBeta.toAbsolutePath().normalize().toString(), openB.activePath());
+                assertTrue(server.openDatabaseCount() >= 3);
+
+                assertInstanceOf(ProtocolMessage.UpdateOkResponse.class,
+                        clientB.send(new ProtocolMessage.QueryRequest(
+                                "CREATE TABLE beta_tbl (id INT PRIMARY KEY, score INT)")));
+                assertInstanceOf(ProtocolMessage.UpdateOkResponse.class,
+                        clientB.send(new ProtocolMessage.QueryRequest(
+                                "INSERT INTO beta_tbl VALUES (10, 999)")));
+
+                // Client A commits its still-open transaction on alpha.db and verifies its schema & data.
+                assertInstanceOf(ProtocolMessage.UpdateOkResponse.class,
+                        clientA.send(new ProtocolMessage.QueryRequest("COMMIT;")));
+
+                ProtocolMessage.SchemaInfoResponse schemaA = assertInstanceOf(
+                        ProtocolMessage.SchemaInfoResponse.class,
+                        clientA.send(ProtocolMessage.SchemaInfoRequest.INSTANCE));
+                assertEquals(1, schemaA.tables().size());
+                assertEquals("alpha_tbl", schemaA.tables().get(0).name());
+
+                ProtocolMessage.ResultSetResponse rsA = assertInstanceOf(
+                        ProtocolMessage.ResultSetResponse.class,
+                        clientA.send(new ProtocolMessage.QueryRequest("SELECT id, label FROM alpha_tbl")));
+                assertEquals(1, rsA.rows().size());
+                assertEquals(new WireValue.StringValue("from-alpha"), rsA.rows().get(0).get(1));
+
+                // Client B verifies its own independent schema & data on beta.db.
+                ProtocolMessage.SchemaInfoResponse schemaB = assertInstanceOf(
+                        ProtocolMessage.SchemaInfoResponse.class,
+                        clientB.send(ProtocolMessage.SchemaInfoRequest.INSTANCE));
+                assertEquals(1, schemaB.tables().size());
+                assertEquals("beta_tbl", schemaB.tables().get(0).name());
+
+                ProtocolMessage.ResultSetResponse rsB = assertInstanceOf(
+                        ProtocolMessage.ResultSetResponse.class,
+                        clientB.send(new ProtocolMessage.QueryRequest("SELECT id, score FROM beta_tbl")));
+                assertEquals(1, rsB.rows().size());
+                assertEquals(new WireValue.IntValue(999L), rsB.rows().get(0).get(1));
+            }
+        }
+    }
+
     private static final class RawClient implements AutoCloseable {
         private final Socket socket;
         private final InputStream in;

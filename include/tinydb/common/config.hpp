@@ -14,11 +14,13 @@ inline constexpr PageID CATALOG_PAGE_ID = 0;
 // File format header constants ("TDB1" and "TWAL")
 inline constexpr uint32_t DB_MAGIC = 0x54444231U;
 inline constexpr uint32_t WAL_MAGIC = 0x5457414CU;
-inline constexpr uint16_t DB_FORMAT_VERSION = 1;
+inline constexpr uint16_t DB_FORMAT_VERSION_V1 = 1;
+inline constexpr uint16_t DB_FORMAT_VERSION = 2;
 
 struct Config {
     std::size_t buffer_pool_size{DEFAULT_BUFFER_POOL_SIZE};
     bool sync_on_commit{true};
+    bool read_only{false};
 };
 
 } // namespace tinydb

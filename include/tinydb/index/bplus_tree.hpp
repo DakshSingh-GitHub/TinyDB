@@ -63,14 +63,15 @@ public:
 
     BPlusTree(storage::BufferPool* buffer_pool, PageID root_page_id, DataType key_type,
               bool unique = false, transaction::TransactionManager* txn_manager = nullptr,
-              RootChangeCallback on_root_change = {}, std::size_t max_order = 0);
+              RootChangeCallback on_root_change = {}, std::size_t max_order = 0,
+              std::shared_ptr<std::shared_mutex> shared_latch = nullptr);
 
     // Allocates and initializes an empty root leaf page for a new B+ Tree.
     [[nodiscard]] static Result<BPlusTree> create(
         storage::BufferPool* buffer_pool, DataType key_type, bool unique = false,
         transaction::TransactionManager* txn_manager = nullptr,
         transaction::Transaction* txn = nullptr, RootChangeCallback on_root_change = {},
-        std::size_t max_order = 0);
+        std::size_t max_order = 0, std::shared_ptr<std::shared_mutex> shared_latch = nullptr);
 
     [[nodiscard]] PageID root_page_id() const noexcept { return root_page_id_; }
     [[nodiscard]] DataType key_type() const noexcept { return key_type_; }
@@ -92,6 +93,15 @@ public:
 
     // Diagnostic/test helper: verifies tree height and returns total entry count.
     [[nodiscard]] Result<std::size_t> count_entries() const;
+
+    // Collects all page IDs belonging to this B+ Tree (for DROP TABLE page reclamation).
+    [[nodiscard]] Result<std::vector<PageID>> collect_all_pages() const;
+
+    // Physiological ARIES Redo/Undo helpers for non-splitting B+ Tree leaf WAL records.
+    [[nodiscard]] static Result<void> apply_leaf_insert(std::span<std::byte, PAGE_SIZE> page_bytes,
+                                                        std::span<const std::byte> entry_bytes);
+    [[nodiscard]] static Result<void> apply_leaf_delete(std::span<std::byte, PAGE_SIZE> page_bytes,
+                                                        std::span<const std::byte> entry_bytes);
 
 private:
     struct CompositeKey {
@@ -135,6 +145,10 @@ private:
     [[nodiscard]] Result<void> write_node_to_guard(const Node& node,
                                                    storage::WritePageGuard& guard,
                                                    transaction::Transaction* txn);
+    [[nodiscard]] Result<void> write_leaf_physiological(const Node& node,
+                                                        storage::WritePageGuard& guard,
+                                                        transaction::Transaction* txn,
+                                                        bool is_insert, const Value& key, RID rid);
     [[nodiscard]] Result<void> write_node(
         const Node& node, transaction::Transaction* txn,
         std::unordered_map<PageID, storage::WritePageGuard>* held_latches = nullptr);
@@ -173,7 +187,7 @@ private:
     transaction::TransactionManager* txn_manager_{nullptr};
     RootChangeCallback on_root_change_;
     std::size_t max_order_{0};
-    mutable std::unique_ptr<std::shared_mutex> tree_latch_{std::make_unique<std::shared_mutex>()};
+    mutable std::shared_ptr<std::shared_mutex> tree_latch_{std::make_shared<std::shared_mutex>()};
 };
 
 } // namespace tinydb::index

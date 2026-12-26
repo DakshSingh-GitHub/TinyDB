@@ -341,3 +341,205 @@ TEST(CrashRecovery, ForwardedUpdateSurvivesCrashAndPreservesIndex)
     std::filesystem::remove(path);
     std::filesystem::remove(std::filesystem::path(path.string() + ".wal"));
 }
+
+
+TEST(CrashRecovery, OverflowTupleInsertUpdateRollbackAndCrashRecovery)
+{
+    const auto path = temp_db_path("overflow_recovery");
+    const std::string big_v1(20000, 'A');
+    const std::string big_v2(15000, 'B');
+    const std::string big_aborted(12000, 'Z');
+
+    {
+        auto db_res = Database::open(path);
+        ASSERT_TRUE(db_res.has_value()) << db_res.error().message;
+        auto& db = **db_res;
+
+        ASSERT_TRUE(
+            db.execute("CREATE TABLE blobs (id INT PRIMARY KEY, data VARCHAR);").has_value());
+        ASSERT_TRUE(db.execute("INSERT INTO blobs VALUES (1, '" + big_v1 + "');").has_value());
+
+        // Read back via IndexScan and SeqScan.
+        auto r1 = db.execute("SELECT data FROM blobs WHERE id = 1;");
+        ASSERT_TRUE(r1.has_value()) << r1.error().message;
+        ASSERT_EQ(r1->rows.size(), 1U);
+        EXPECT_EQ(std::get<std::string>(r1->rows[0][0]), big_v1);
+
+        // Update to another >4KB payload and commit.
+        ASSERT_TRUE(db.execute("UPDATE blobs SET data = '" + big_v2 + "' WHERE id = 1;").has_value());
+
+        // Rollback an uncommitted >4KB update.
+        ASSERT_TRUE(db.execute("BEGIN;").has_value());
+        ASSERT_TRUE(
+            db.execute("UPDATE blobs SET data = '" + big_aborted + "' WHERE id = 1;").has_value());
+        ASSERT_TRUE(db.execute("ROLLBACK;").has_value());
+
+        // Crash before checkpoint to verify ARIES Redo of overflow pages.
+        db.simulate_crash();
+    }
+
+    {
+        auto db_res = Database::open(path);
+        ASSERT_TRUE(db_res.has_value()) << db_res.error().message;
+        auto& db = **db_res;
+
+        auto r2 = db.execute("SELECT id, data FROM blobs WHERE id = 1;");
+        ASSERT_TRUE(r2.has_value()) << r2.error().message;
+        ASSERT_EQ(r2->rows.size(), 1U);
+        EXPECT_EQ(std::get<std::string>(r2->rows[0][1]), big_v2);
+    }
+
+    std::filesystem::remove(path);
+    std::filesystem::remove(std::filesystem::path(path.string() + ".wal"));
+}
+
+TEST(CrashRecovery, DropTableReclaimsPagesAndStopsFileGrowth)
+{
+    const auto path = temp_db_path("drop_reclaim");
+    auto db_res = Database::open(path, Config{128, false});
+    ASSERT_TRUE(db_res.has_value()) << db_res.error().message;
+    auto& db = **db_res;
+
+    PageID pages_after_first_cycle = 0;
+    for (int cycle = 0; cycle < 5; ++cycle) {
+        ASSERT_TRUE(
+            db.execute("CREATE TABLE churn (id INT PRIMARY KEY, pad VARCHAR);").has_value());
+        ASSERT_TRUE(db.execute("BEGIN;").has_value());
+        for (int i = 1; i <= 120; ++i) {
+            ASSERT_TRUE(db.execute("INSERT INTO churn VALUES (" + std::to_string(i) + ", '" +
+                                   std::string(120, 'p') + "');")
+                            .has_value());
+        }
+        ASSERT_TRUE(db.execute("COMMIT;").has_value());
+        if (cycle == 0) {
+            pages_after_first_cycle = db.stats().num_pages;
+        }
+        ASSERT_TRUE(db.execute("DROP TABLE churn;").has_value());
+        EXPECT_GT(db.buffer_pool()->reusable_page_count(), 0U);
+    }
+
+    // Reusing freed pages must keep total page count bounded near the first cycle.
+    EXPECT_LE(db.stats().num_pages, pages_after_first_cycle + 4);
+
+    // Rolled-back DROP TABLE must NOT lose the table or prematurely corrupt its pages.
+    ASSERT_TRUE(db.execute("CREATE TABLE keep_me (id INT PRIMARY KEY, v VARCHAR);").has_value());
+    ASSERT_TRUE(db.execute("INSERT INTO keep_me VALUES (7, 'safe');").has_value());
+    ASSERT_TRUE(db.execute("BEGIN;").has_value());
+    ASSERT_TRUE(db.execute("DROP TABLE keep_me;").has_value());
+    ASSERT_TRUE(db.execute("ROLLBACK;").has_value());
+    auto res = db.execute("SELECT v FROM keep_me WHERE id = 7;");
+    ASSERT_TRUE(res.has_value()) << res.error().message;
+    ASSERT_EQ(res->rows.size(), 1U);
+    EXPECT_EQ(std::get<std::string>(res->rows[0][0]), "safe");
+
+    db_res->reset();
+    std::filesystem::remove(path);
+    std::filesystem::remove(std::filesystem::path(path.string() + ".wal"));
+}
+
+TEST(CrashRecovery, PhysiologicalBTreeWalAndWalLoggedVacuumSurviveCrash)
+{
+    const auto path = temp_db_path("phys_btree_wal");
+    uint64_t wal_bytes_for_50_inserts = 0;
+
+    {
+        auto db_res = Database::open(path, Config{64, false});
+        ASSERT_TRUE(db_res.has_value());
+        auto& db = **db_res;
+
+        ASSERT_TRUE(
+            db.execute("CREATE TABLE idx_t (id INT PRIMARY KEY, v INT, body VARCHAR);").has_value());
+        ASSERT_TRUE(db.checkpoint().has_value());
+
+        ASSERT_TRUE(db.execute("BEGIN;").has_value());
+        for (int i = 1; i <= 50; ++i) {
+            ASSERT_TRUE(db.execute("INSERT INTO idx_t VALUES (" + std::to_string(i) + ", " +
+                                   std::to_string(i * 10) + ", 'row');")
+                            .has_value());
+        }
+        ASSERT_TRUE(db.execute("COMMIT;").has_value());
+        wal_bytes_for_50_inserts = db.stats().wal_bytes;
+
+        // 50 inserts with physiological B+Tree WAL should be far smaller than 50 * 8KB (400KB).
+        EXPECT_LT(wal_bytes_for_50_inserts, 60000U);
+
+        // Delete 10 rows and run WAL-logged VACUUM.
+        ASSERT_TRUE(db.execute("DELETE FROM idx_t WHERE id <= 10;").has_value());
+        auto vac = db.execute("VACUUM idx_t;");
+        ASSERT_TRUE(vac.has_value());
+        EXPECT_EQ(vac->affected_rows, 10U);
+
+        // Uncommitted insert + delete before crash (tests physiological B+Tree Undo).
+        ASSERT_TRUE(db.execute("BEGIN;").has_value());
+        ASSERT_TRUE(db.execute("INSERT INTO idx_t VALUES (999, 9990, 'loser');").has_value());
+        ASSERT_TRUE(db.execute("DELETE FROM idx_t WHERE id = 25;").has_value());
+        db.simulate_crash();
+    }
+
+    {
+        auto db_res = Database::open(path);
+        ASSERT_TRUE(db_res.has_value()) << db_res.error().message;
+        auto& db = **db_res;
+
+        auto all = db.execute("SELECT id FROM idx_t ORDER BY id ASC;");
+        ASSERT_TRUE(all.has_value()) << all.error().message;
+        EXPECT_EQ(all->rows.size(), 40U);
+
+        // Row 25 must still exist via PK index, and row 999 must be gone.
+        auto r25 = db.execute("SELECT v FROM idx_t WHERE id = 25;");
+        ASSERT_TRUE(r25.has_value());
+        ASSERT_EQ(r25->rows.size(), 1U);
+        EXPECT_EQ(std::get<int64_t>(r25->rows[0][0]), 250);
+
+        auto r999 = db.execute("SELECT v FROM idx_t WHERE id = 999;");
+        ASSERT_TRUE(r999.has_value());
+        EXPECT_TRUE(r999->rows.empty());
+    }
+
+    std::filesystem::remove(path);
+    std::filesystem::remove(std::filesystem::path(path.string() + ".wal"));
+}
+
+TEST(CrashRecovery, DetectsCorruptedHeapPageChecksum)
+{
+    const auto path = temp_db_path("heap_checksum");
+    PageID heap_pid = INVALID_PAGE_ID;
+    {
+        auto db_res = Database::open(path);
+        ASSERT_TRUE(db_res.has_value());
+        auto& db = **db_res;
+        ASSERT_TRUE(db.execute("CREATE TABLE chk (id INT PRIMARY KEY, s VARCHAR);").has_value());
+        ASSERT_TRUE(db.execute("INSERT INTO chk VALUES (1, 'integrity_test');").has_value());
+        auto schema = db.table_schema("chk");
+        ASSERT_TRUE(schema.has_value());
+        heap_pid = schema->first_heap_page_id;
+        ASSERT_NE(heap_pid, INVALID_PAGE_ID);
+    }
+
+    // Flip a payload byte on disk inside the heap page.
+    {
+        std::fstream f(path, std::ios::in | std::ios::out | std::ios::binary);
+        ASSERT_TRUE(f.is_open());
+        const std::streamoff pos =
+            static_cast<std::streamoff>(heap_pid) * static_cast<std::streamoff>(PAGE_SIZE) + 4090;
+        f.seekg(pos);
+        char b = 0;
+        f.read(&b, 1);
+        b = static_cast<char>(b ^ 0xFF);
+        f.seekp(pos);
+        f.write(&b, 1);
+        f.flush();
+    }
+
+    {
+        auto db_res = Database::open(path);
+        ASSERT_TRUE(db_res.has_value());
+        auto& db = **db_res;
+        auto q = db.execute("SELECT * FROM chk;");
+        ASSERT_FALSE(q.has_value());
+        EXPECT_EQ(q.error().code, ErrorCode::CorruptPage);
+    }
+
+    std::filesystem::remove(path);
+    std::filesystem::remove(std::filesystem::path(path.string() + ".wal"));
+}

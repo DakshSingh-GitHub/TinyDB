@@ -242,6 +242,9 @@ TEST(BPlusTree, DetectsCyclicLeafAndChildLinks)
             auto g = pool.fetch_page_write(root_pid);
             ASSERT_TRUE(g.has_value());
             std::memcpy(g->data().data() + 16, &root_pid, sizeof(root_pid));
+            // Clear page checksum so this test specifically exercises cycle detection.
+            g->data()[30] = std::byte{0};
+            g->data()[31] = std::byte{0};
         }
 
         // find() for a key > all entries in the leaf must detect the leaf cycle.
@@ -275,6 +278,9 @@ TEST(BPlusTree, DetectsCyclicLeafAndChildLinks)
             ASSERT_TRUE(g.has_value());
             // Header (32) + 1 INT64 key (1+8) + RID (6) = offset 47 for children[0].
             std::memcpy(g->data().data() + 47, &root_pid, sizeof(root_pid));
+            // Clear page checksum so this test specifically exercises cycle detection.
+            g->data()[30] = std::byte{0};
+            g->data()[31] = std::byte{0};
         }
 
         // find() -> find_leaf_page() must detect the child cycle.

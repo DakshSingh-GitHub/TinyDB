@@ -38,6 +38,7 @@ struct MvccHeader {
     static constexpr uint16_t FLAG_NONE = 0x0000;
     static constexpr uint16_t FLAG_XMIN_COMMITTED = 0x0001;
     static constexpr uint16_t FLAG_XMAX_COMMITTED = 0x0002;
+    static constexpr uint16_t FLAG_OVERFLOW = 0x0004;
 
     TxnID xmin{0};
     TxnID xmax{INVALID_TXN_ID};
