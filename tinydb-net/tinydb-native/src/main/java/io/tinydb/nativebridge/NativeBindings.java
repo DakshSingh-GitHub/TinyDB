@@ -27,7 +27,7 @@ import java.util.concurrent.ConcurrentHashMap;
  */
 final class NativeBindings {
 
-    static final int EXPECTED_ABI_VERSION = 2;
+    static final int EXPECTED_ABI_VERSION = 3;
 
     static final StructLayout CELL_LAYOUT = MemoryLayout.structLayout(
             ValueLayout.JAVA_LONG.withName("int_val"),
@@ -99,6 +99,9 @@ final class NativeBindings {
     private final MethodHandle sessionAuthenticateHandle;
     private final MethodHandle sessionSetParentPrincipalHandle;
     private final MethodHandle sessionListUsersJsonHandle;
+    private final MethodHandle sessionPrepareHandle;
+    private final MethodHandle sessionExecPreparedHandle;
+    private final MethodHandle sessionClosePreparedHandle;
 
     @SuppressWarnings("restricted")
     private NativeBindings(Path libraryPath) {
@@ -161,6 +164,23 @@ final class NativeBindings {
                 .map(sym -> linker.downcallHandle(sym, FunctionDescriptor.of(
                         ValueLayout.JAVA_INT,
                         ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS)))
+                .orElse(null);
+        this.sessionPrepareHandle = lookup.find("tinydb_session_prepare")
+                .map(sym -> linker.downcallHandle(sym, FunctionDescriptor.of(
+                        ValueLayout.JAVA_INT,
+                        ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS,
+                        ValueLayout.ADDRESS, ValueLayout.ADDRESS)))
+                .orElse(null);
+        this.sessionExecPreparedHandle = lookup.find("tinydb_session_exec_prepared")
+                .map(sym -> linker.downcallHandle(sym, FunctionDescriptor.of(
+                        ValueLayout.ADDRESS,
+                        ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.ADDRESS,
+                        ValueLayout.JAVA_LONG)))
+                .orElse(null);
+        this.sessionClosePreparedHandle = lookup.find("tinydb_session_close_prepared")
+                .map(sym -> linker.downcallHandle(sym, FunctionDescriptor.of(
+                        ValueLayout.JAVA_INT,
+                        ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.ADDRESS)))
                 .orElse(null);
 
         int abiVersion = abiVersion();
@@ -427,6 +447,40 @@ final class NativeBindings {
         }
     }
 
+    int sessionPrepare(MemorySegment session, MemorySegment sql, MemorySegment outStmtId,
+                       MemorySegment outParamCount, MemorySegment outErr) {
+        if (sessionPrepareHandle == null) {
+            throw new UnsupportedOperationException("tinydb_session_prepare symbol not available");
+        }
+        try {
+            return (int) sessionPrepareHandle.invokeExact(session, sql, outStmtId, outParamCount, outErr);
+        } catch (Throwable t) {
+            throw new TinyDBNativeException("Failed to invoke tinydb_session_prepare", t);
+        }
+    }
+
+    MemorySegment sessionExecPrepared(MemorySegment session, long stmtId, MemorySegment params, long numParams) {
+        if (sessionExecPreparedHandle == null) {
+            throw new UnsupportedOperationException("tinydb_session_exec_prepared symbol not available");
+        }
+        try {
+            return (MemorySegment) sessionExecPreparedHandle.invokeExact(session, stmtId, params, numParams);
+        } catch (Throwable t) {
+            throw new TinyDBNativeException("Failed to invoke tinydb_session_exec_prepared", t);
+        }
+    }
+
+    int sessionClosePrepared(MemorySegment session, long stmtId, MemorySegment outErr) {
+        if (sessionClosePreparedHandle == null) {
+            throw new UnsupportedOperationException("tinydb_session_close_prepared symbol not available");
+        }
+        try {
+            return (int) sessionClosePreparedHandle.invokeExact(session, stmtId, outErr);
+        } catch (Throwable t) {
+            throw new TinyDBNativeException("Failed to invoke tinydb_session_close_prepared", t);
+        }
+    }
+
     @SuppressWarnings("restricted")
     static MemorySegment reinterpret(MemorySegment address, long byteSize) {
         return address.reinterpret(byteSize);
@@ -453,5 +507,16 @@ final class NativeBindings {
         }
         byte[] bytes = address.reinterpret(byteLen).toArray(ValueLayout.JAVA_BYTE);
         return new String(bytes, StandardCharsets.UTF_8);
+    }
+
+    @SuppressWarnings("restricted")
+    static byte[] readSizedBytes(MemorySegment address, long byteLen) {
+        if (byteLen == 0L || address == null || address.equals(MemorySegment.NULL)) {
+            return new byte[0];
+        }
+        if (byteLen < 0L || byteLen > Integer.MAX_VALUE) {
+            throw new IllegalStateException("Invalid native blob length: " + byteLen);
+        }
+        return address.reinterpret(byteLen).toArray(ValueLayout.JAVA_BYTE);
     }
 }

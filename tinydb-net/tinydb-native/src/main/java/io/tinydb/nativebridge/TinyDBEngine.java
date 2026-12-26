@@ -325,6 +325,20 @@ public final class TinyDBEngine implements AutoCloseable {
             }
             case CellValue.TYPE_BOOL -> new CellValue.BoolVal(
                     ((byte) NativeBindings.CELL_BOOL_VAL.get(cellsSeg, offset)) != 0);
+            case CellValue.TYPE_BLOB -> {
+                MemorySegment strPtr = (MemorySegment) NativeBindings.CELL_STR_VAL.get(cellsSeg, offset);
+                long strLen = (long) NativeBindings.CELL_STR_LEN.get(cellsSeg, offset);
+                yield new CellValue.BlobVal(NativeBindings.readSizedBytes(strPtr, strLen));
+            }
+            case CellValue.TYPE_TIMESTAMP -> new CellValue.TimestampVal(
+                    (long) NativeBindings.CELL_INT_VAL.get(cellsSeg, offset));
+            case CellValue.TYPE_DATE -> new CellValue.DateVal(
+                    (int) (long) NativeBindings.CELL_INT_VAL.get(cellsSeg, offset));
+            case CellValue.TYPE_JSON -> {
+                MemorySegment strPtr = (MemorySegment) NativeBindings.CELL_STR_VAL.get(cellsSeg, offset);
+                long strLen = (long) NativeBindings.CELL_STR_LEN.get(cellsSeg, offset);
+                yield new CellValue.JsonVal(NativeBindings.readSizedUtf8String(strPtr, strLen));
+            }
             default -> throw new IllegalStateException("Unknown native cell DataType tag: " + type);
         };
     }

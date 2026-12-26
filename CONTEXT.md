@@ -1,7 +1,7 @@
 # TinyDB — Engineering Context & Session Change Log
 
 > **Last Updated:** 2026-12-26
-> **Purpose:** Persistent engineering handoff summarizing the competitive analysis, completed Phase 1 & Phase 2 engine/server upgrades, verification results, deployment details, and remaining roadmap.
+> **Purpose:** Persistent engineering handoff summarizing the competitive analysis, completed Phase 1–3 engine/server upgrades, verification results, deployment details, and remaining roadmap.
 
 ---
 
@@ -83,12 +83,42 @@ A full codebase audit across the C++23 core (`include/`, `src/`), Java 25 FFM/se
 
 ---
 
-## 4. Verification & Benchmarks
+## 4. Completed Work — Phase 3: SQL Completeness, Data Types & Prepared Statements
 
-- **C++23 (`ctest --test-dir cmake-build-debug`)**: **68/68 tests passing (100%)**
+### 4.1 Extended Data Types (`BLOB`, `TIMESTAMP`, `DATE`, `JSON`)
+- **`include/tinydb/common/types.hpp`, `src/common/types.cpp`, `src/common/serializer.cpp`**
+  - Added `DataType::BLOB (5)`, `TIMESTAMP (6)`, `DATE (7)`, and `JSON (8)` with `BlobValue`, `TimestampValue` (µs since epoch), `DateValue` (days since epoch), `JsonValue` (RFC 8259 validated), `X'...'` hex literals, and binary serialization.
+- **`include/tinydb/c_api.h`, `src/c_api.cpp`, `tinydb-net/`, `tdb-net/src/lib/`**
+  - Bumped `TINYDB_ABI_VERSION` to `3u` while keeping `tinydb_cell_t` 40-byte ABI layout intact.
+  - Wired all 4 new types across Java FFM (`CellValue`, `NativeBindings`, `TinyDBEngine`), binary wire protocol (`DataType`, `WireValue`, `ProtocolCodec`, `TinyDBServer`), JDBC (`TinyDBResultSet`, `TinyDBResultSetMetaData`), and Next.js (`types.ts`, `tinydb-wire.ts`).
+
+### 4.2 Parameterized / Prepared Statements (`?` / `$1`)
+- **`include/tinydb/query/ast.hpp`, `src/query/lexer.cpp`, `src/query/parser.cpp`, `include/tinydb/database.hpp`, `src/database.cpp`**
+  - Added `ParamExpr`, `Parser::parse_prepared()`, and `Session::prepare()` / `execute_prepared()` / `close_prepared()` with index-scan pushdown on bound parameters.
+- **`include/tinydb/c_api.h`, `src/c_api.cpp`, `tinydb-net/`, `tdb-net/src/lib/tinydb-wire.ts`**
+  - Added `tinydb_session_prepare`, `tinydb_session_exec_prepared`, `tinydb_session_close_prepared`, FFM bindings, and wire opcodes `PREPARE_STMT (0x0E)`, `EXEC_PREPARED (0x0F)`, `CLOSE_STMT (0x10)`, `STMT_PREPARED (0x89)`, `STMT_CLOSED (0x8A)`.
+
+### 4.3 Joins, Aggregates, Subqueries, CTEs & Core Expressions
+- **`include/tinydb/query/executor.hpp`, `src/query/executor.cpp`, `src/query/parser.cpp`, `src/common/auth.cpp`**
+  - Added `HashJoinExecutor` (auto-selected for equi-joins) and `NestedLoopJoinExecutor` (`INNER`, `LEFT`, `RIGHT`, `CROSS`), table aliases, and qualified column resolution (`TableInfo::resolve_column`).
+  - Added `HashAggregateExecutor` (`COUNT`, `COUNT(DISTINCT)`, `SUM`, `AVG`, `MIN`, `MAX`, `GROUP BY`, `HAVING`), `DistinctExecutor`, `MaterializedScanExecutor`, `OFFSET` on `LimitExecutor`, and expression/alias `SortExecutor`.
+  - Added `WITH` CTEs, derived tables (`FROM (SELECT ...)`), non-correlated subqueries (`IN`, `EXISTS`, scalar), and expressions (`LIKE`/`ILIKE`, `IN`, `BETWEEN`, `CASE WHEN`, `COALESCE`, `CAST`, `||`, string/math/date/`JSON_EXTRACT` functions).
+
+### 4.4 Schema Evolution, Composite Keys & Constraints
+- **`include/tinydb/query/catalog.hpp`, `src/query/catalog.cpp`, `src/query/executor.cpp`**
+  - Appended backward-compatible `TDB3` catalog metadata tail persisting column `DEFAULT` values, `CHECK` constraints, `FOREIGN KEY` definitions, and composite index column lists.
+  - Added `ALTER TABLE` (`ADD`/`DROP`/`RENAME COLUMN`, `RENAME TABLE`), `DROP INDEX` (with B+Tree page reclamation), composite `PRIMARY KEY`/indexes (order-preserving binary key encoding), `CHECK`, `FOREIGN KEY` (`RESTRICT` + `ON DELETE CASCADE`), `ON CONFLICT DO NOTHING / DO UPDATE` (`EXCLUDED`), and `RETURNING` on DML.
+
+---
+
+## 5. Verification & Benchmarks
+
+- **C++23 (`ctest --test-dir cmake-build-debug`)**: **72/72 tests passing (100%)**
   - New Phase 1 tests (`tests/integration/mvcc_integration_test.cpp`): `ParallelMultiSessionReadWriteWorkload`, `ReadCommittedLockWaitUnblocksOnCommit`, `SharedReadOnlyOpenAllowsConcurrentReadersAndRejectsWrites`.
   - New Phase 2 tests (`tests/recovery/recovery_test.cpp`): `OverflowTupleInsertUpdateRollbackAndCrashRecovery`, `DropTableReclaimsPagesAndStopsFileGrowth`, `PhysiologicalBTreeWalAndWalLoggedVacuumSurviveCrash`, `DetectsCorruptedHeapPageChecksum`.
-- **Java 25 (`mvn -B -f tinydb-net/pom.xml test`)**: **BUILD SUCCESS** across all 4 modules (`tinydb-native`, `tinydb-protocol`, `tinydb-server`, `tinydb-jdbc`), including `concurrentClientsOperateOnDifferentDatabasesSimultaneously` in `TinyDBServerTest.java`.
+  - New Phase 3 tests (`tests/integration/sql_integration_test.cpp`): `Phase3ExtendedDataTypesAndJsonExtract`, `Phase3PreparedStatementsQMarkAndDollar`, `Phase3JoinsAggregatesSubqueriesCtesAndExpressions`, `Phase3AlterTableCompositeKeysConstraintsUpsertReturning`.
+- **Java 25 (`mvn -B -f tinydb-net/pom.xml test`)**: **27/27 tests — BUILD SUCCESS** across all 4 modules (`tinydb-native`, `tinydb-protocol`, `tinydb-server`, `tinydb-jdbc`), including `concurrentClientsOperateOnDifferentDatabasesSimultaneously` and `phase3PreparedStatementsAndExtendedDataTypesOverWire` in `TinyDBServerTest.java`.
+- **Next.js 15 (`tsc --noEmit`)**: **0 type errors**.
 - **Debug Benchmark (`./cmake-build-debug/tinydb_bench`, 10k rows, 512-frame pool, `sync_on_commit = false`)**:
   - Sequential Inserts: **979 ops/s → 1,579 ops/s (+61%)**; p50 **987.2 µs → 617.2 µs**
   - Indexed Point Lookups: **3,321 ops/s** (p50 298.3 µs)
@@ -97,21 +127,20 @@ A full codebase audit across the C++23 core (`include/`, `src/`), Java 25 FFM/se
 
 ---
 
-## 5. Cloud Run Deployment Topology
+## 6. Cloud Run Deployment Topology
 
 - **GCP Project:** `vlyxir-96a0b`
 - **Cloud Run Service:** `tinydb-studio` (`us-central1`, `--max-instances 1`)
-- **Latest Deployed Revision:** `tinydb-studio-00020-vdm` (`sha256:97c275969a0fbaf2c9bf28c8d366b8a070e077c5fd76e88c831ebf09f8c05531`, 100% traffic)
+- **Latest Deployed Revision:** `tinydb-studio-00021-hpv` (`sha256:70456480849ea81dea20261404f176d161a92646c8e62b8386e87c6cf621863c`, 100% traffic)
 - **Service URL:** `https://tinydb-studio-1010324864813.us-central1.run.app`
 - **Firebase Hosting Site:** `tinydb-net` (`https://tinydb-net.web.app`) rewriting `**` → Cloud Run `tinydb-studio`
 - **Container (`Dockerfile`):** Multi-stage build compiling C++23 `libtinydb.so`, Java 25 `tinydb-server.jar`, and Next.js 15 standalone `tdb-net`, launched together via `docker/entrypoint.sh`.
 
 ---
 
-## 6. Next Up (Phases 3–6)
+## 7. Next Up (Phases 4–6)
 
 See [`implementation_plan.md`](./implementation_plan.md) for full details:
-1. **Phase 3:** Extended types (`BLOB`, `TIMESTAMP`, `DATE`, `JSON`), parameterized/prepared statements (`?`/`$1`), `JOIN`s, `GROUP BY`/aggregates, `ALTER TABLE`, composite keys, `FOREIGN KEY`.
-2. **Phase 4:** `ANALYZE` stats + cost-based optimizer, index-order `ORDER BY`, external merge sort, streaming cursors (>16 MiB).
-3. **Phase 5:** `TinyDBPreparedStatement`, `TinyDBDatabaseMetaData`, JDBC URL auth, optional PostgreSQL wire v3.
-4. **Phase 6:** TLS 1.3 on TCP wire, AES-256-GCM page encryption at rest, `jlink` slim runtime / native `tinydb serve`.
+1. **Phase 4:** `ANALYZE` stats + cost-based optimizer, index-order `ORDER BY`, external merge sort, streaming cursors (>16 MiB).
+2. **Phase 5:** `TinyDBPreparedStatement`, `TinyDBDatabaseMetaData`, JDBC URL auth, optional PostgreSQL wire v3.
+3. **Phase 6:** TLS 1.3 on TCP wire, AES-256-GCM page encryption at rest, `jlink` slim runtime / native `tinydb serve`.

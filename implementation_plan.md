@@ -10,7 +10,7 @@ This plan addresses all four gap areas identified in [USP.md](./USP.md), ordered
 | :--- | :--- | :--- | :--- |
 | **Phase 1** | Concurrency & Multi-Tenancy | Parallel reads/writes in C++, multi-DB `TinyDBServer`, cross-platform `DiskManager` | **Completed** |
 | **Phase 2** | Storage Limits & Throughput | >4 KB rows (overflow pages), space reclamation, WAL-safe `VACUUM`, physiological B+Tree WAL & group commit | **Completed** |
-| **Phase 3** | SQL & Data Types | `JOIN`, `GROUP BY`/aggregates, `ALTER TABLE`, `FK`, `BLOB`/`TIMESTAMP`/`JSON`, parameterized SQL | Pending |
+| **Phase 3** | SQL & Data Types | `JOIN`, `GROUP BY`/aggregates, `ALTER TABLE`, `FK`, `BLOB`/`TIMESTAMP`/`JSON`, parameterized SQL | **Completed** |
 | **Phase 4** | Optimizer & Streaming | `ANALYZE` stats, cost-based plans, index-order `ORDER BY`, external sort, >16 MiB streaming | Pending |
 | **Phase 5** | JDBC & Ecosystem | `PreparedStatement`, `DatabaseMetaData`, JDBC auth, optional PostgreSQL wire v3 | Pending |
 | **Phase 6** | Security & Footprint | TLS 1.3 on TCP, AES-256-GCM encryption at rest, `jlink` slim image / native `tinydb serve` | Pending |
@@ -18,7 +18,7 @@ This plan addresses all four gap areas identified in [USP.md](./USP.md), ordered
 ```mermaid
 flowchart LR
     P1["Phase 1: Concurrency & Multi-Tenancy ✅"] --> P2["Phase 2: Storage, Overflow & WAL Speed ✅"]
-    P2 --> P3["Phase 3: SQL, Types & Prepared Stmts"]
+    P2 --> P3["Phase 3: SQL, Types & Prepared Stmts ✅"]
     P3 --> P4["Phase 4: Cost Optimizer & Streaming"]
     P3 --> P5["Phase 5: Full JDBC & Ecosystem"]
     P1 --> P6["Phase 6: TLS, Encryption & Footprint"]
@@ -82,24 +82,24 @@ flowchart LR
 
 ---
 
-## Phase 3: SQL Completeness, Data Types & Parameterized Queries (Pending)
+## Phase 3: SQL Completeness, Data Types & Parameterized Queries (Completed)
 
-### 3.1 Extended Data Types
-- Add `BLOB`, `TIMESTAMP`, `DATE`, and `JSON` across `types.hpp`, `serializer.cpp`, `c_api.h` (`TINYDB_ABI_VERSION = 3`), `WireValue.java`, and `tinydb-wire.ts`.
+### 3.1 Extended Data Types — Done
+- Added `BLOB` (5), `TIMESTAMP` (6), `DATE` (7), and `JSON` (8) across `types.hpp`/`types.cpp` (with RFC 8259 JSON validator, civil-calendar date/timestamp parsers, `X'...'` hex blob literals), `serializer.cpp`, `c_api.h`/`c_api.cpp` (`TINYDB_ABI_VERSION = 3`), Java 25 (`DataType.java`, `WireValue.java`, `ProtocolCodec.java`, `CellValue.java`, `NativeBindings.java`, `TinyDBEngine.java`, `TinyDBServer.java`, `TinyDBResultSet.java`, `TinyDBResultSetMetaData.java`), and TypeScript (`types.ts`, `tinydb-wire.ts`).
 
-### 3.2 Parameterized / Prepared Statements (`?` / `$1`)
-- Add `ParamExpr`, `Session::prepare(sql)` / `Session::execute_prepared(stmt_id, params)`, C ABI bindings, and `PREPARE_STMT` / `EXEC_PREPARED` / `CLOSE_STMT` wire opcodes.
+### 3.2 Parameterized / Prepared Statements (`?` / `$1`) — Done
+- Added `ParamExpr`, `Parser::parse_prepared()`, `Session::prepare()` / `execute_prepared()` / `close_prepared()`, C ABI functions (`tinydb_session_prepare`, `tinydb_session_exec_prepared`, `tinydb_session_close_prepared`), FFM bindings, and wire opcodes (`PREPARE_STMT = 0x0E`, `EXEC_PREPARED = 0x0F`, `CLOSE_STMT = 0x10`, `STMT_PREPARED = 0x89`, `STMT_CLOSED = 0x8A`).
 
-### 3.3 Joins, Aggregates, Subqueries & Core Expressions
-- `OFFSET`, `LIKE`/`ILIKE`, `IN`, `BETWEEN`, `CASE WHEN`, `COALESCE`, `CAST`, scalar functions.
-- `HashAggregateExecutor` (`COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, `GROUP BY`, `HAVING`) and `DistinctExecutor`.
-- `HashJoinExecutor` & `NestedLoopJoinExecutor` (`INNER`, `LEFT OUTER`, `RIGHT OUTER`, `CROSS JOIN`).
-- Non-correlated subqueries (`IN`/`EXISTS`/scalar) and `WITH` CTEs.
+### 3.3 Joins, Aggregates, Subqueries & Core Expressions — Done
+- Added `OFFSET`, `LIKE`/`ILIKE`/`NOT LIKE`/`NOT ILIKE`, `IN`/`NOT IN`, `BETWEEN`/`NOT BETWEEN`, `CASE WHEN`, `COALESCE`/`IFNULL`/`NULLIF`, `CAST`, `||` concat, and scalar/date/JSON functions (`LOWER`, `UPPER`, `LENGTH`, `SUBSTR`, `TRIM`, `REPLACE`, `CONCAT`, `LEFT`, `RIGHT`, `INSTR`, `ABS`, `ROUND`, `FLOOR`, `CEIL`, `POWER`, `SQRT`, `MOD`, `NOW`, `CURRENT_DATE`, `JSON_EXTRACT`).
+- Added `HashAggregateExecutor` (`COUNT`, `COUNT(DISTINCT)`, `SUM`, `AVG`, `MIN`, `MAX`, `GROUP BY`, `HAVING`) and `DistinctExecutor`.
+- Added `HashJoinExecutor` & `NestedLoopJoinExecutor` (`INNER`, `LEFT OUTER`, `RIGHT OUTER`, `CROSS JOIN`, table aliases, qualified column resolution).
+- Added non-correlated subqueries (`IN`/`EXISTS`/scalar), derived tables (`FROM (SELECT ...)`), and `WITH` CTEs.
 
-### 3.4 Schema Evolution, Composite Keys & Constraints
-- `ALTER TABLE` (`ADD`/`DROP`/`RENAME COLUMN`, `RENAME TABLE`), `DROP INDEX`.
-- Multi-column composite `PRIMARY KEY` and composite B+Tree indexes.
-- `DEFAULT`, `CHECK`, `FOREIGN KEY`, `ON CONFLICT` (UPSERT), and `RETURNING`.
+### 3.4 Schema Evolution, Composite Keys & Constraints — Done
+- Added `ALTER TABLE` (`ADD`/`DROP`/`RENAME COLUMN`, `RENAME TABLE`) and `DROP INDEX` (with B+Tree page reclamation).
+- Added multi-column composite `PRIMARY KEY` and composite B+Tree indexes using order-preserving binary key encoding, persisted via backward-compatible catalog v3 metadata tail (`TDB3`).
+- Added `DEFAULT`, `CHECK`, `FOREIGN KEY` (`RESTRICT` and `ON DELETE CASCADE`), `ON CONFLICT DO NOTHING` / `DO UPDATE SET ... EXCLUDED`, and `RETURNING` on `INSERT`/`UPDATE`/`DELETE`.
 
 ---
 

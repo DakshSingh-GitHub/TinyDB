@@ -12,13 +12,14 @@ public sealed interface ProtocolMessage permits
     sealed interface Request extends ProtocolMessage permits
             PingRequest, QueryRequest, CheckpointRequest, CloseRequest,
             AuthRequest, ListFolderRequest, OpenDbRequest, SaveAsRequest, SchemaInfoRequest,
-            DbUserUpsertRequest, DbUserSwitchRequest, DbUserListRequest, ParentUserCreateRequest {
+            DbUserUpsertRequest, DbUserSwitchRequest, DbUserListRequest, ParentUserCreateRequest,
+            PrepareStmtRequest, ExecPreparedRequest, CloseStmtRequest {
     }
 
     sealed interface Response extends ProtocolMessage permits
             PongResponse, ResultSetResponse, UpdateOkResponse, ErrorResponse,
             AuthOkResponse, FolderListResponse, DbOpenedResponse, SchemaInfoResponse,
-            DbUsersResponse {
+            DbUsersResponse, StmtPreparedResponse, StmtClosedResponse {
     }
 
     record PingRequest() implements Request {
@@ -29,6 +30,28 @@ public sealed interface ProtocolMessage permits
         public QueryRequest {
             Objects.requireNonNull(sql, "sql must not be null");
         }
+    }
+
+    record PrepareStmtRequest(String sql) implements Request {
+        public PrepareStmtRequest {
+            Objects.requireNonNull(sql, "sql must not be null");
+        }
+    }
+
+    record ExecPreparedRequest(long stmtId, List<WireValue> params) implements Request {
+        public ExecPreparedRequest {
+            params = List.copyOf(Objects.requireNonNull(params, "params must not be null"));
+        }
+    }
+
+    record CloseStmtRequest(long stmtId) implements Request {
+    }
+
+    record StmtPreparedResponse(long stmtId, int paramCount) implements Response {
+    }
+
+    record StmtClosedResponse() implements Response {
+        public static final StmtClosedResponse INSTANCE = new StmtClosedResponse();
     }
 
     record CheckpointRequest() implements Request {

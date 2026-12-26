@@ -518,6 +518,69 @@ class TinyDBServerTest {
         }
     }
 
+    @Test
+    void phase3PreparedStatementsAndExtendedDataTypesOverWire() throws Exception {
+        Path dbPath = tempDir.resolve("phase3_wire.db");
+        try (TinyDBServer server = TinyDBServer.open(dbPath, ServerConfig.onPort(0))) {
+            server.start();
+            try (RawClient client = new RawClient("127.0.0.1", server.port())) {
+                assertInstanceOf(ProtocolMessage.UpdateOkResponse.class,
+                        client.send(new ProtocolMessage.QueryRequest(
+                                "CREATE TABLE docs ("
+                                        + "id INT PRIMARY KEY, "
+                                        + "raw BLOB, "
+                                        + "ts TIMESTAMP, "
+                                        + "dt DATE, "
+                                        + "meta JSON)")));
+
+                ProtocolMessage.StmtPreparedResponse prepIns = assertInstanceOf(
+                        ProtocolMessage.StmtPreparedResponse.class,
+                        client.send(new ProtocolMessage.PrepareStmtRequest(
+                                "INSERT INTO docs VALUES (?, ?, ?, ?, ?)")));
+                assertEquals(5, prepIns.paramCount());
+
+                byte[] blobBytes = new byte[]{(byte) 0xDE, (byte) 0xAD, (byte) 0xBE, (byte) 0xEF};
+                long micros = 1_778_855_400_123_456L;
+                int epochDays = 20_588;
+                String json = "{\"ok\":true,\"n\":42}";
+
+                ProtocolMessage.UpdateOkResponse insOk = assertInstanceOf(
+                        ProtocolMessage.UpdateOkResponse.class,
+                        client.send(new ProtocolMessage.ExecPreparedRequest(
+                                prepIns.stmtId(),
+                                List.of(
+                                        new WireValue.IntValue(1L),
+                                        new WireValue.BlobValue(blobBytes),
+                                        new WireValue.TimestampValue(micros),
+                                        new WireValue.DateValue(epochDays),
+                                        new WireValue.JsonValue(json)))));
+                assertEquals(1L, insOk.affectedRows());
+
+                ProtocolMessage.StmtPreparedResponse prepSel = assertInstanceOf(
+                        ProtocolMessage.StmtPreparedResponse.class,
+                        client.send(new ProtocolMessage.PrepareStmtRequest(
+                                "SELECT id, raw, ts, dt, meta FROM docs WHERE id = $1")));
+                assertEquals(1, prepSel.paramCount());
+
+                ProtocolMessage.ResultSetResponse rs = assertInstanceOf(
+                        ProtocolMessage.ResultSetResponse.class,
+                        client.send(new ProtocolMessage.ExecPreparedRequest(
+                                prepSel.stmtId(), List.of(new WireValue.IntValue(1L)))));
+                assertEquals(1, rs.rows().size());
+                assertEquals(new WireValue.IntValue(1L), rs.rows().get(0).get(0));
+                assertEquals(new WireValue.BlobValue(blobBytes), rs.rows().get(0).get(1));
+                assertEquals(new WireValue.TimestampValue(micros), rs.rows().get(0).get(2));
+                assertEquals(new WireValue.DateValue(epochDays), rs.rows().get(0).get(3));
+                assertEquals(new WireValue.JsonValue(json), rs.rows().get(0).get(4));
+
+                assertInstanceOf(ProtocolMessage.StmtClosedResponse.class,
+                        client.send(new ProtocolMessage.CloseStmtRequest(prepIns.stmtId())));
+                assertInstanceOf(ProtocolMessage.StmtClosedResponse.class,
+                        client.send(new ProtocolMessage.CloseStmtRequest(prepSel.stmtId())));
+            }
+        }
+    }
+
     private static final class RawClient implements AutoCloseable {
         private final Socket socket;
         private final InputStream in;

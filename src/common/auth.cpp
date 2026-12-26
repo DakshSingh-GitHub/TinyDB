@@ -4,6 +4,7 @@
 #include <cctype>
 #include <cstdlib>
 #include <fstream>
+#include <functional>
 #include <sstream>
 #include <variant>
 
@@ -425,10 +426,17 @@ Result<void> authorize_statement(const AuthPrincipal& principal, const query::St
             using T = std::decay_t<decltype(s)>;
             if constexpr (std::is_same_v<T, query::CreateTableStmt> ||
                           std::is_same_v<T, query::DropTableStmt> ||
+                          std::is_same_v<T, query::AlterTableStmt> ||
                           std::is_same_v<T, query::CreateIndexStmt>) {
                 if (auto r = check_internal(s.table_name); !r) {
                     return r;
                 }
+                if (!principal.is_privileged()) {
+                    return make_error(ErrorCode::PermissionDenied,
+                                      "DDL statements require admin privileges");
+                }
+                return {};
+            } else if constexpr (std::is_same_v<T, query::DropIndexStmt>) {
                 if (!principal.is_privileged()) {
                     return make_error(ErrorCode::PermissionDenied,
                                       "DDL statements require admin privileges");
@@ -454,14 +462,143 @@ Result<void> authorize_statement(const AuthPrincipal& principal, const query::St
                 }
                 return {};
             } else if constexpr (std::is_same_v<T, query::SelectStmt>) {
-                if (auto r = check_internal(s.table_name); !r) {
-                    return r;
-                }
-                if (!principal.can_access_table(s.table_name)) {
-                    return make_error(ErrorCode::PermissionDenied,
-                                      "Permission denied for table '" + s.table_name + "'");
-                }
-                return {};
+                std::unordered_set<std::string> cte_names;
+                auto authorize_table = [&](std::string_view tname) -> Result<void> {
+                    if (tname.empty() || cte_names.contains(to_lower_ascii(tname))) {
+                        return {};
+                    }
+                    if (auto r = check_internal(tname); !r) {
+                        return r;
+                    }
+                    if (!principal.can_access_table(tname)) {
+                        return make_error(ErrorCode::PermissionDenied,
+                                          "Permission denied for table '" + std::string(tname) +
+                                              "'");
+                    }
+                    return {};
+                };
+                std::function<Result<void>(const query::Expr&)> auth_expr;
+                std::function<Result<void>(const query::SelectStmt&)> auth_select =
+                    [&](const query::SelectStmt& sel) -> Result<void> {
+                    for (const auto& cte : sel.ctes) {
+                        if (cte.query != nullptr) {
+                            if (auto r = auth_select(*cte.query); !r) return r;
+                        }
+                        cte_names.insert(to_lower_ascii(cte.name));
+                    }
+                    if (sel.from_table.has_value()) {
+                        if (sel.from_table->subquery != nullptr) {
+                            if (auto r = auth_select(*sel.from_table->subquery); !r) return r;
+                        } else {
+                            if (auto r = authorize_table(sel.from_table->table_name); !r) return r;
+                        }
+                    } else if (!sel.table_name.empty()) {
+                        if (auto r = authorize_table(sel.table_name); !r) return r;
+                    }
+                    for (const auto& j : sel.joins) {
+                        if (j.right.subquery != nullptr) {
+                            if (auto r = auth_select(*j.right.subquery); !r) return r;
+                        } else {
+                            if (auto r = authorize_table(j.right.table_name); !r) return r;
+                        }
+                        if (j.on_condition != nullptr) {
+                            if (auto r = auth_expr(*j.on_condition); !r) return r;
+                        }
+                    }
+                    for (const auto& item : sel.select_list) {
+                        if (item.expr != nullptr) {
+                            if (auto r = auth_expr(*item.expr); !r) return r;
+                        }
+                    }
+                    if (sel.where_clause != nullptr) {
+                        if (auto r = auth_expr(*sel.where_clause); !r) return r;
+                    }
+                    for (const auto& gb : sel.group_by) {
+                        if (gb != nullptr) {
+                            if (auto r = auth_expr(*gb); !r) return r;
+                        }
+                    }
+                    if (sel.having_clause != nullptr) {
+                        if (auto r = auth_expr(*sel.having_clause); !r) return r;
+                    }
+                    for (const auto& ob : sel.order_by) {
+                        if (ob.expr != nullptr) {
+                            if (auto r = auth_expr(*ob.expr); !r) return r;
+                        }
+                    }
+                    return {};
+                };
+                auth_expr = [&](const query::Expr& e) -> Result<void> {
+                    return std::visit(
+                        [&](const auto& node) -> Result<void> {
+                            using N = std::decay_t<decltype(node)>;
+                            if constexpr (std::is_same_v<N, query::UnaryExpr>) {
+                                return node.operand ? auth_expr(*node.operand) : Result<void>{};
+                            } else if constexpr (std::is_same_v<N, query::BinaryExpr>) {
+                                if (node.left) {
+                                    if (auto r = auth_expr(*node.left); !r) return r;
+                                }
+                                return node.right ? auth_expr(*node.right) : Result<void>{};
+                            } else if constexpr (std::is_same_v<N, query::FunctionCallExpr>) {
+                                for (const auto& a : node.args) {
+                                    if (a) {
+                                        if (auto r = auth_expr(*a); !r) return r;
+                                    }
+                                }
+                                return {};
+                            } else if constexpr (std::is_same_v<N, query::CastExpr>) {
+                                return node.expr ? auth_expr(*node.expr) : Result<void>{};
+                            } else if constexpr (std::is_same_v<N, query::CaseExpr>) {
+                                if (node.operand) {
+                                    if (auto r = auth_expr(*node.operand); !r) return r;
+                                }
+                                for (const auto& b : node.branches) {
+                                    if (b.when_expr) {
+                                        if (auto r = auth_expr(*b.when_expr); !r) return r;
+                                    }
+                                    if (b.then_expr) {
+                                        if (auto r = auth_expr(*b.then_expr); !r) return r;
+                                    }
+                                }
+                                return node.else_expr ? auth_expr(*node.else_expr)
+                                                      : Result<void>{};
+                            } else if constexpr (std::is_same_v<N, query::InListExpr>) {
+                                if (node.expr) {
+                                    if (auto r = auth_expr(*node.expr); !r) return r;
+                                }
+                                for (const auto& it : node.list) {
+                                    if (it) {
+                                        if (auto r = auth_expr(*it); !r) return r;
+                                    }
+                                }
+                                return {};
+                            } else if constexpr (std::is_same_v<N, query::BetweenExpr>) {
+                                if (node.expr) {
+                                    if (auto r = auth_expr(*node.expr); !r) return r;
+                                }
+                                if (node.low) {
+                                    if (auto r = auth_expr(*node.low); !r) return r;
+                                }
+                                return node.high ? auth_expr(*node.high) : Result<void>{};
+                            } else if constexpr (std::is_same_v<N, query::SubqueryExpr>) {
+                                return node.subquery ? auth_select(*node.subquery)
+                                                     : Result<void>{};
+                            } else if constexpr (std::is_same_v<N, query::InSubqueryExpr>) {
+                                if (node.expr) {
+                                    if (auto r = auth_expr(*node.expr); !r) return r;
+                                }
+                                return node.subquery ? auth_select(*node.subquery)
+                                                     : Result<void>{};
+                            } else if constexpr (std::is_same_v<N, query::ExistsExpr>) {
+                                return node.subquery ? auth_select(*node.subquery)
+                                                     : Result<void>{};
+                            } else {
+                                return {};
+                            }
+                        },
+                        e.node);
+                };
+                return auth_select(s);
             } else if constexpr (std::is_same_v<T, query::InsertStmt> ||
                                  std::is_same_v<T, query::UpdateStmt> ||
                                  std::is_same_v<T, query::DeleteStmt>) {

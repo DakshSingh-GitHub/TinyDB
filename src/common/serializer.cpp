@@ -152,6 +152,26 @@ Result<void> BinaryWriter::write_value(const Value& value) noexcept
         return write_string(std::get<std::string>(value));
     case DataType::BOOL:
         return write_bool(std::get<bool>(value));
+    case DataType::BLOB: {
+        const auto& data = std::get<BlobValue>(value).data;
+        if (data.size() > std::numeric_limits<uint32_t>::max()) {
+            return make_error(ErrorCode::InvalidArgument, "BLOB exceeds maximum encodable length");
+        }
+        if (auto res = write_u32(static_cast<uint32_t>(data.size())); !res) {
+            return res;
+        }
+        if (!data.empty()) {
+            return write_bytes(std::span<const std::byte>(
+                reinterpret_cast<const std::byte*>(data.data()), data.size()));
+        }
+        return {};
+    }
+    case DataType::TIMESTAMP:
+        return write_i64(std::get<TimestampValue>(value).micros_since_epoch);
+    case DataType::DATE:
+        return write_u32(static_cast<uint32_t>(std::get<DateValue>(value).days_since_epoch));
+    case DataType::JSON:
+        return write_string(std::get<JsonValue>(value).json);
     }
     return make_error(ErrorCode::InvalidArgument, "Unknown Value type");
 }
@@ -321,6 +341,43 @@ Result<Value> BinaryReader::read_value()
         }
         return Value{*v};
     }
+    case DataType::BLOB: {
+        auto len = read_u32();
+        if (!len) {
+            return std::unexpected(len.error());
+        }
+        auto bytes = read_bytes(*len);
+        if (!bytes) {
+            return std::unexpected(bytes.error());
+        }
+        BlobValue blob;
+        if (*len > 0) {
+            blob.data.resize(*len);
+            std::memcpy(blob.data.data(), bytes->data(), *len);
+        }
+        return Value{std::move(blob)};
+    }
+    case DataType::TIMESTAMP: {
+        auto v = read_i64();
+        if (!v) {
+            return std::unexpected(v.error());
+        }
+        return Value{TimestampValue{*v}};
+    }
+    case DataType::DATE: {
+        auto v = read_u32();
+        if (!v) {
+            return std::unexpected(v.error());
+        }
+        return Value{DateValue{static_cast<int32_t>(*v)}};
+    }
+    case DataType::JSON: {
+        auto v = read_string();
+        if (!v) {
+            return std::unexpected(v.error());
+        }
+        return Value{JsonValue{std::move(*v)}};
+    }
     }
     return make_error(ErrorCode::CorruptPage, "Unknown Value type tag in stream");
 }
@@ -356,6 +413,14 @@ std::size_t serialized_value_size(const Value& value) noexcept
         return 1 + 4 + std::get<std::string>(value).size();
     case DataType::BOOL:
         return 1 + 1;
+    case DataType::BLOB:
+        return 1 + 4 + std::get<BlobValue>(value).data.size();
+    case DataType::TIMESTAMP:
+        return 1 + 8;
+    case DataType::DATE:
+        return 1 + 4;
+    case DataType::JSON:
+        return 1 + 4 + std::get<JsonValue>(value).json.size();
     }
     return 1;
 }

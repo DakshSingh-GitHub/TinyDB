@@ -8,8 +8,10 @@
 #include <mutex>
 #include <optional>
 #include <shared_mutex>
+#include <span>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 #include "tinydb/common/auth.hpp"
@@ -34,6 +36,11 @@ using RecoveryStats = transaction::RecoveryStats;
 
 class Database;
 
+struct PreparedStatementInfo {
+    uint64_t id{0};
+    uint32_t param_count{0};
+};
+
 // Independent client session supporting concurrent transactions and MVCC snapshots.
 class Session {
 public:
@@ -44,6 +51,10 @@ public:
 
     [[nodiscard]] Result<void> authenticate(std::string_view username, std::string_view password);
     [[nodiscard]] Result<QueryResult> execute(std::string_view sql);
+    [[nodiscard]] Result<PreparedStatementInfo> prepare(std::string_view sql);
+    [[nodiscard]] Result<QueryResult> execute_prepared(uint64_t stmt_id,
+                                                       std::span<const Value> params);
+    [[nodiscard]] Result<void> close_prepared(uint64_t stmt_id);
     [[nodiscard]] Result<std::string> explain(std::string_view sql) const;
     [[nodiscard]] Result<void> checkpoint();
     [[nodiscard]] const AuthPrincipal& principal() const noexcept { return principal_; }
@@ -66,12 +77,19 @@ private:
         : db_(db), db_alive_(std::move(db_alive))
     {}
 
+    struct PreparedEntry {
+        query::Statement stmt;
+        uint32_t param_count{0};
+    };
+
     Database* db_{nullptr};
     std::shared_ptr<std::atomic<bool>> db_alive_;
     mutable std::mutex session_mutex_;
     transaction::Transaction* active_txn_{nullptr};
     transaction::IsolationLevel isolation_level_{transaction::IsolationLevel::READ_COMMITTED};
     AuthPrincipal principal_{};
+    uint64_t next_prepared_id_{1};
+    std::unordered_map<uint64_t, PreparedEntry> prepared_stmts_;
 };
 
 struct DatabaseStats {
@@ -142,6 +160,8 @@ private:
     Database() = default;
 
     [[nodiscard]] Result<QueryResult> execute_on_session(Session& session, std::string_view sql);
+    [[nodiscard]] Result<QueryResult> execute_statement_on_session(
+        Session& session, const query::Statement& stmt, const std::vector<Value>* params);
     [[nodiscard]] Result<std::string> explain_on_session(const Session& session,
                                                          std::string_view sql) const;
     [[nodiscard]] Result<void> authenticate_session(Session& session, std::string_view username,

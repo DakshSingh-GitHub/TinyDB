@@ -21,7 +21,7 @@ class TinyDBEngineTest {
     void crudIndexOrderLimitAndAllDataTypes() {
         Path dbPath = tempDir.resolve("types.db");
         try (TinyDBEngine engine = TinyDBEngine.open(dbPath)) {
-            assertEquals(2, engine.abiVersion());
+            assertEquals(3, engine.abiVersion());
 
             QueryResponse create = engine.execute(
                     "CREATE TABLE items ("
@@ -255,7 +255,7 @@ class TinyDBEngineTest {
     void concurrentSessionsExecuteMvccSnapshotsAndAutoRollbackOnClose() {
         Path dbPath = tempDir.resolve("sessions.db");
         try (TinyDBEngine engine = TinyDBEngine.open(dbPath)) {
-            assertEquals(2, engine.abiVersion());
+            assertEquals(3, engine.abiVersion());
             assertTrue(engine.execute("CREATE TABLE items (id INT PRIMARY KEY, qty INT)").ok());
             assertTrue(engine.execute("INSERT INTO items VALUES (1, 10)").ok());
 

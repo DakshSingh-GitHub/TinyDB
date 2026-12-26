@@ -38,6 +38,42 @@ TokenType lookup_keyword(const std::string& upper)
         {"ASC", TokenType::KW_ASC},
         {"DESC", TokenType::KW_DESC},
         {"LIMIT", TokenType::KW_LIMIT},
+        {"OFFSET", TokenType::KW_OFFSET},
+        {"DISTINCT", TokenType::KW_DISTINCT},
+        {"GROUP", TokenType::KW_GROUP},
+        {"HAVING", TokenType::KW_HAVING},
+        {"JOIN", TokenType::KW_JOIN},
+        {"INNER", TokenType::KW_INNER},
+        {"LEFT", TokenType::KW_LEFT},
+        {"RIGHT", TokenType::KW_RIGHT},
+        {"OUTER", TokenType::KW_OUTER},
+        {"CROSS", TokenType::KW_CROSS},
+        {"LIKE", TokenType::KW_LIKE},
+        {"ILIKE", TokenType::KW_ILIKE},
+        {"IN", TokenType::KW_IN},
+        {"BETWEEN", TokenType::KW_BETWEEN},
+        {"CASE", TokenType::KW_CASE},
+        {"WHEN", TokenType::KW_WHEN},
+        {"THEN", TokenType::KW_THEN},
+        {"ELSE", TokenType::KW_ELSE},
+        {"END", TokenType::KW_END},
+        {"CAST", TokenType::KW_CAST},
+        {"WITH", TokenType::KW_WITH},
+        {"ALTER", TokenType::KW_ALTER},
+        {"ADD", TokenType::KW_ADD},
+        {"COLUMN", TokenType::KW_COLUMN},
+        {"RENAME", TokenType::KW_RENAME},
+        {"DEFAULT", TokenType::KW_DEFAULT},
+        {"CHECK", TokenType::KW_CHECK},
+        {"FOREIGN", TokenType::KW_FOREIGN},
+        {"REFERENCES", TokenType::KW_REFERENCES},
+        {"CASCADE", TokenType::KW_CASCADE},
+        {"RESTRICT", TokenType::KW_RESTRICT},
+        {"CONFLICT", TokenType::KW_CONFLICT},
+        {"DO", TokenType::KW_DO},
+        {"NOTHING", TokenType::KW_NOTHING},
+        {"RETURNING", TokenType::KW_RETURNING},
+        {"CONSTRAINT", TokenType::KW_CONSTRAINT},
         {"BEGIN", TokenType::KW_BEGIN},
         {"COMMIT", TokenType::KW_COMMIT},
         {"ROLLBACK", TokenType::KW_ROLLBACK},
@@ -71,6 +107,15 @@ TokenType lookup_keyword(const std::string& upper)
         {"CHAR", TokenType::KW_VARCHAR},
         {"BOOL", TokenType::KW_BOOL},
         {"BOOLEAN", TokenType::KW_BOOL},
+        {"BLOB", TokenType::KW_BLOB},
+        {"BYTEA", TokenType::KW_BLOB},
+        {"BINARY", TokenType::KW_BLOB},
+        {"VARBINARY", TokenType::KW_BLOB},
+        {"TIMESTAMP", TokenType::KW_TIMESTAMP},
+        {"DATETIME", TokenType::KW_TIMESTAMP},
+        {"DATE", TokenType::KW_DATE},
+        {"JSON", TokenType::KW_JSON},
+        {"JSONB", TokenType::KW_JSON},
     };
     auto it = kKeywords.find(upper);
     return it != kKeywords.end() ? it->second : TokenType::IDENTIFIER;
@@ -159,6 +204,30 @@ Result<std::vector<Token>> Lexer::tokenize()
         }
 
         const char c = peek();
+
+        // Hex blob literal: X'deadbeef' or x'deadbeef'
+        if ((c == 'X' || c == 'x') && peek(1) == '\'') {
+            advance(); // X
+            advance(); // '
+            std::string hex;
+            bool closed = false;
+            while (pos_ < input_.size()) {
+                const char ch = advance();
+                if (ch == '\'') {
+                    closed = true;
+                    break;
+                }
+                hex.push_back(ch);
+            }
+            if (!closed) {
+                return make_error(ErrorCode::SyntaxError,
+                                  "Unterminated hex blob literal at line " +
+                                      std::to_string(tok_line) + ", col " +
+                                      std::to_string(tok_col));
+            }
+            tokens.push_back(Token{TokenType::BLOB_LITERAL, std::move(hex), tok_line, tok_col});
+            continue;
+        }
 
         // String literal: '...' with '' escape
         if (c == '\'') {
@@ -296,6 +365,23 @@ Result<std::vector<Token>> Lexer::tokenize()
             tokens.push_back(Token{TokenType::GTE, ">=", tok_line, tok_col});
             continue;
         }
+        if (c == '|' && peek(1) == '|') {
+            advance();
+            advance();
+            tokens.push_back(Token{TokenType::CONCAT, "||", tok_line, tok_col});
+            continue;
+        }
+
+        // Positional parameter: $1, $2, ...
+        if (c == '$' && std::isdigit(static_cast<unsigned char>(peek(1))) != 0) {
+            advance(); // '$'
+            std::string num;
+            while (std::isdigit(static_cast<unsigned char>(peek())) != 0) {
+                num.push_back(advance());
+            }
+            tokens.push_back(Token{TokenType::PARAM_DOLLAR, std::move(num), tok_line, tok_col});
+            continue;
+        }
 
         // Single-character operators and punctuation
         advance();
@@ -338,6 +424,9 @@ Result<std::vector<Token>> Lexer::tokenize()
             break;
         case '.':
             tokens.push_back(Token{TokenType::DOT, ".", tok_line, tok_col});
+            break;
+        case '?':
+            tokens.push_back(Token{TokenType::PARAM_QMARK, "?", tok_line, tok_col});
             break;
         default:
             return make_error(ErrorCode::SyntaxError,

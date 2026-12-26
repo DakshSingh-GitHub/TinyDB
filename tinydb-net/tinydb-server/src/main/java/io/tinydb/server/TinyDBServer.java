@@ -306,6 +306,9 @@ public final class TinyDBServer implements AutoCloseable {
                             case ProtocolMessage.DbUserSwitchRequest s -> handleDbUserSwitch(socket, holder, s);
                             case ProtocolMessage.DbUserListRequest _ -> handleDbUserList(holder);
                             case ProtocolMessage.ParentUserCreateRequest p -> handleParentUserCreate(socket, holder, p);
+                            case ProtocolMessage.PrepareStmtRequest prep -> handlePrepareStmt(holder, prep.sql());
+                            case ProtocolMessage.ExecPreparedRequest execP -> handleExecPrepared(holder, execP);
+                            case ProtocolMessage.CloseStmtRequest closeP -> handleCloseStmt(holder, closeP.stmtId());
                             case ProtocolMessage.CloseRequest _ ->
                                     new ProtocolMessage.UpdateOkResponse(0L, "Session closed", 0.0);
                         };
@@ -367,6 +370,98 @@ public final class TinyDBServer implements AutoCloseable {
         } finally {
             managed.rwLock.readLock().unlock();
         }
+    }
+
+    private ProtocolMessage.Response handlePrepareStmt(ClientSessionHolder holder, String sql) {
+        ManagedEngine managed = resolveBoundEngine(holder);
+        if (managed == null) {
+            return new ProtocolMessage.ErrorResponse(ErrorCodes.IO_ERROR, "No active database engine");
+        }
+        managed.rwLock.readLock().lock();
+        try {
+            if (managed.engine.isClosed()) {
+                return new ProtocolMessage.ErrorResponse(ErrorCodes.IO_ERROR, "Database engine is closed");
+            }
+            managed.lastUsedMs = System.currentTimeMillis();
+            TinyDBSession session = ensureHolderSessionLocked(holder, managed);
+            TinyDBSession.PreparedStatementInfo info = session.prepare(sql);
+            return new ProtocolMessage.StmtPreparedResponse(info.stmtId(), info.paramCount());
+        } catch (TinyDBNativeException e) {
+            return new ProtocolMessage.ErrorResponse(
+                    e.errorCode() >= 0 ? e.errorCode() : ErrorCodes.IO_ERROR,
+                    e.getMessage());
+        } catch (IllegalStateException | IllegalArgumentException e) {
+            return new ProtocolMessage.ErrorResponse(ErrorCodes.INVALID_ARGUMENT, e.getMessage());
+        } finally {
+            managed.rwLock.readLock().unlock();
+        }
+    }
+
+    private ProtocolMessage.Response handleExecPrepared(
+            ClientSessionHolder holder, ProtocolMessage.ExecPreparedRequest req) {
+        ManagedEngine managed = resolveBoundEngine(holder);
+        if (managed == null) {
+            return new ProtocolMessage.ErrorResponse(ErrorCodes.IO_ERROR, "No active database engine");
+        }
+        managed.rwLock.readLock().lock();
+        try {
+            if (managed.engine.isClosed()) {
+                return new ProtocolMessage.ErrorResponse(ErrorCodes.IO_ERROR, "Database engine is closed");
+            }
+            managed.lastUsedMs = System.currentTimeMillis();
+            TinyDBSession session = ensureHolderSessionLocked(holder, managed);
+            List<CellValue> params = new ArrayList<>(req.params().size());
+            for (WireValue wv : req.params()) {
+                params.add(toCellValue(wv));
+            }
+            return toWireResponse(session.executePrepared(req.stmtId(), params));
+        } catch (TinyDBNativeException e) {
+            return new ProtocolMessage.ErrorResponse(
+                    e.errorCode() >= 0 ? e.errorCode() : ErrorCodes.IO_ERROR,
+                    e.getMessage());
+        } catch (IllegalStateException | IllegalArgumentException e) {
+            return new ProtocolMessage.ErrorResponse(ErrorCodes.INVALID_ARGUMENT, e.getMessage());
+        } finally {
+            managed.rwLock.readLock().unlock();
+        }
+    }
+
+    private ProtocolMessage.Response handleCloseStmt(ClientSessionHolder holder, long stmtId) {
+        ManagedEngine managed = resolveBoundEngine(holder);
+        if (managed == null) {
+            return new ProtocolMessage.ErrorResponse(ErrorCodes.IO_ERROR, "No active database engine");
+        }
+        managed.rwLock.readLock().lock();
+        try {
+            if (managed.engine.isClosed()) {
+                return new ProtocolMessage.ErrorResponse(ErrorCodes.IO_ERROR, "Database engine is closed");
+            }
+            TinyDBSession session = ensureHolderSessionLocked(holder, managed);
+            session.closePrepared(stmtId);
+            return ProtocolMessage.StmtClosedResponse.INSTANCE;
+        } catch (TinyDBNativeException e) {
+            return new ProtocolMessage.ErrorResponse(
+                    e.errorCode() >= 0 ? e.errorCode() : ErrorCodes.IO_ERROR,
+                    e.getMessage());
+        } catch (IllegalStateException e) {
+            return new ProtocolMessage.ErrorResponse(ErrorCodes.IO_ERROR, e.getMessage());
+        } finally {
+            managed.rwLock.readLock().unlock();
+        }
+    }
+
+    private static CellValue toCellValue(WireValue val) {
+        return switch (val) {
+            case WireValue.NullValue _ -> CellValue.NullVal.INSTANCE;
+            case WireValue.IntValue iv -> new CellValue.IntVal(iv.value());
+            case WireValue.DoubleValue dv -> new CellValue.DoubleVal(dv.value());
+            case WireValue.StringValue sv -> new CellValue.StringVal(sv.value());
+            case WireValue.BoolValue bv -> new CellValue.BoolVal(bv.value());
+            case WireValue.BlobValue bl -> new CellValue.BlobVal(bl.value());
+            case WireValue.TimestampValue ts -> new CellValue.TimestampVal(ts.microsSinceEpoch());
+            case WireValue.DateValue dt -> new CellValue.DateVal(dt.daysSinceEpoch());
+            case WireValue.JsonValue jv -> new CellValue.JsonVal(jv.value());
+        };
     }
 
     private ProtocolMessage.Response checkpointEngine(ClientSessionHolder holder) {
@@ -870,6 +965,10 @@ public final class TinyDBServer implements AutoCloseable {
             case CellValue.DoubleVal dv -> new WireValue.DoubleValue(dv.value());
             case CellValue.StringVal sv -> new WireValue.StringValue(sv.value());
             case CellValue.BoolVal bv -> new WireValue.BoolValue(bv.value());
+            case CellValue.BlobVal bl -> new WireValue.BlobValue(bl.value());
+            case CellValue.TimestampVal ts -> new WireValue.TimestampValue(ts.microsSinceEpoch());
+            case CellValue.DateVal dt -> new WireValue.DateValue(dt.daysSinceEpoch());
+            case CellValue.JsonVal jv -> new WireValue.JsonValue(jv.value());
         };
     }
 

@@ -167,8 +167,11 @@ std::string sql_literal(const Value& v)
     case DataType::DOUBLE:
     case DataType::BOOL:
         return value_to_string(v);
-    case DataType::VARCHAR: {
-        const std::string& s = std::get<std::string>(v);
+    case DataType::VARCHAR:
+    case DataType::TIMESTAMP:
+    case DataType::DATE:
+    case DataType::JSON: {
+        const std::string s = value_to_string(v);
         std::string out = "'";
         for (char c : s) {
             if (c == '\'') {
@@ -179,6 +182,10 @@ std::string sql_literal(const Value& v)
         }
         out.push_back('\'');
         return out;
+    }
+    case DataType::BLOB: {
+        const std::string hex = value_to_string(v);
+        return "X'" + (hex.size() >= 2 ? hex.substr(2) : hex) + "'";
     }
     case DataType::NULL_TYPE:
         return "NULL";

@@ -32,6 +32,28 @@ Result<Statement> Parser::parse_single(std::string_view sql)
     return std::move(stmts->front());
 }
 
+Result<std::pair<Statement, uint32_t>> Parser::parse_prepared(std::string_view sql)
+{
+    Lexer lexer(sql);
+    auto tokens = lexer.tokenize();
+    if (!tokens) {
+        return std::unexpected(tokens.error());
+    }
+    Parser parser(std::move(*tokens));
+    auto stmts = parser.parse_all();
+    if (!stmts) {
+        return std::unexpected(stmts.error());
+    }
+    if (stmts->empty()) {
+        return make_error(ErrorCode::SyntaxError, "Empty SQL statement");
+    }
+    if (stmts->size() > 1) {
+        return make_error(ErrorCode::SyntaxError,
+                          "Prepared statement must contain exactly one SQL statement");
+    }
+    return std::make_pair(std::move(stmts->front()), parser.param_count());
+}
+
 const Token& Parser::peek(std::size_t ahead) const noexcept
 {
     if (pos_ + ahead >= tokens_.size()) {
@@ -112,11 +134,15 @@ Result<Statement> Parser::parse_statement()
     case TokenType::KW_CREATE:
         return parse_create();
     case TokenType::KW_DROP:
-        return parse_drop_table();
+        return parse_drop();
+    case TokenType::KW_ALTER:
+        return parse_alter();
     case TokenType::KW_INSERT:
         return parse_insert();
     case TokenType::KW_SELECT:
         return parse_select();
+    case TokenType::KW_WITH:
+        return parse_with();
     case TokenType::KW_UPDATE:
         return parse_update();
     case TokenType::KW_DELETE:
@@ -301,10 +327,23 @@ Result<DataType> Parser::parse_data_type()
     case TokenType::KW_BOOL:
         advance();
         return DataType::BOOL;
+    case TokenType::KW_BLOB:
+        advance();
+        return DataType::BLOB;
+    case TokenType::KW_TIMESTAMP:
+        advance();
+        return DataType::TIMESTAMP;
+    case TokenType::KW_DATE:
+        advance();
+        return DataType::DATE;
+    case TokenType::KW_JSON:
+        advance();
+        return DataType::JSON;
     default:
-        return make_error(ErrorCode::SyntaxError,
-                          "Expected data type (INT/INT64/DOUBLE/VARCHAR/BOOL), found '" +
-                              tok.text + "' at line " + std::to_string(tok.line));
+        return make_error(
+            ErrorCode::SyntaxError,
+            "Expected data type (INT/DOUBLE/VARCHAR/BOOL/BLOB/TIMESTAMP/DATE/JSON), found '" +
+                tok.text + "' at line " + std::to_string(tok.line));
     }
 }
 
@@ -323,12 +362,134 @@ Result<Statement> Parser::parse_create_table()
 
     if (auto lp = expect(TokenType::LPAREN, "'('"); !lp) return std::unexpected(lp.error());
 
+    auto parse_check_raw = [&]() -> Result<std::string> {
+        if (auto lp = expect(TokenType::LPAREN, "'('"); !lp) return std::unexpected(lp.error());
+        std::string raw;
+        int depth = 1;
+        while (!check(TokenType::END_OF_FILE) && depth > 0) {
+            const Token& t = advance();
+            if (t.type == TokenType::LPAREN) {
+                ++depth;
+            } else if (t.type == TokenType::RPAREN) {
+                --depth;
+                if (depth == 0) break;
+            }
+            if (!raw.empty()) raw.push_back(' ');
+            if (t.type == TokenType::STRING_LITERAL) {
+                raw.push_back('\'');
+                for (char c : t.text) {
+                    if (c == '\'') raw += "''";
+                    else raw.push_back(c);
+                }
+                raw.push_back('\'');
+            } else if (t.type == TokenType::BLOB_LITERAL) {
+                raw += "X'" + t.text + "'";
+            } else {
+                raw += t.text;
+            }
+        }
+        if (depth != 0) {
+            return make_error(ErrorCode::SyntaxError, "Unterminated CHECK constraint");
+        }
+        return raw;
+    };
+
+    auto parse_default_value = [&]() -> Result<Value> {
+        auto expr = parse_unary();
+        if (!expr) return std::unexpected(expr.error());
+        if (const auto* lit = std::get_if<LiteralExpr>(&(*expr)->node)) {
+            return lit->value;
+        }
+        if (const auto* un = std::get_if<UnaryExpr>(&(*expr)->node)) {
+            if (const auto* lit = std::get_if<LiteralExpr>(&un->operand->node)) {
+                if (un->op == UnaryOp::NEGATE) {
+                    if (const auto* iv = std::get_if<int64_t>(&lit->value)) return Value{-*iv};
+                    if (const auto* dv = std::get_if<double>(&lit->value)) return Value{-*dv};
+                } else if (un->op == UnaryOp::PLUS) {
+                    return lit->value;
+                }
+            }
+        }
+        return make_error(ErrorCode::SyntaxError, "DEFAULT value must be a constant literal");
+    };
+
     bool first = true;
     while (!check(TokenType::RPAREN) && !check(TokenType::END_OF_FILE)) {
         if (!first) {
             if (auto c = expect(TokenType::COMMA, "','"); !c) return std::unexpected(c.error());
         }
         first = false;
+
+        // Optional table-level CONSTRAINT <name>
+        if (match(TokenType::KW_CONSTRAINT)) {
+            auto con_name = parse_identifier("constraint name");
+            if (!con_name) return std::unexpected(con_name.error());
+        }
+
+        // Table-level PRIMARY KEY (col1, col2, ...)
+        if (match(TokenType::KW_PRIMARY)) {
+            if (auto k = expect(TokenType::KW_KEY, "KEY"); !k) return std::unexpected(k.error());
+            if (auto lp = expect(TokenType::LPAREN, "'('"); !lp) return std::unexpected(lp.error());
+            do {
+                auto cn = parse_identifier("PRIMARY KEY column");
+                if (!cn) return std::unexpected(cn.error());
+                stmt.primary_key_columns.push_back(std::move(*cn));
+            } while (match(TokenType::COMMA));
+            if (auto rp = expect(TokenType::RPAREN, "')'"); !rp) return std::unexpected(rp.error());
+            continue;
+        }
+
+        // Table-level CHECK (...)
+        if (match(TokenType::KW_CHECK)) {
+            auto chk = parse_check_raw();
+            if (!chk) return std::unexpected(chk.error());
+            stmt.check_constraints.push_back(std::move(*chk));
+            continue;
+        }
+
+        // Table-level FOREIGN KEY (c1, ...) REFERENCES ref_table (r1, ...) [ON DELETE CASCADE|RESTRICT]
+        if (match(TokenType::KW_FOREIGN)) {
+            if (auto k = expect(TokenType::KW_KEY, "KEY"); !k) return std::unexpected(k.error());
+            if (auto lp = expect(TokenType::LPAREN, "'('"); !lp) return std::unexpected(lp.error());
+            ForeignKeyDef fk{};
+            do {
+                auto cn = parse_identifier("FOREIGN KEY column");
+                if (!cn) return std::unexpected(cn.error());
+                fk.columns.push_back(std::move(*cn));
+            } while (match(TokenType::COMMA));
+            if (auto rp = expect(TokenType::RPAREN, "')'"); !rp) return std::unexpected(rp.error());
+            if (auto ref = expect(TokenType::KW_REFERENCES, "REFERENCES"); !ref) {
+                return std::unexpected(ref.error());
+            }
+            auto rt = parse_identifier("referenced table");
+            if (!rt) return std::unexpected(rt.error());
+            fk.ref_table = std::move(*rt);
+            if (match(TokenType::LPAREN)) {
+                do {
+                    auto rc = parse_identifier("referenced column");
+                    if (!rc) return std::unexpected(rc.error());
+                    fk.ref_columns.push_back(std::move(*rc));
+                } while (match(TokenType::COMMA));
+                if (auto rp = expect(TokenType::RPAREN, "')'"); !rp) {
+                    return std::unexpected(rp.error());
+                }
+            }
+            if (match(TokenType::KW_ON)) {
+                if (auto del = expect(TokenType::KW_DELETE, "DELETE"); !del) {
+                    return std::unexpected(del.error());
+                }
+                if (match(TokenType::KW_CASCADE)) {
+                    fk.on_delete_cascade = true;
+                } else if (match(TokenType::KW_RESTRICT)) {
+                    fk.on_delete_cascade = false;
+                } else {
+                    return make_error(ErrorCode::SyntaxError,
+                                      "Expected CASCADE or RESTRICT after ON DELETE");
+                }
+            }
+            stmt.foreign_keys.push_back(std::move(fk));
+            continue;
+        }
 
         auto cname = parse_identifier("column name");
         if (!cname) return std::unexpected(cname.error());
@@ -359,6 +520,42 @@ Result<Statement> Parser::parse_create_table()
                                       "PRIMARY KEY column cannot be NULL");
                 }
                 col.nullable = true;
+            } else if (match(TokenType::KW_DEFAULT)) {
+                auto dv = parse_default_value();
+                if (!dv) return std::unexpected(dv.error());
+                col.default_value = std::move(*dv);
+            } else if (match(TokenType::KW_CHECK)) {
+                auto chk = parse_check_raw();
+                if (!chk) return std::unexpected(chk.error());
+                stmt.check_constraints.push_back(std::move(*chk));
+            } else if (match(TokenType::KW_REFERENCES)) {
+                ForeignKeyDef fk{};
+                fk.columns.push_back(col.name);
+                auto rt = parse_identifier("referenced table");
+                if (!rt) return std::unexpected(rt.error());
+                fk.ref_table = std::move(*rt);
+                if (match(TokenType::LPAREN)) {
+                    auto rc = parse_identifier("referenced column");
+                    if (!rc) return std::unexpected(rc.error());
+                    fk.ref_columns.push_back(std::move(*rc));
+                    if (auto rp = expect(TokenType::RPAREN, "')'"); !rp) {
+                        return std::unexpected(rp.error());
+                    }
+                }
+                if (match(TokenType::KW_ON)) {
+                    if (auto del = expect(TokenType::KW_DELETE, "DELETE"); !del) {
+                        return std::unexpected(del.error());
+                    }
+                    if (match(TokenType::KW_CASCADE)) {
+                        fk.on_delete_cascade = true;
+                    } else if (match(TokenType::KW_RESTRICT)) {
+                        fk.on_delete_cascade = false;
+                    } else {
+                        return make_error(ErrorCode::SyntaxError,
+                                          "Expected CASCADE or RESTRICT after ON DELETE");
+                    }
+                }
+                stmt.foreign_keys.push_back(std::move(fk));
             } else {
                 break;
             }
@@ -389,18 +586,36 @@ Result<Statement> Parser::parse_create_index(bool unique)
     stmt.table_name = std::move(*tname);
 
     if (auto lp = expect(TokenType::LPAREN, "'('"); !lp) return std::unexpected(lp.error());
-    auto cname = parse_identifier("column name");
-    if (!cname) return std::unexpected(cname.error());
-    stmt.column_name = std::move(*cname);
+    do {
+        auto cname = parse_identifier("column name");
+        if (!cname) return std::unexpected(cname.error());
+        stmt.column_names.push_back(std::move(*cname));
+    } while (match(TokenType::COMMA));
     if (auto rp = expect(TokenType::RPAREN, "')'"); !rp) return std::unexpected(rp.error());
+    stmt.column_name = stmt.column_names.front();
 
     return Statement{std::move(stmt)};
 }
 
-Result<Statement> Parser::parse_drop_table()
+Result<Statement> Parser::parse_drop()
 {
     advance(); // DROP
-    if (auto t = expect(TokenType::KW_TABLE, "TABLE"); !t) return std::unexpected(t.error());
+    if (match(TokenType::KW_INDEX)) {
+        DropIndexStmt stmt{};
+        if (match(TokenType::KW_IF)) {
+            if (auto e = expect(TokenType::KW_EXISTS, "EXISTS"); !e) {
+                return std::unexpected(e.error());
+            }
+            stmt.if_exists = true;
+        }
+        auto iname = parse_identifier("index name");
+        if (!iname) return std::unexpected(iname.error());
+        stmt.index_name = std::move(*iname);
+        return Statement{std::move(stmt)};
+    }
+    if (auto t = expect(TokenType::KW_TABLE, "TABLE or INDEX"); !t) {
+        return std::unexpected(t.error());
+    }
     DropTableStmt stmt{};
     if (match(TokenType::KW_IF)) {
         if (auto e = expect(TokenType::KW_EXISTS, "EXISTS"); !e) return std::unexpected(e.error());
@@ -410,6 +625,115 @@ Result<Statement> Parser::parse_drop_table()
     if (!tname) return std::unexpected(tname.error());
     stmt.table_name = std::move(*tname);
     return Statement{std::move(stmt)};
+}
+
+Result<Statement> Parser::parse_alter()
+{
+    advance(); // ALTER
+    if (auto t = expect(TokenType::KW_TABLE, "TABLE"); !t) return std::unexpected(t.error());
+    AlterTableStmt stmt{};
+    auto tname = parse_identifier("table name");
+    if (!tname) return std::unexpected(tname.error());
+    stmt.table_name = std::move(*tname);
+
+    if (match(TokenType::KW_ADD)) {
+        match(TokenType::KW_COLUMN);
+        stmt.action = AlterTableStmt::Action::ADD_COLUMN;
+        auto cname = parse_identifier("column name");
+        if (!cname) return std::unexpected(cname.error());
+        auto ctype = parse_data_type();
+        if (!ctype) return std::unexpected(ctype.error());
+        stmt.new_column.name = std::move(*cname);
+        stmt.new_column.type = *ctype;
+        stmt.new_column.nullable = true;
+        while (true) {
+            if (match(TokenType::KW_NOT)) {
+                if (auto n = expect(TokenType::KW_NULL, "NULL"); !n) {
+                    return std::unexpected(n.error());
+                }
+                stmt.new_column.nullable = false;
+            } else if (match(TokenType::KW_NULL)) {
+                stmt.new_column.nullable = true;
+            } else if (match(TokenType::KW_DEFAULT)) {
+                auto expr = parse_unary();
+                if (!expr) return std::unexpected(expr.error());
+                if (const auto* lit = std::get_if<LiteralExpr>(&(*expr)->node)) {
+                    stmt.new_column.default_value = lit->value;
+                } else if (const auto* un = std::get_if<UnaryExpr>(&(*expr)->node)) {
+                    if (const auto* lit2 = std::get_if<LiteralExpr>(&un->operand->node);
+                        lit2 != nullptr && un->op == UnaryOp::NEGATE) {
+                        if (const auto* iv = std::get_if<int64_t>(&lit2->value)) {
+                            stmt.new_column.default_value = Value{-*iv};
+                        } else if (const auto* dv = std::get_if<double>(&lit2->value)) {
+                            stmt.new_column.default_value = Value{-*dv};
+                        }
+                    }
+                }
+                if (!stmt.new_column.default_value.has_value()) {
+                    return make_error(ErrorCode::SyntaxError,
+                                      "DEFAULT value must be a constant literal");
+                }
+            } else {
+                break;
+            }
+        }
+        return Statement{std::move(stmt)};
+    }
+
+    if (match(TokenType::KW_DROP)) {
+        match(TokenType::KW_COLUMN);
+        stmt.action = AlterTableStmt::Action::DROP_COLUMN;
+        auto cname = parse_identifier("column name");
+        if (!cname) return std::unexpected(cname.error());
+        stmt.column_name = std::move(*cname);
+        return Statement{std::move(stmt)};
+    }
+
+    if (match(TokenType::KW_RENAME)) {
+        if (match(TokenType::KW_TO)) {
+            stmt.action = AlterTableStmt::Action::RENAME_TABLE;
+            auto nt = parse_identifier("new table name");
+            if (!nt) return std::unexpected(nt.error());
+            stmt.new_name = std::move(*nt);
+            return Statement{std::move(stmt)};
+        }
+        match(TokenType::KW_COLUMN);
+        stmt.action = AlterTableStmt::Action::RENAME_COLUMN;
+        auto old_col = parse_identifier("old column name");
+        if (!old_col) return std::unexpected(old_col.error());
+        if (auto to = expect(TokenType::KW_TO, "TO"); !to) return std::unexpected(to.error());
+        auto new_col = parse_identifier("new column name");
+        if (!new_col) return std::unexpected(new_col.error());
+        stmt.column_name = std::move(*old_col);
+        stmt.new_name = std::move(*new_col);
+        return Statement{std::move(stmt)};
+    }
+
+    return make_error(ErrorCode::SyntaxError,
+                      "Expected ADD, DROP, or RENAME after ALTER TABLE");
+}
+
+Result<std::vector<SelectItem>> Parser::parse_returning_clause()
+{
+    std::vector<SelectItem> items;
+    do {
+        if (match(TokenType::STAR)) {
+            items.push_back(SelectItem{true, nullptr, std::nullopt, ""});
+        } else {
+            auto expr = parse_expr();
+            if (!expr) return std::unexpected(expr.error());
+            std::optional<std::string> alias;
+            if (match(TokenType::KW_AS)) {
+                auto a = parse_identifier("column alias");
+                if (!a) return std::unexpected(a.error());
+                alias = std::move(*a);
+            } else if (check(TokenType::IDENTIFIER)) {
+                alias = advance().text;
+            }
+            items.push_back(SelectItem{false, std::move(*expr), std::move(alias), ""});
+        }
+    } while (match(TokenType::COMMA));
+    return items;
 }
 
 Result<Statement> Parser::parse_insert()
@@ -458,17 +782,134 @@ Result<Statement> Parser::parse_insert()
         stmt.rows.push_back(std::move(row));
     } while (match(TokenType::COMMA));
 
+    // Optional ON CONFLICT [(col1, ...)] DO NOTHING | DO UPDATE SET ...
+    if (match(TokenType::KW_ON)) {
+        if (auto cf = expect(TokenType::KW_CONFLICT, "CONFLICT"); !cf) {
+            return std::unexpected(cf.error());
+        }
+        if (match(TokenType::LPAREN)) {
+            do {
+                auto cn = parse_identifier("conflict column");
+                if (!cn) return std::unexpected(cn.error());
+                stmt.on_conflict.conflict_columns.push_back(std::move(*cn));
+            } while (match(TokenType::COMMA));
+            if (auto rp = expect(TokenType::RPAREN, "')'"); !rp) return std::unexpected(rp.error());
+        }
+        if (auto d = expect(TokenType::KW_DO, "DO"); !d) return std::unexpected(d.error());
+        if (match(TokenType::KW_NOTHING)) {
+            stmt.on_conflict.action = OnConflictClause::Action::DO_NOTHING;
+        } else if (match(TokenType::KW_UPDATE)) {
+            if (auto s = expect(TokenType::KW_SET, "SET"); !s) return std::unexpected(s.error());
+            stmt.on_conflict.action = OnConflictClause::Action::DO_UPDATE;
+            do {
+                auto cname = parse_identifier("column name");
+                if (!cname) return std::unexpected(cname.error());
+                if (auto eq = expect(TokenType::EQ, "'='"); !eq) return std::unexpected(eq.error());
+                auto val = parse_expr();
+                if (!val) return std::unexpected(val.error());
+                stmt.on_conflict.update_assignments.push_back(
+                    Assignment{std::move(*cname), std::move(*val)});
+            } while (match(TokenType::COMMA));
+        } else {
+            return make_error(ErrorCode::SyntaxError, "Expected NOTHING or UPDATE after DO");
+        }
+    }
+
+    if (match(TokenType::KW_RETURNING)) {
+        auto ret = parse_returning_clause();
+        if (!ret) return std::unexpected(ret.error());
+        stmt.returning = std::move(*ret);
+    }
+
     return Statement{std::move(stmt)};
+}
+
+Result<Statement> Parser::parse_with()
+{
+    advance(); // WITH
+    std::vector<CteDef> ctes;
+    do {
+        auto name = parse_identifier("CTE name");
+        if (!name) return std::unexpected(name.error());
+        if (auto as_tok = expect(TokenType::KW_AS, "AS"); !as_tok) {
+            return std::unexpected(as_tok.error());
+        }
+        if (auto lp = expect(TokenType::LPAREN, "'('"); !lp) {
+            return std::unexpected(lp.error());
+        }
+        auto sub = parse_select_stmt();
+        if (!sub) return std::unexpected(sub.error());
+        if (auto rp = expect(TokenType::RPAREN, "')'"); !rp) {
+            return std::unexpected(rp.error());
+        }
+        ctes.push_back(CteDef{std::move(*name), std::make_unique<SelectStmt>(std::move(*sub))});
+    } while (match(TokenType::COMMA));
+
+    auto main_select = parse_select_stmt();
+    if (!main_select) return std::unexpected(main_select.error());
+    main_select->ctes = std::move(ctes);
+    return Statement{std::move(*main_select)};
+}
+
+Result<TableRef> Parser::parse_table_ref()
+{
+    TableRef ref{};
+    if (match(TokenType::LPAREN)) {
+        auto sub = parse_select_stmt();
+        if (!sub) return std::unexpected(sub.error());
+        if (auto rp = expect(TokenType::RPAREN, "')'"); !rp) {
+            return std::unexpected(rp.error());
+        }
+        ref.subquery = std::make_unique<SelectStmt>(std::move(*sub));
+        if (match(TokenType::KW_AS)) {
+            auto a = parse_identifier("subquery alias");
+            if (!a) return std::unexpected(a.error());
+            ref.alias = std::move(*a);
+        } else if (check(TokenType::IDENTIFIER)) {
+            ref.alias = advance().text;
+        }
+        return ref;
+    }
+
+    auto tname = parse_identifier("table name");
+    if (!tname) return std::unexpected(tname.error());
+    ref.table_name = std::move(*tname);
+    if (match(TokenType::KW_AS)) {
+        auto a = parse_identifier("table alias");
+        if (!a) return std::unexpected(a.error());
+        ref.alias = std::move(*a);
+    } else if (check(TokenType::IDENTIFIER)) {
+        ref.alias = advance().text;
+    }
+    return ref;
 }
 
 Result<Statement> Parser::parse_select()
 {
-    advance(); // SELECT
+    auto sel = parse_select_stmt();
+    if (!sel) return std::unexpected(sel.error());
+    return Statement{std::move(*sel)};
+}
+
+Result<SelectStmt> Parser::parse_select_stmt()
+{
+    if (auto sel_tok = expect(TokenType::KW_SELECT, "SELECT"); !sel_tok) {
+        return std::unexpected(sel_tok.error());
+    }
     SelectStmt stmt{};
+    if (match(TokenType::KW_DISTINCT)) {
+        stmt.distinct = true;
+    }
 
     do {
         if (match(TokenType::STAR)) {
-            stmt.select_list.push_back(SelectItem{true, nullptr, std::nullopt});
+            stmt.select_list.push_back(SelectItem{true, nullptr, std::nullopt, ""});
+        } else if (check(TokenType::IDENTIFIER) && peek(1).type == TokenType::DOT &&
+                   peek(2).type == TokenType::STAR) {
+            std::string tbl = advance().text;
+            advance(); // '.'
+            advance(); // '*'
+            stmt.select_list.push_back(SelectItem{true, nullptr, std::nullopt, std::move(tbl)});
         } else {
             auto expr = parse_expr();
             if (!expr) return std::unexpected(expr.error());
@@ -480,14 +921,69 @@ Result<Statement> Parser::parse_select()
             } else if (check(TokenType::IDENTIFIER)) {
                 alias = advance().text;
             }
-            stmt.select_list.push_back(SelectItem{false, std::move(*expr), std::move(alias)});
+            stmt.select_list.push_back(SelectItem{false, std::move(*expr), std::move(alias), ""});
         }
     } while (match(TokenType::COMMA));
 
-    if (auto from = expect(TokenType::KW_FROM, "FROM"); !from) return std::unexpected(from.error());
-    auto tname = parse_identifier("table name");
-    if (!tname) return std::unexpected(tname.error());
-    stmt.table_name = std::move(*tname);
+    if (match(TokenType::KW_FROM)) {
+        auto first_ref = parse_table_ref();
+        if (!first_ref) return std::unexpected(first_ref.error());
+        if (first_ref->subquery == nullptr) {
+            stmt.table_name = first_ref->table_name;
+        }
+        stmt.from_table = std::move(*first_ref);
+
+        // Parse zero or more JOINs (including comma cross-joins)
+        while (true) {
+            if (match(TokenType::COMMA)) {
+                auto right = parse_table_ref();
+                if (!right) return std::unexpected(right.error());
+                stmt.joins.push_back(JoinClause{JoinType::CROSS, std::move(*right), nullptr});
+                continue;
+            }
+            std::optional<JoinType> jtype;
+            if (match(TokenType::KW_CROSS)) {
+                if (auto j = expect(TokenType::KW_JOIN, "JOIN"); !j) {
+                    return std::unexpected(j.error());
+                }
+                jtype = JoinType::CROSS;
+            } else if (match(TokenType::KW_INNER)) {
+                if (auto j = expect(TokenType::KW_JOIN, "JOIN"); !j) {
+                    return std::unexpected(j.error());
+                }
+                jtype = JoinType::INNER;
+            } else if (match(TokenType::KW_LEFT)) {
+                match(TokenType::KW_OUTER);
+                if (auto j = expect(TokenType::KW_JOIN, "JOIN"); !j) {
+                    return std::unexpected(j.error());
+                }
+                jtype = JoinType::LEFT;
+            } else if (match(TokenType::KW_RIGHT)) {
+                match(TokenType::KW_OUTER);
+                if (auto j = expect(TokenType::KW_JOIN, "JOIN"); !j) {
+                    return std::unexpected(j.error());
+                }
+                jtype = JoinType::RIGHT;
+            } else if (match(TokenType::KW_JOIN)) {
+                jtype = JoinType::INNER;
+            } else {
+                break;
+            }
+
+            auto right = parse_table_ref();
+            if (!right) return std::unexpected(right.error());
+            ExprPtr on_cond;
+            if (*jtype != JoinType::CROSS) {
+                if (auto on_tok = expect(TokenType::KW_ON, "ON"); !on_tok) {
+                    return std::unexpected(on_tok.error());
+                }
+                auto cond = parse_expr();
+                if (!cond) return std::unexpected(cond.error());
+                on_cond = std::move(*cond);
+            }
+            stmt.joins.push_back(JoinClause{*jtype, std::move(*right), std::move(on_cond)});
+        }
+    }
 
     if (match(TokenType::KW_WHERE)) {
         auto where = parse_expr();
@@ -495,34 +991,69 @@ Result<Statement> Parser::parse_select()
         stmt.where_clause = std::move(*where);
     }
 
+    if (match(TokenType::KW_GROUP)) {
+        if (auto by = expect(TokenType::KW_BY, "BY"); !by) return std::unexpected(by.error());
+        do {
+            auto gexpr = parse_expr();
+            if (!gexpr) return std::unexpected(gexpr.error());
+            stmt.group_by.push_back(std::move(*gexpr));
+        } while (match(TokenType::COMMA));
+    }
+
+    if (match(TokenType::KW_HAVING)) {
+        auto hav = parse_expr();
+        if (!hav) return std::unexpected(hav.error());
+        stmt.having_clause = std::move(*hav);
+    }
+
     if (match(TokenType::KW_ORDER)) {
         if (auto by = expect(TokenType::KW_BY, "BY"); !by) return std::unexpected(by.error());
         do {
-            auto col = parse_identifier("ORDER BY column");
-            if (!col) return std::unexpected(col.error());
+            auto expr = parse_expr();
+            if (!expr) return std::unexpected(expr.error());
             bool asc = true;
             if (match(TokenType::KW_ASC)) {
                 asc = true;
             } else if (match(TokenType::KW_DESC)) {
                 asc = false;
             }
-            stmt.order_by.push_back(OrderByItem{std::move(*col), asc});
+            std::string col_name;
+            if (const auto* cr = std::get_if<ColumnRefExpr>(&(*expr)->node)) {
+                col_name = cr->table_name.empty() ? cr->column_name
+                                                  : (cr->table_name + "." + cr->column_name);
+            }
+            stmt.order_by.push_back(OrderByItem{std::move(col_name), asc, std::move(*expr)});
         } while (match(TokenType::COMMA));
     }
 
-    if (match(TokenType::KW_LIMIT)) {
-        auto lim = expect(TokenType::INT_LITERAL, "LIMIT integer");
-        if (!lim) return std::unexpected(lim.error());
-        uint64_t val = 0;
-        const auto [ptr, ec] =
-            std::from_chars(lim->text.data(), lim->text.data() + lim->text.size(), val);
-        if (ec != std::errc{} || ptr != lim->text.data() + lim->text.size()) {
-            return make_error(ErrorCode::SyntaxError, "Invalid LIMIT value: " + lim->text);
+    // Parse optional LIMIT and OFFSET in either order.
+    for (int i = 0; i < 2; ++i) {
+        if (match(TokenType::KW_LIMIT)) {
+            auto lim = expect(TokenType::INT_LITERAL, "LIMIT integer");
+            if (!lim) return std::unexpected(lim.error());
+            uint64_t val = 0;
+            const auto [ptr, ec] =
+                std::from_chars(lim->text.data(), lim->text.data() + lim->text.size(), val);
+            if (ec != std::errc{} || ptr != lim->text.data() + lim->text.size()) {
+                return make_error(ErrorCode::SyntaxError, "Invalid LIMIT value: " + lim->text);
+            }
+            stmt.limit = val;
+        } else if (match(TokenType::KW_OFFSET)) {
+            auto off = expect(TokenType::INT_LITERAL, "OFFSET integer");
+            if (!off) return std::unexpected(off.error());
+            uint64_t val = 0;
+            const auto [ptr, ec] =
+                std::from_chars(off->text.data(), off->text.data() + off->text.size(), val);
+            if (ec != std::errc{} || ptr != off->text.data() + off->text.size()) {
+                return make_error(ErrorCode::SyntaxError, "Invalid OFFSET value: " + off->text);
+            }
+            stmt.offset = val;
+        } else {
+            break;
         }
-        stmt.limit = val;
     }
 
-    return Statement{std::move(stmt)};
+    return stmt;
 }
 
 Result<Statement> Parser::parse_update()
@@ -551,6 +1082,12 @@ Result<Statement> Parser::parse_update()
         stmt.where_clause = std::move(*where);
     }
 
+    if (match(TokenType::KW_RETURNING)) {
+        auto ret = parse_returning_clause();
+        if (!ret) return std::unexpected(ret.error());
+        stmt.returning = std::move(*ret);
+    }
+
     return Statement{std::move(stmt)};
 }
 
@@ -568,6 +1105,12 @@ Result<Statement> Parser::parse_delete()
         auto where = parse_expr();
         if (!where) return std::unexpected(where.error());
         stmt.where_clause = std::move(*where);
+    }
+
+    if (match(TokenType::KW_RETURNING)) {
+        auto ret = parse_returning_clause();
+        if (!ret) return std::unexpected(ret.error());
+        stmt.returning = std::move(*ret);
     }
 
     return Statement{std::move(stmt)};
@@ -662,6 +1205,70 @@ Result<ExprPtr> Parser::parse_comparison()
         }});
     }
 
+    // Handle [NOT] IN (...), [NOT] BETWEEN low AND high, [NOT] LIKE/ILIKE pattern
+    const bool negated_pred =
+        check(TokenType::KW_NOT) &&
+        (peek(1).type == TokenType::KW_IN || peek(1).type == TokenType::KW_BETWEEN ||
+         peek(1).type == TokenType::KW_LIKE || peek(1).type == TokenType::KW_ILIKE);
+    if (negated_pred) {
+        advance(); // NOT
+    }
+
+    if (match(TokenType::KW_IN)) {
+        if (auto lp = expect(TokenType::LPAREN, "'('"); !lp) return std::unexpected(lp.error());
+        if (check(TokenType::KW_SELECT) || check(TokenType::KW_WITH)) {
+            std::unique_ptr<SelectStmt> sub;
+            if (check(TokenType::KW_WITH)) {
+                auto ws = parse_with();
+                if (!ws) return std::unexpected(ws.error());
+                sub = std::make_unique<SelectStmt>(std::get<SelectStmt>(std::move(*ws)));
+            } else {
+                auto ss = parse_select_stmt();
+                if (!ss) return std::unexpected(ss.error());
+                sub = std::make_unique<SelectStmt>(std::move(*ss));
+            }
+            if (auto rp = expect(TokenType::RPAREN, "')'"); !rp) return std::unexpected(rp.error());
+            return std::make_unique<Expr>(
+                Expr{InSubqueryExpr{std::move(*lhs), std::move(sub), negated_pred}});
+        }
+        std::vector<ExprPtr> list;
+        if (!check(TokenType::RPAREN)) {
+            do {
+                auto item = parse_expr();
+                if (!item) return item;
+                list.push_back(std::move(*item));
+            } while (match(TokenType::COMMA));
+        }
+        if (auto rp = expect(TokenType::RPAREN, "')'"); !rp) return std::unexpected(rp.error());
+        return std::make_unique<Expr>(
+            Expr{InListExpr{std::move(*lhs), std::move(list), negated_pred}});
+    }
+
+    if (match(TokenType::KW_BETWEEN)) {
+        auto low = parse_additive();
+        if (!low) return low;
+        if (auto a = expect(TokenType::KW_AND, "AND"); !a) return std::unexpected(a.error());
+        auto high = parse_additive();
+        if (!high) return high;
+        return std::make_unique<Expr>(
+            Expr{BetweenExpr{std::move(*lhs), std::move(*low), std::move(*high), negated_pred}});
+    }
+
+    if (match(TokenType::KW_LIKE)) {
+        auto rhs = parse_additive();
+        if (!rhs) return rhs;
+        return std::make_unique<Expr>(Expr{BinaryExpr{
+            negated_pred ? BinaryOp::NOT_LIKE : BinaryOp::LIKE, std::move(*lhs), std::move(*rhs)}});
+    }
+
+    if (match(TokenType::KW_ILIKE)) {
+        auto rhs = parse_additive();
+        if (!rhs) return rhs;
+        return std::make_unique<Expr>(
+            Expr{BinaryExpr{negated_pred ? BinaryOp::NOT_ILIKE : BinaryOp::ILIKE, std::move(*lhs),
+                            std::move(*rhs)}});
+    }
+
     std::optional<BinaryOp> op;
     switch (peek().type) {
     case TokenType::EQ:
@@ -701,12 +1308,20 @@ Result<ExprPtr> Parser::parse_additive()
     auto lhs = parse_multiplicative();
     if (!lhs) return lhs;
     std::size_t chain_len = 0;
-    while (check(TokenType::PLUS) || check(TokenType::MINUS)) {
+    while (check(TokenType::PLUS) || check(TokenType::MINUS) || check(TokenType::CONCAT)) {
         if (++chain_len > MAX_EXPR_DEPTH) {
             return make_error(ErrorCode::SyntaxError,
                               "Expression chain exceeds maximum depth");
         }
-        const BinaryOp op = match(TokenType::PLUS) ? BinaryOp::ADD : (advance(), BinaryOp::SUB);
+        BinaryOp op = BinaryOp::ADD;
+        if (match(TokenType::PLUS)) {
+            op = BinaryOp::ADD;
+        } else if (match(TokenType::MINUS)) {
+            op = BinaryOp::SUB;
+        } else {
+            advance();
+            op = BinaryOp::CONCAT;
+        }
         auto rhs = parse_multiplicative();
         if (!rhs) return rhs;
         lhs = std::make_unique<Expr>(
@@ -801,6 +1416,15 @@ Result<ExprPtr> Parser::parse_primary()
         std::string s = advance().text;
         return std::make_unique<Expr>(Expr{LiteralExpr{Value{std::move(s)}}});
     }
+    case TokenType::BLOB_LITERAL: {
+        std::string hex = advance().text;
+        auto blob = parse_hex_blob(hex);
+        if (!blob.has_value()) {
+            return make_error(ErrorCode::SyntaxError,
+                              "Invalid hex blob literal X'" + hex + "'");
+        }
+        return std::make_unique<Expr>(Expr{LiteralExpr{Value{std::move(*blob)}}});
+    }
     case TokenType::KW_TRUE:
         advance();
         return std::make_unique<Expr>(Expr{LiteralExpr{Value{true}}});
@@ -810,17 +1434,141 @@ Result<ExprPtr> Parser::parse_primary()
     case TokenType::KW_NULL:
         advance();
         return std::make_unique<Expr>(Expr{LiteralExpr{Value{std::monostate{}}}});
+    case TokenType::PARAM_QMARK: {
+        advance();
+        const uint32_t idx = next_qmark_param_++;
+        if (idx + 1 > max_param_index_) {
+            max_param_index_ = idx + 1;
+        }
+        return std::make_unique<Expr>(Expr{ParamExpr{idx}});
+    }
+    case TokenType::PARAM_DOLLAR: {
+        std::string num = advance().text;
+        uint32_t one_based = 0;
+        const auto [ptr, ec] =
+            std::from_chars(num.data(), num.data() + num.size(), one_based);
+        if (ec != std::errc{} || ptr != num.data() + num.size() || one_based == 0) {
+            return make_error(ErrorCode::SyntaxError,
+                              "Invalid parameter index '$" + num + "' (must be >= 1)");
+        }
+        if (one_based > max_param_index_) {
+            max_param_index_ = one_based;
+        }
+        return std::make_unique<Expr>(Expr{ParamExpr{one_based - 1}});
+    }
+    case TokenType::KW_CAST: {
+        advance(); // CAST
+        if (auto lp = expect(TokenType::LPAREN, "'('"); !lp) return std::unexpected(lp.error());
+        auto inner = parse_expr();
+        if (!inner) return inner;
+        if (auto as_tok = expect(TokenType::KW_AS, "AS"); !as_tok) {
+            return std::unexpected(as_tok.error());
+        }
+        auto target = parse_data_type();
+        if (!target) return std::unexpected(target.error());
+        if (auto rp = expect(TokenType::RPAREN, "')'"); !rp) return std::unexpected(rp.error());
+        return std::make_unique<Expr>(Expr{CastExpr{std::move(*inner), *target}});
+    }
+    case TokenType::KW_CASE: {
+        advance(); // CASE
+        CaseExpr ce{};
+        if (!check(TokenType::KW_WHEN)) {
+            auto op = parse_expr();
+            if (!op) return op;
+            ce.operand = std::move(*op);
+        }
+        while (match(TokenType::KW_WHEN)) {
+            auto w = parse_expr();
+            if (!w) return w;
+            if (auto t = expect(TokenType::KW_THEN, "THEN"); !t) {
+                return std::unexpected(t.error());
+            }
+            auto th = parse_expr();
+            if (!th) return th;
+            ce.branches.push_back(CaseWhenBranch{std::move(*w), std::move(*th)});
+        }
+        if (ce.branches.empty()) {
+            return make_error(ErrorCode::SyntaxError,
+                              "CASE expression requires at least one WHEN branch");
+        }
+        if (match(TokenType::KW_ELSE)) {
+            auto el = parse_expr();
+            if (!el) return el;
+            ce.else_expr = std::move(*el);
+        }
+        if (auto end_tok = expect(TokenType::KW_END, "END"); !end_tok) {
+            return std::unexpected(end_tok.error());
+        }
+        return std::make_unique<Expr>(Expr{std::move(ce)});
+    }
+    case TokenType::KW_EXISTS: {
+        advance(); // EXISTS
+        if (auto lp = expect(TokenType::LPAREN, "'('"); !lp) return std::unexpected(lp.error());
+        std::unique_ptr<SelectStmt> sub;
+        if (check(TokenType::KW_WITH)) {
+            auto ws = parse_with();
+            if (!ws) return std::unexpected(ws.error());
+            sub = std::make_unique<SelectStmt>(std::get<SelectStmt>(std::move(*ws)));
+        } else {
+            auto ss = parse_select_stmt();
+            if (!ss) return std::unexpected(ss.error());
+            sub = std::make_unique<SelectStmt>(std::move(*ss));
+        }
+        if (auto rp = expect(TokenType::RPAREN, "')'"); !rp) return std::unexpected(rp.error());
+        return std::make_unique<Expr>(Expr{ExistsExpr{std::move(sub), false}});
+    }
+    case TokenType::KW_LEFT:
+    case TokenType::KW_RIGHT:
     case TokenType::IDENTIFIER: {
         std::string first = advance().text;
+        if (match(TokenType::LPAREN)) {
+            FunctionCallExpr fn{};
+            fn.name = to_lower_ascii(first);
+            if (!check(TokenType::RPAREN)) {
+                if (match(TokenType::STAR)) {
+                    fn.is_star = true;
+                } else {
+                    if (match(TokenType::KW_DISTINCT)) {
+                        fn.distinct = true;
+                    }
+                    do {
+                        auto arg = parse_expr();
+                        if (!arg) return arg;
+                        fn.args.push_back(std::move(*arg));
+                    } while (match(TokenType::COMMA));
+                }
+            }
+            if (auto rp = expect(TokenType::RPAREN, "')'"); !rp) {
+                return std::unexpected(rp.error());
+            }
+            return std::make_unique<Expr>(Expr{std::move(fn)});
+        }
         if (match(TokenType::DOT)) {
             auto second = parse_identifier("column name");
             if (!second) return std::unexpected(second.error());
-            return std::make_unique<Expr>(Expr{ColumnRefExpr{std::move(first), std::move(*second)}});
+            return std::make_unique<Expr>(
+                Expr{ColumnRefExpr{std::move(first), std::move(*second)}});
         }
         return std::make_unique<Expr>(Expr{ColumnRefExpr{"", std::move(first)}});
     }
     case TokenType::LPAREN: {
         advance();
+        if (check(TokenType::KW_SELECT) || check(TokenType::KW_WITH)) {
+            std::unique_ptr<SelectStmt> sub;
+            if (check(TokenType::KW_WITH)) {
+                auto ws = parse_with();
+                if (!ws) return std::unexpected(ws.error());
+                sub = std::make_unique<SelectStmt>(std::get<SelectStmt>(std::move(*ws)));
+            } else {
+                auto ss = parse_select_stmt();
+                if (!ss) return std::unexpected(ss.error());
+                sub = std::make_unique<SelectStmt>(std::move(*ss));
+            }
+            if (auto rp = expect(TokenType::RPAREN, "')'"); !rp) {
+                return std::unexpected(rp.error());
+            }
+            return std::make_unique<Expr>(Expr{SubqueryExpr{std::move(sub)}});
+        }
         auto inner = parse_expr();
         if (!inner) return inner;
         if (auto rp = expect(TokenType::RPAREN, "')'"); !rp) {

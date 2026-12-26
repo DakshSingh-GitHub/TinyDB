@@ -1,4 +1,13 @@
-export type WireDataType = "NULL" | "INT64" | "DOUBLE" | "VARCHAR" | "BOOL";
+export type WireDataType =
+  | "NULL"
+  | "INT64"
+  | "DOUBLE"
+  | "VARCHAR"
+  | "BOOL"
+  | "BLOB"
+  | "TIMESTAMP"
+  | "DATE"
+  | "JSON";
 
 export interface WireCell {
   type: WireDataType;

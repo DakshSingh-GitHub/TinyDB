@@ -59,6 +59,57 @@ Result<QueryResult> Session::execute(std::string_view sql)
     return db_->execute_on_session(*this, sql);
 }
 
+Result<PreparedStatementInfo> Session::prepare(std::string_view sql)
+{
+    std::lock_guard<std::mutex> lock(session_mutex_);
+    auto parsed = query::Parser::parse_prepared(sql);
+    if (!parsed) {
+        return std::unexpected(parsed.error());
+    }
+    const uint64_t id = next_prepared_id_++;
+    const uint32_t param_count = parsed->second;
+    prepared_stmts_.emplace(id, PreparedEntry{std::move(parsed->first), param_count});
+    return PreparedStatementInfo{id, param_count};
+}
+
+Result<QueryResult> Session::execute_prepared(uint64_t stmt_id, std::span<const Value> params)
+{
+    std::lock_guard<std::mutex> lock(session_mutex_);
+    auto it = prepared_stmts_.find(stmt_id);
+    if (it == prepared_stmts_.end()) {
+        return make_error(ErrorCode::InvalidArgument,
+                          "Unknown prepared statement id: " + std::to_string(stmt_id));
+    }
+    if (params.size() < it->second.param_count) {
+        return make_error(ErrorCode::InvalidArgument,
+                          "Prepared statement expects at least " +
+                              std::to_string(it->second.param_count) + " parameter(s), got " +
+                              std::to_string(params.size()));
+    }
+    const auto start = std::chrono::steady_clock::now();
+    if (auto auth_res = auth::authorize_statement(principal_, it->second.stmt); !auth_res) {
+        return std::unexpected(auth_res.error());
+    }
+    std::vector<Value> param_vec(params.begin(), params.end());
+    auto res = db_->execute_statement_on_session(*this, it->second.stmt, &param_vec);
+    if (!res) {
+        return res;
+    }
+    const auto end = std::chrono::steady_clock::now();
+    res->elapsed_ms = std::chrono::duration<double, std::milli>(end - start).count();
+    return res;
+}
+
+Result<void> Session::close_prepared(uint64_t stmt_id)
+{
+    std::lock_guard<std::mutex> lock(session_mutex_);
+    if (prepared_stmts_.erase(stmt_id) == 0) {
+        return make_error(ErrorCode::InvalidArgument,
+                          "Unknown prepared statement id: " + std::to_string(stmt_id));
+    }
+    return {};
+}
+
 Result<std::string> Session::explain(std::string_view sql) const
 {
     std::lock_guard<std::mutex> lock(session_mutex_);
@@ -212,211 +263,9 @@ Result<QueryResult> Database::execute_on_session(Session& session, std::string_v
 
     QueryResult last_result{};
     for (const auto& stmt : *stmts) {
-        const bool is_ddl_or_vacuum =
-            std::holds_alternative<query::CreateTableStmt>(stmt) ||
-            std::holds_alternative<query::DropTableStmt>(stmt) ||
-            std::holds_alternative<query::CreateIndexStmt>(stmt) ||
-            std::holds_alternative<query::VacuumStmt>(stmt) ||
-            std::holds_alternative<query::RollbackPreparedStmt>(stmt);
-        const bool is_catalog_tcl =
-            session.active_txn_ != nullptr && session.active_txn_->touched_catalog &&
-            (std::holds_alternative<query::CommitStmt>(stmt) ||
-             std::holds_alternative<query::RollbackStmt>(stmt) ||
-             std::holds_alternative<query::RollbackToSavepointStmt>(stmt));
-
-        std::unique_lock<std::shared_mutex> exclusive_lk(schema_latch_, std::defer_lock);
-        std::shared_lock<std::shared_mutex> shared_lk(schema_latch_, std::defer_lock);
-        if (is_ddl_or_vacuum || is_catalog_tcl) {
-            exclusive_lk.lock();
-        } else {
-            shared_lk.lock();
-        }
-
-        if (const auto* begin_stmt = std::get_if<query::BeginStmt>(&stmt)) {
-            if (session.active_txn_ != nullptr) {
-                return make_error(ErrorCode::InvalidArgument,
-                                  "A transaction is already active (nested BEGIN not supported)");
-            }
-            const auto iso = begin_stmt->isolation_level.value_or(session.isolation_level_);
-            auto txn = txn_manager_->begin(iso);
-            if (!txn) {
-                return std::unexpected(txn.error());
-            }
-            session.active_txn_ = *txn;
-            last_result = QueryResult{};
-            last_result.message = "Transaction started";
-            continue;
-        }
-
-        if (const auto* set_iso = std::get_if<query::SetIsolationLevelStmt>(&stmt)) {
-            session.isolation_level_ = set_iso->isolation_level;
-            if (session.active_txn_ != nullptr) {
-                session.active_txn_->isolation_level = set_iso->isolation_level;
-                txn_manager_->mvcc_manager().update_isolation(session.active_txn_->txn_id,
-                                                              set_iso->isolation_level);
-            }
-            last_result = QueryResult{};
-            last_result.message = "Isolation level updated";
-            continue;
-        }
-
-        if (std::holds_alternative<query::CommitStmt>(stmt)) {
-            if (session.active_txn_ == nullptr) {
-                return make_error(ErrorCode::InvalidArgument, "No active transaction to COMMIT");
-            }
-            const bool need_reload_on_abort = session.active_txn_->touched_catalog;
-            auto res = txn_manager_->commit(*session.active_txn_);
-            session.active_txn_ = nullptr;
-            if (!res) {
-                if (need_reload_on_abort) {
-                    (void)catalog_->reload();
-                }
-                return std::unexpected(res.error());
-            }
-            last_result = QueryResult{};
-            last_result.message = "Transaction committed";
-            continue;
-        }
-
-        if (std::holds_alternative<query::RollbackStmt>(stmt)) {
-            if (session.active_txn_ == nullptr) {
-                return make_error(ErrorCode::InvalidArgument, "No active transaction to ROLLBACK");
-            }
-            const bool need_reload = session.active_txn_->touched_catalog;
-            auto res = txn_manager_->abort(*session.active_txn_);
-            session.active_txn_ = nullptr;
-            if (!res) {
-                return std::unexpected(res.error());
-            }
-            if (need_reload) {
-                if (auto reload_res = catalog_->reload(); !reload_res) {
-                    return std::unexpected(reload_res.error());
-                }
-            }
-            last_result = QueryResult{};
-            last_result.message = "Transaction rolled back";
-            continue;
-        }
-
-        if (const auto* sp = std::get_if<query::SavepointStmt>(&stmt)) {
-            if (session.active_txn_ == nullptr) {
-                return make_error(ErrorCode::InvalidArgument,
-                                  "SAVEPOINT requires an active transaction");
-            }
-            if (auto res = txn_manager_->savepoint(*session.active_txn_, sp->name); !res) {
-                return std::unexpected(res.error());
-            }
-            last_result = QueryResult{};
-            last_result.message = "Savepoint '" + sp->name + "' created";
-            continue;
-        }
-
-        if (const auto* rel = std::get_if<query::ReleaseSavepointStmt>(&stmt)) {
-            if (session.active_txn_ == nullptr) {
-                return make_error(ErrorCode::InvalidArgument,
-                                  "RELEASE SAVEPOINT requires an active transaction");
-            }
-            if (auto res = txn_manager_->release_savepoint(*session.active_txn_, rel->name);
-                !res) {
-                return std::unexpected(res.error());
-            }
-            last_result = QueryResult{};
-            last_result.message = "Savepoint '" + rel->name + "' released";
-            continue;
-        }
-
-        if (const auto* rb_to = std::get_if<query::RollbackToSavepointStmt>(&stmt)) {
-            if (session.active_txn_ == nullptr) {
-                return make_error(ErrorCode::InvalidArgument,
-                                  "ROLLBACK TO SAVEPOINT requires an active transaction");
-            }
-            const bool need_reload = session.active_txn_->touched_catalog;
-            if (auto res = txn_manager_->rollback_to_savepoint(*session.active_txn_, rb_to->name);
-                !res) {
-                return std::unexpected(res.error());
-            }
-            if (need_reload) {
-                if (auto reload_res = catalog_->reload(); !reload_res) {
-                    return std::unexpected(reload_res.error());
-                }
-            }
-            last_result = QueryResult{};
-            last_result.message = "Rolled back to savepoint '" + rb_to->name + "'";
-            continue;
-        }
-
-        if (const auto* prep = std::get_if<query::PrepareTransactionStmt>(&stmt)) {
-            if (session.active_txn_ == nullptr) {
-                return make_error(ErrorCode::InvalidArgument,
-                                  "PREPARE TRANSACTION requires an active transaction");
-            }
-            auto res = txn_manager_->prepare(*session.active_txn_, prep->gid);
-            if (!res) {
-                return std::unexpected(res.error());
-            }
-            session.active_txn_ = nullptr;
-            last_result = QueryResult{};
-            last_result.message = "Transaction prepared: " + prep->gid;
-            continue;
-        }
-
-        if (const auto* cp = std::get_if<query::CommitPreparedStmt>(&stmt)) {
-            if (auto res = txn_manager_->commit_prepared(cp->gid); !res) {
-                return std::unexpected(res.error());
-            }
-            last_result = QueryResult{};
-            last_result.message = "Prepared transaction committed: " + cp->gid;
-            continue;
-        }
-
-        if (const auto* rp = std::get_if<query::RollbackPreparedStmt>(&stmt)) {
-            if (auto res = txn_manager_->rollback_prepared(rp->gid); !res) {
-                return std::unexpected(res.error());
-            }
-            if (auto reload_res = catalog_->reload(); !reload_res) {
-                return std::unexpected(reload_res.error());
-            }
-            last_result = QueryResult{};
-            last_result.message = "Prepared transaction rolled back: " + rp->gid;
-            continue;
-        }
-
-        if (std::holds_alternative<query::VacuumStmt>(stmt)) {
-            auto res = query_engine_->execute_statement(stmt, nullptr);
-            if (!res) {
-                return std::unexpected(res.error());
-            }
-            last_result = std::move(*res);
-            continue;
-        }
-
-        // Read-only SELECT: if in an explicit txn, run inside it; otherwise take a snapshot.
-        const bool is_read_only = std::holds_alternative<query::SelectStmt>(stmt);
-        if (session.active_txn_ != nullptr || is_read_only) {
-            auto res = query_engine_->execute_statement(stmt, session.active_txn_);
-            if (!res) {
-                return std::unexpected(res.error());
-            }
-            last_result = std::move(*res);
-            continue;
-        }
-
-        // Auto-commit implicit transaction for standalone DDL/DML statements.
-        auto implicit_txn = txn_manager_->begin(session.isolation_level_);
-        if (!implicit_txn) {
-            return std::unexpected(implicit_txn.error());
-        }
-        auto res = query_engine_->execute_statement(stmt, *implicit_txn);
+        auto res = execute_statement_on_session(session, stmt, nullptr);
         if (!res) {
-            const bool need_reload = (*implicit_txn)->touched_catalog;
-            (void)txn_manager_->abort(**implicit_txn);
-            if (need_reload) {
-                (void)catalog_->reload();
-            }
             return std::unexpected(res.error());
-        }
-        if (auto c = txn_manager_->commit(**implicit_txn); !c) {
-            return std::unexpected(c.error());
         }
         last_result = std::move(*res);
     }
@@ -425,6 +274,210 @@ Result<QueryResult> Database::execute_on_session(Session& session, std::string_v
     last_result.elapsed_ms =
         std::chrono::duration<double, std::milli>(end - start).count();
     return last_result;
+}
+
+Result<QueryResult> Database::execute_statement_on_session(Session& session,
+                                                           const query::Statement& stmt,
+                                                           const std::vector<Value>* params)
+{
+    const bool is_ddl_or_vacuum =
+        std::holds_alternative<query::CreateTableStmt>(stmt) ||
+        std::holds_alternative<query::DropTableStmt>(stmt) ||
+        std::holds_alternative<query::DropIndexStmt>(stmt) ||
+        std::holds_alternative<query::AlterTableStmt>(stmt) ||
+        std::holds_alternative<query::CreateIndexStmt>(stmt) ||
+        std::holds_alternative<query::VacuumStmt>(stmt) ||
+        std::holds_alternative<query::RollbackPreparedStmt>(stmt);
+    const bool is_catalog_tcl =
+        session.active_txn_ != nullptr && session.active_txn_->touched_catalog &&
+        (std::holds_alternative<query::CommitStmt>(stmt) ||
+         std::holds_alternative<query::RollbackStmt>(stmt) ||
+         std::holds_alternative<query::RollbackToSavepointStmt>(stmt));
+
+    std::unique_lock<std::shared_mutex> exclusive_lk(schema_latch_, std::defer_lock);
+    std::shared_lock<std::shared_mutex> shared_lk(schema_latch_, std::defer_lock);
+    if (is_ddl_or_vacuum || is_catalog_tcl) {
+        exclusive_lk.lock();
+    } else {
+        shared_lk.lock();
+    }
+
+    if (const auto* begin_stmt = std::get_if<query::BeginStmt>(&stmt)) {
+        if (session.active_txn_ != nullptr) {
+            return make_error(ErrorCode::InvalidArgument,
+                              "A transaction is already active (nested BEGIN not supported)");
+        }
+        const auto iso = begin_stmt->isolation_level.value_or(session.isolation_level_);
+        auto txn = txn_manager_->begin(iso);
+        if (!txn) {
+            return std::unexpected(txn.error());
+        }
+        session.active_txn_ = *txn;
+        QueryResult r{};
+        r.message = "Transaction started";
+        return r;
+    }
+
+    if (const auto* set_iso = std::get_if<query::SetIsolationLevelStmt>(&stmt)) {
+        session.isolation_level_ = set_iso->isolation_level;
+        if (session.active_txn_ != nullptr) {
+            session.active_txn_->isolation_level = set_iso->isolation_level;
+            txn_manager_->mvcc_manager().update_isolation(session.active_txn_->txn_id,
+                                                          set_iso->isolation_level);
+        }
+        QueryResult r{};
+        r.message = "Isolation level updated";
+        return r;
+    }
+
+    if (std::holds_alternative<query::CommitStmt>(stmt)) {
+        if (session.active_txn_ == nullptr) {
+            return make_error(ErrorCode::InvalidArgument, "No active transaction to COMMIT");
+        }
+        const bool need_reload_on_abort = session.active_txn_->touched_catalog;
+        auto res = txn_manager_->commit(*session.active_txn_);
+        session.active_txn_ = nullptr;
+        if (!res) {
+            if (need_reload_on_abort) {
+                (void)catalog_->reload();
+            }
+            return std::unexpected(res.error());
+        }
+        QueryResult r{};
+        r.message = "Transaction committed";
+        return r;
+    }
+
+    if (std::holds_alternative<query::RollbackStmt>(stmt)) {
+        if (session.active_txn_ == nullptr) {
+            return make_error(ErrorCode::InvalidArgument, "No active transaction to ROLLBACK");
+        }
+        const bool need_reload = session.active_txn_->touched_catalog;
+        auto res = txn_manager_->abort(*session.active_txn_);
+        session.active_txn_ = nullptr;
+        if (!res) {
+            return std::unexpected(res.error());
+        }
+        if (need_reload) {
+            if (auto reload_res = catalog_->reload(); !reload_res) {
+                return std::unexpected(reload_res.error());
+            }
+        }
+        QueryResult r{};
+        r.message = "Transaction rolled back";
+        return r;
+    }
+
+    if (const auto* sp = std::get_if<query::SavepointStmt>(&stmt)) {
+        if (session.active_txn_ == nullptr) {
+            return make_error(ErrorCode::InvalidArgument,
+                              "SAVEPOINT requires an active transaction");
+        }
+        if (auto res = txn_manager_->savepoint(*session.active_txn_, sp->name); !res) {
+            return std::unexpected(res.error());
+        }
+        QueryResult r{};
+        r.message = "Savepoint '" + sp->name + "' created";
+        return r;
+    }
+
+    if (const auto* rel = std::get_if<query::ReleaseSavepointStmt>(&stmt)) {
+        if (session.active_txn_ == nullptr) {
+            return make_error(ErrorCode::InvalidArgument,
+                              "RELEASE SAVEPOINT requires an active transaction");
+        }
+        if (auto res = txn_manager_->release_savepoint(*session.active_txn_, rel->name); !res) {
+            return std::unexpected(res.error());
+        }
+        QueryResult r{};
+        r.message = "Savepoint '" + rel->name + "' released";
+        return r;
+    }
+
+    if (const auto* rb_to = std::get_if<query::RollbackToSavepointStmt>(&stmt)) {
+        if (session.active_txn_ == nullptr) {
+            return make_error(ErrorCode::InvalidArgument,
+                              "ROLLBACK TO SAVEPOINT requires an active transaction");
+        }
+        const bool need_reload = session.active_txn_->touched_catalog;
+        if (auto res = txn_manager_->rollback_to_savepoint(*session.active_txn_, rb_to->name);
+            !res) {
+            return std::unexpected(res.error());
+        }
+        if (need_reload) {
+            if (auto reload_res = catalog_->reload(); !reload_res) {
+                return std::unexpected(reload_res.error());
+            }
+        }
+        QueryResult r{};
+        r.message = "Rolled back to savepoint '" + rb_to->name + "'";
+        return r;
+    }
+
+    if (const auto* prep = std::get_if<query::PrepareTransactionStmt>(&stmt)) {
+        if (session.active_txn_ == nullptr) {
+            return make_error(ErrorCode::InvalidArgument,
+                              "PREPARE TRANSACTION requires an active transaction");
+        }
+        auto res = txn_manager_->prepare(*session.active_txn_, prep->gid);
+        if (!res) {
+            return std::unexpected(res.error());
+        }
+        session.active_txn_ = nullptr;
+        QueryResult r{};
+        r.message = "Transaction prepared: " + prep->gid;
+        return r;
+    }
+
+    if (const auto* cp = std::get_if<query::CommitPreparedStmt>(&stmt)) {
+        if (auto res = txn_manager_->commit_prepared(cp->gid); !res) {
+            return std::unexpected(res.error());
+        }
+        QueryResult r{};
+        r.message = "Prepared transaction committed: " + cp->gid;
+        return r;
+    }
+
+    if (const auto* rp = std::get_if<query::RollbackPreparedStmt>(&stmt)) {
+        if (auto res = txn_manager_->rollback_prepared(rp->gid); !res) {
+            return std::unexpected(res.error());
+        }
+        if (auto reload_res = catalog_->reload(); !reload_res) {
+            return std::unexpected(reload_res.error());
+        }
+        QueryResult r{};
+        r.message = "Prepared transaction rolled back: " + rp->gid;
+        return r;
+    }
+
+    if (std::holds_alternative<query::VacuumStmt>(stmt)) {
+        return query_engine_->execute_statement(stmt, nullptr, params);
+    }
+
+    // Read-only SELECT: if in an explicit txn, run inside it; otherwise take a snapshot.
+    const bool is_read_only = std::holds_alternative<query::SelectStmt>(stmt);
+    if (session.active_txn_ != nullptr || is_read_only) {
+        return query_engine_->execute_statement(stmt, session.active_txn_, params);
+    }
+
+    // Auto-commit implicit transaction for standalone DDL/DML statements.
+    auto implicit_txn = txn_manager_->begin(session.isolation_level_);
+    if (!implicit_txn) {
+        return std::unexpected(implicit_txn.error());
+    }
+    auto res = query_engine_->execute_statement(stmt, *implicit_txn, params);
+    if (!res) {
+        const bool need_reload = (*implicit_txn)->touched_catalog;
+        (void)txn_manager_->abort(**implicit_txn);
+        if (need_reload) {
+            (void)catalog_->reload();
+        }
+        return std::unexpected(res.error());
+    }
+    if (auto c = txn_manager_->commit(**implicit_txn); !c) {
+        return std::unexpected(c.error());
+    }
+    return res;
 }
 
 Result<QueryResult> Database::execute(std::string_view sql)

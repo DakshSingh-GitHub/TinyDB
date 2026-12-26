@@ -4,6 +4,7 @@ import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
 import java.lang.foreign.ValueLayout;
 import java.nio.charset.StandardCharsets;
+import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.ReentrantLock;
@@ -55,6 +56,164 @@ public final class TinyDBSession implements AutoCloseable {
             }
         } finally {
             lock.unlock();
+        }
+    }
+
+    public record PreparedStatementInfo(long stmtId, int paramCount) {
+    }
+
+    public PreparedStatementInfo prepare(String sql) {
+        Objects.requireNonNull(sql, "sql must not be null");
+        requireNoNul(sql, "sql");
+        ensureOpenFastPath();
+
+        lock.lock();
+        try {
+            ensureOpenLocked();
+            try (Arena callArena = Arena.ofConfined()) {
+                MemorySegment sqlSeg = callArena.allocateFrom(sql, StandardCharsets.UTF_8);
+                MemorySegment outStmtId = callArena.allocate(ValueLayout.JAVA_LONG);
+                MemorySegment outParamCount = callArena.allocate(ValueLayout.JAVA_INT);
+                MemorySegment outErr = callArena.allocate(ValueLayout.ADDRESS);
+                outStmtId.set(ValueLayout.JAVA_LONG, 0, 0L);
+                outParamCount.set(ValueLayout.JAVA_INT, 0, 0);
+                outErr.set(ValueLayout.ADDRESS, 0, MemorySegment.NULL);
+
+                int rc = bindings.sessionPrepare(sessionHandle, sqlSeg, outStmtId, outParamCount, outErr);
+                MemorySegment errPtr = outErr.get(ValueLayout.ADDRESS, 0);
+                try {
+                    if (rc != 0) {
+                        String errMsg = errPtr.equals(MemorySegment.NULL)
+                                ? "Failed to prepare SQL statement (status=" + rc + ")"
+                                : NativeBindings.readCString(errPtr);
+                        throw new TinyDBNativeException(rc - 1, errMsg);
+                    }
+                    return new PreparedStatementInfo(
+                            outStmtId.get(ValueLayout.JAVA_LONG, 0),
+                            outParamCount.get(ValueLayout.JAVA_INT, 0));
+                } finally {
+                    bindings.freeString(errPtr);
+                }
+            }
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    public QueryResponse executePrepared(long stmtId, List<CellValue> params) {
+        Objects.requireNonNull(params, "params must not be null");
+        ensureOpenFastPath();
+
+        lock.lock();
+        try {
+            ensureOpenLocked();
+            try (Arena callArena = Arena.ofConfined()) {
+                MemorySegment paramsSeg = MemorySegment.NULL;
+                if (!params.isEmpty()) {
+                    long cellSize = NativeBindings.CELL_LAYOUT.byteSize();
+                    paramsSeg = callArena.allocate(Math.multiplyExact(cellSize, params.size()), 8);
+                    for (int i = 0; i < params.size(); i++) {
+                        writeCell(callArena, paramsSeg, Math.multiplyExact((long) i, cellSize), params.get(i));
+                    }
+                }
+                MemorySegment resultPtr = bindings.sessionExecPrepared(sessionHandle, stmtId, paramsSeg, params.size());
+                if (resultPtr.equals(MemorySegment.NULL)) {
+                    throw new TinyDBNativeException(2, "Native session returned NULL result (out of memory)");
+                }
+                try {
+                    return TinyDBEngine.materializeResult(resultPtr);
+                } finally {
+                    bindings.freeResult(resultPtr);
+                }
+            }
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    public void closePrepared(long stmtId) {
+        ensureOpenFastPath();
+
+        lock.lock();
+        try {
+            ensureOpenLocked();
+            try (Arena callArena = Arena.ofConfined()) {
+                MemorySegment outErr = callArena.allocate(ValueLayout.ADDRESS);
+                outErr.set(ValueLayout.ADDRESS, 0, MemorySegment.NULL);
+                int rc = bindings.sessionClosePrepared(sessionHandle, stmtId, outErr);
+                MemorySegment errPtr = outErr.get(ValueLayout.ADDRESS, 0);
+                try {
+                    if (rc != 0) {
+                        String errMsg = errPtr.equals(MemorySegment.NULL)
+                                ? "Failed to close prepared statement (status=" + rc + ")"
+                                : NativeBindings.readCString(errPtr);
+                        throw new TinyDBNativeException(rc - 1, errMsg);
+                    }
+                } finally {
+                    bindings.freeString(errPtr);
+                }
+            }
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    private static void writeCell(Arena arena, MemorySegment cellsSeg, long offset, CellValue val) {
+        switch (val) {
+            case CellValue.NullVal _ -> NativeBindings.CELL_TYPE.set(cellsSeg, offset, (byte) CellValue.TYPE_NULL);
+            case CellValue.IntVal iv -> {
+                NativeBindings.CELL_TYPE.set(cellsSeg, offset, (byte) CellValue.TYPE_INT64);
+                NativeBindings.CELL_INT_VAL.set(cellsSeg, offset, iv.value());
+            }
+            case CellValue.DoubleVal dv -> {
+                NativeBindings.CELL_TYPE.set(cellsSeg, offset, (byte) CellValue.TYPE_DOUBLE);
+                NativeBindings.CELL_DOUBLE_VAL.set(cellsSeg, offset, dv.value());
+            }
+            case CellValue.StringVal sv -> {
+                byte[] utf8 = sv.value().getBytes(StandardCharsets.UTF_8);
+                MemorySegment buf = arena.allocate(utf8.length + 1L, 1);
+                if (utf8.length > 0) {
+                    MemorySegment.copy(utf8, 0, buf, ValueLayout.JAVA_BYTE, 0, utf8.length);
+                }
+                buf.set(ValueLayout.JAVA_BYTE, utf8.length, (byte) 0);
+                NativeBindings.CELL_TYPE.set(cellsSeg, offset, (byte) CellValue.TYPE_VARCHAR);
+                NativeBindings.CELL_STR_VAL.set(cellsSeg, offset, buf);
+                NativeBindings.CELL_STR_LEN.set(cellsSeg, offset, (long) utf8.length);
+            }
+            case CellValue.BoolVal bv -> {
+                NativeBindings.CELL_TYPE.set(cellsSeg, offset, (byte) CellValue.TYPE_BOOL);
+                NativeBindings.CELL_BOOL_VAL.set(cellsSeg, offset, (byte) (bv.value() ? 1 : 0));
+            }
+            case CellValue.BlobVal bl -> {
+                byte[] raw = bl.value();
+                MemorySegment buf = arena.allocate(raw.length + 1L, 1);
+                if (raw.length > 0) {
+                    MemorySegment.copy(raw, 0, buf, ValueLayout.JAVA_BYTE, 0, raw.length);
+                }
+                buf.set(ValueLayout.JAVA_BYTE, raw.length, (byte) 0);
+                NativeBindings.CELL_TYPE.set(cellsSeg, offset, (byte) CellValue.TYPE_BLOB);
+                NativeBindings.CELL_STR_VAL.set(cellsSeg, offset, buf);
+                NativeBindings.CELL_STR_LEN.set(cellsSeg, offset, (long) raw.length);
+            }
+            case CellValue.TimestampVal ts -> {
+                NativeBindings.CELL_TYPE.set(cellsSeg, offset, (byte) CellValue.TYPE_TIMESTAMP);
+                NativeBindings.CELL_INT_VAL.set(cellsSeg, offset, ts.microsSinceEpoch());
+            }
+            case CellValue.DateVal dt -> {
+                NativeBindings.CELL_TYPE.set(cellsSeg, offset, (byte) CellValue.TYPE_DATE);
+                NativeBindings.CELL_INT_VAL.set(cellsSeg, offset, (long) dt.daysSinceEpoch());
+            }
+            case CellValue.JsonVal jv -> {
+                byte[] utf8 = jv.value().getBytes(StandardCharsets.UTF_8);
+                MemorySegment buf = arena.allocate(utf8.length + 1L, 1);
+                if (utf8.length > 0) {
+                    MemorySegment.copy(utf8, 0, buf, ValueLayout.JAVA_BYTE, 0, utf8.length);
+                }
+                buf.set(ValueLayout.JAVA_BYTE, utf8.length, (byte) 0);
+                NativeBindings.CELL_TYPE.set(cellsSeg, offset, (byte) CellValue.TYPE_JSON);
+                NativeBindings.CELL_STR_VAL.set(cellsSeg, offset, buf);
+                NativeBindings.CELL_STR_LEN.set(cellsSeg, offset, (long) utf8.length);
+            }
         }
     }
 

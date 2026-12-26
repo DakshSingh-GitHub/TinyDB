@@ -33,6 +33,51 @@ std::optional<std::size_t> TableInfo::find_column(std::string_view col_name) con
     return std::nullopt;
 }
 
+Result<std::size_t> TableInfo::resolve_column(std::string_view tbl_name,
+                                              std::string_view col_name) const
+{
+    const std::string target_col = to_lower_ascii(col_name);
+    if (!tbl_name.empty()) {
+        const std::string target_tbl = to_lower_ascii(tbl_name);
+        std::optional<std::size_t> matched;
+        for (std::size_t i = 0; i < columns.size(); ++i) {
+            const std::string qual =
+                columns[i].table_qualifier.empty() ? to_lower_ascii(name)
+                                                   : to_lower_ascii(columns[i].table_qualifier);
+            if (qual == target_tbl && to_lower_ascii(columns[i].name) == target_col) {
+                if (matched.has_value()) {
+                    return make_error(ErrorCode::SemanticError,
+                                      "Ambiguous column '" + std::string(tbl_name) + "." +
+                                          std::string(col_name) + "'");
+                }
+                matched = i;
+            }
+        }
+        if (matched.has_value()) {
+            return *matched;
+        }
+        return make_error(ErrorCode::SemanticError,
+                          "Unknown column '" + std::string(tbl_name) + "." +
+                              std::string(col_name) + "'");
+    }
+
+    std::optional<std::size_t> matched;
+    for (std::size_t i = 0; i < columns.size(); ++i) {
+        if (to_lower_ascii(columns[i].name) == target_col) {
+            if (matched.has_value()) {
+                return make_error(ErrorCode::SemanticError,
+                                  "Ambiguous column reference '" + std::string(col_name) + "'");
+            }
+            matched = i;
+        }
+    }
+    if (matched.has_value()) {
+        return *matched;
+    }
+    return make_error(ErrorCode::SemanticError,
+                      "Unknown column '" + std::string(col_name) + "' in table '" + name + "'");
+}
+
 const IndexInfo* TableInfo::find_index_for_column(std::size_t col_idx) const noexcept
 {
     for (const auto& idx : indexes) {
@@ -61,19 +106,35 @@ Catalog::Catalog(storage::BufferPool* buffer_pool, transaction::TransactionManag
 Result<std::vector<std::byte>> Catalog::serialize_catalog() const
 {
     const auto free_pages = buffer_pool_->snapshot_reusable_pages();
-    // Estimate upper bound conservatively.
-    std::size_t estimated = 4 + 4 + free_pages.size() * 4;
+    // Estimate upper bound conservatively (including v3 metadata tail).
+    std::size_t estimated = 4 + 4 + free_pages.size() * 4 + 16;
     for (const auto& [key, tp] : tables_) {
         (void)key;
         const TableInfo& t = *tp;
         estimated += 4 + t.name.size() + 4 + 4 + 4;
+        estimated += 16; // v3 table header
         for (const auto& c : t.columns) {
-            estimated += 4 + c.name.size() + 3;
+            estimated += 4 + c.name.size() + 3 + 1;
+            if (c.default_value.has_value()) {
+                estimated += serialized_value_size(*c.default_value);
+            }
         }
         estimated += 4;
         for (const auto& idx : t.indexes) {
             estimated += 4 + idx.name.size() + 4 + idx.table_name.size() + 4 +
                          idx.column_name.size() + 4 + 1 + 4 + 1;
+            estimated += 4 + idx.column_indices.size() * 4 + 4;
+            for (const auto& cn : idx.column_names) {
+                estimated += 4 + cn.size();
+            }
+        }
+        for (const auto& chk : t.check_constraints) {
+            estimated += 4 + chk.size();
+        }
+        for (const auto& fk : t.foreign_keys) {
+            estimated += 16 + fk.ref_table.size();
+            for (const auto& fc : fk.columns) estimated += 4 + fc.size();
+            for (const auto& rc : fk.ref_columns) estimated += 4 + rc.size();
         }
     }
 
@@ -124,6 +185,65 @@ Result<std::vector<std::byte>> Catalog::serialize_catalog() const
         if (auto r = w.write_u32(pid); !r) return std::unexpected(r.error());
     }
 
+    // Format v3 tail: extended schema metadata (defaults, CHECKs, FKs, composite indexes).
+    static constexpr uint32_t kCatalogV3Magic = 0x54444233U; // "TDB3"
+    if (auto r = w.write_u32(kCatalogV3Magic); !r) return std::unexpected(r.error());
+    for (const auto& [key, tp] : tables_) {
+        (void)key;
+        const TableInfo& t = *tp;
+        for (const auto& c : t.columns) {
+            if (auto r = w.write_bool(c.default_value.has_value()); !r) {
+                return std::unexpected(r.error());
+            }
+            if (c.default_value.has_value()) {
+                if (auto r = w.write_value(*c.default_value); !r) {
+                    return std::unexpected(r.error());
+                }
+            }
+        }
+        if (auto r = w.write_u32(static_cast<uint32_t>(t.check_constraints.size())); !r) {
+            return std::unexpected(r.error());
+        }
+        for (const auto& chk : t.check_constraints) {
+            if (auto r = w.write_string(chk); !r) return std::unexpected(r.error());
+        }
+        if (auto r = w.write_u32(static_cast<uint32_t>(t.foreign_keys.size())); !r) {
+            return std::unexpected(r.error());
+        }
+        for (const auto& fk : t.foreign_keys) {
+            if (auto r = w.write_u32(static_cast<uint32_t>(fk.columns.size())); !r) {
+                return std::unexpected(r.error());
+            }
+            for (const auto& fc : fk.columns) {
+                if (auto r = w.write_string(fc); !r) return std::unexpected(r.error());
+            }
+            if (auto r = w.write_string(fk.ref_table); !r) return std::unexpected(r.error());
+            if (auto r = w.write_u32(static_cast<uint32_t>(fk.ref_columns.size())); !r) {
+                return std::unexpected(r.error());
+            }
+            for (const auto& rc : fk.ref_columns) {
+                if (auto r = w.write_string(rc); !r) return std::unexpected(r.error());
+            }
+            if (auto r = w.write_bool(fk.on_delete_cascade); !r) {
+                return std::unexpected(r.error());
+            }
+        }
+        for (const auto& idx : t.indexes) {
+            if (auto r = w.write_u32(static_cast<uint32_t>(idx.column_indices.size())); !r) {
+                return std::unexpected(r.error());
+            }
+            for (uint32_t ci : idx.column_indices) {
+                if (auto r = w.write_u32(ci); !r) return std::unexpected(r.error());
+            }
+            if (auto r = w.write_u32(static_cast<uint32_t>(idx.column_names.size())); !r) {
+                return std::unexpected(r.error());
+            }
+            for (const auto& cn : idx.column_names) {
+                if (auto r = w.write_string(cn); !r) return std::unexpected(r.error());
+            }
+        }
+    }
+
     buf.resize(w.position());
     return buf;
 }
@@ -159,8 +279,12 @@ Result<void> Catalog::deserialize_catalog(std::span<const std::byte> data)
             if (!cname || !ctype || !nullable || !pk) {
                 return make_error(ErrorCode::CorruptPage, "Corrupt column entry in catalog");
             }
-            info->columns.push_back(
-                ColumnDef{std::move(*cname), static_cast<DataType>(*ctype), *nullable, *pk});
+            ColumnDef cd{};
+            cd.name = std::move(*cname);
+            cd.type = static_cast<DataType>(*ctype);
+            cd.nullable = *nullable;
+            cd.primary_key = *pk;
+            info->columns.push_back(std::move(cd));
         }
 
         auto idx_cnt = r.read_u32();
@@ -212,6 +336,83 @@ Result<void> Catalog::deserialize_catalog(std::span<const std::byte> data)
         }
     }
     buffer_pool_->set_reusable_pages(std::move(free_pages));
+
+    // Optional v3 extended metadata tail ("TDB3").
+    static constexpr uint32_t kCatalogV3Magic = 0x54444233U;
+    if (r.remaining() >= 4) {
+        auto magic = r.read_u32();
+        if (magic && *magic == kCatalogV3Magic) {
+            for (auto& [key, tp] : tables_) {
+                (void)key;
+                TableInfo& t = *tp;
+                for (auto& c : t.columns) {
+                    auto has_def = r.read_bool();
+                    if (!has_def) {
+                        return make_error(ErrorCode::CorruptPage,
+                                          "Corrupt v3 default flag in catalog");
+                    }
+                    if (*has_def) {
+                        auto dv = r.read_value();
+                        if (!dv) return std::unexpected(dv.error());
+                        c.default_value = std::move(*dv);
+                    }
+                }
+                auto chk_cnt = r.read_u32();
+                if (!chk_cnt) return std::unexpected(chk_cnt.error());
+                t.check_constraints.reserve(*chk_cnt);
+                for (uint32_t i = 0; i < *chk_cnt; ++i) {
+                    auto s = r.read_string();
+                    if (!s) return std::unexpected(s.error());
+                    t.check_constraints.push_back(std::move(*s));
+                }
+                auto fk_cnt = r.read_u32();
+                if (!fk_cnt) return std::unexpected(fk_cnt.error());
+                t.foreign_keys.reserve(*fk_cnt);
+                for (uint32_t i = 0; i < *fk_cnt; ++i) {
+                    ForeignKeyDef fk{};
+                    auto fc_cnt = r.read_u32();
+                    if (!fc_cnt) return std::unexpected(fc_cnt.error());
+                    for (uint32_t j = 0; j < *fc_cnt; ++j) {
+                        auto fc = r.read_string();
+                        if (!fc) return std::unexpected(fc.error());
+                        fk.columns.push_back(std::move(*fc));
+                    }
+                    auto rt = r.read_string();
+                    if (!rt) return std::unexpected(rt.error());
+                    fk.ref_table = std::move(*rt);
+                    auto rc_cnt = r.read_u32();
+                    if (!rc_cnt) return std::unexpected(rc_cnt.error());
+                    for (uint32_t j = 0; j < *rc_cnt; ++j) {
+                        auto rc = r.read_string();
+                        if (!rc) return std::unexpected(rc.error());
+                        fk.ref_columns.push_back(std::move(*rc));
+                    }
+                    auto casc = r.read_bool();
+                    if (!casc) return std::unexpected(casc.error());
+                    fk.on_delete_cascade = *casc;
+                    t.foreign_keys.push_back(std::move(fk));
+                }
+                for (auto& idx : t.indexes) {
+                    auto ci_cnt = r.read_u32();
+                    if (!ci_cnt) return std::unexpected(ci_cnt.error());
+                    idx.column_indices.reserve(*ci_cnt);
+                    for (uint32_t j = 0; j < *ci_cnt; ++j) {
+                        auto ci = r.read_u32();
+                        if (!ci) return std::unexpected(ci.error());
+                        idx.column_indices.push_back(*ci);
+                    }
+                    auto cn_cnt = r.read_u32();
+                    if (!cn_cnt) return std::unexpected(cn_cnt.error());
+                    idx.column_names.reserve(*cn_cnt);
+                    for (uint32_t j = 0; j < *cn_cnt; ++j) {
+                        auto cn = r.read_string();
+                        if (!cn) return std::unexpected(cn.error());
+                        idx.column_names.push_back(std::move(*cn));
+                    }
+                }
+            }
+        }
+    }
     return {};
 }
 
@@ -519,6 +720,69 @@ Result<IndexInfo*> Catalog::add_index(std::string_view table_name, IndexInfo idx
         return std::unexpected(res.error());
     }
     return &table->indexes.back();
+}
+
+Result<std::pair<std::string, IndexInfo>> Catalog::drop_index(std::string_view index_name,
+                                                              transaction::Transaction* txn)
+{
+    std::lock_guard lock(mutex_);
+    const std::string target = to_lower_ascii(index_name);
+    for (auto& [key, tp] : tables_) {
+        (void)key;
+        for (std::size_t i = 0; i < tp->indexes.size(); ++i) {
+            if (to_lower_ascii(tp->indexes[i].name) == target) {
+                IndexInfo removed = tp->indexes[i];
+                std::string tname = tp->name;
+                tp->indexes.erase(tp->indexes.begin() + static_cast<std::ptrdiff_t>(i));
+                if (auto res = save(txn); !res) {
+                    tp->indexes.insert(tp->indexes.begin() + static_cast<std::ptrdiff_t>(i),
+                                       std::move(removed));
+                    return std::unexpected(res.error());
+                }
+                return std::make_pair(std::move(tname), std::move(removed));
+            }
+        }
+    }
+    return make_error(ErrorCode::SemanticError, "Index does not exist: " + std::string(index_name));
+}
+
+Result<void> Catalog::rename_table(std::string_view old_name, std::string_view new_name,
+                                   transaction::Transaction* txn)
+{
+    std::lock_guard lock(mutex_);
+    const std::string old_key = to_lower_ascii(old_name);
+    const std::string new_key = to_lower_ascii(new_name);
+    auto it = tables_.find(old_key);
+    if (it == tables_.end()) {
+        return make_error(ErrorCode::SemanticError,
+                          "Table does not exist: " + std::string(old_name));
+    }
+    if (old_key != new_key && tables_.contains(new_key)) {
+        return make_error(ErrorCode::SemanticError,
+                          "Table already exists: " + std::string(new_name));
+    }
+    auto ptr = it->second;
+    const std::string prev_name = ptr->name;
+    ptr->name = std::string(new_name);
+    for (auto& idx : ptr->indexes) {
+        idx.table_name = ptr->name;
+    }
+    if (old_key != new_key) {
+        tables_.erase(it);
+        tables_.emplace(new_key, ptr);
+    }
+    if (auto res = save(txn); !res) {
+        ptr->name = prev_name;
+        for (auto& idx : ptr->indexes) {
+            idx.table_name = prev_name;
+        }
+        if (old_key != new_key) {
+            tables_.erase(new_key);
+            tables_.emplace(old_key, ptr);
+        }
+        return res;
+    }
+    return {};
 }
 
 Result<void> Catalog::update_table_heap_pages(TableInfo& table, PageID first_pid, PageID last_pid,

@@ -23,6 +23,15 @@ struct ColumnDef {
     DataType type{DataType::INT64};
     bool nullable{true};
     bool primary_key{false};
+    std::string table_qualifier; // transient: set for joined/aliased schemas
+    std::optional<Value> default_value;
+};
+
+struct ForeignKeyDef {
+    std::vector<std::string> columns;
+    std::string ref_table;
+    std::vector<std::string> ref_columns;
+    bool on_delete_cascade{false};
 };
 
 struct IndexInfo {
@@ -34,6 +43,10 @@ struct IndexInfo {
     PageID root_page_id{INVALID_PAGE_ID};
     bool is_unique{false};
     std::shared_ptr<std::shared_mutex> tree_latch{std::make_shared<std::shared_mutex>()};
+    std::vector<uint32_t> column_indices; // populated for composite indexes (size > 1)
+    std::vector<std::string> column_names;
+
+    [[nodiscard]] bool is_composite() const noexcept { return column_indices.size() > 1; }
 };
 
 struct TableInfo {
@@ -43,8 +56,12 @@ struct TableInfo {
     PageID last_heap_page_id{INVALID_PAGE_ID};
     std::vector<IndexInfo> indexes;
     std::shared_ptr<std::mutex> heap_mutex{std::make_shared<std::mutex>()};
+    std::vector<std::string> check_constraints;
+    std::vector<ForeignKeyDef> foreign_keys;
 
     [[nodiscard]] std::optional<std::size_t> find_column(std::string_view col_name) const noexcept;
+    [[nodiscard]] Result<std::size_t> resolve_column(std::string_view tbl_name,
+                                                     std::string_view col_name) const;
     [[nodiscard]] const IndexInfo* find_index_for_column(std::size_t col_idx) const noexcept;
     [[nodiscard]] IndexInfo* find_index_by_name(std::string_view idx_name) noexcept;
 };
@@ -66,6 +83,10 @@ public:
                                           transaction::Transaction* txn = nullptr);
     [[nodiscard]] Result<IndexInfo*> add_index(std::string_view table_name, IndexInfo idx,
                                                transaction::Transaction* txn = nullptr);
+    [[nodiscard]] Result<std::pair<std::string, IndexInfo>> drop_index(
+        std::string_view index_name, transaction::Transaction* txn = nullptr);
+    [[nodiscard]] Result<void> rename_table(std::string_view old_name, std::string_view new_name,
+                                            transaction::Transaction* txn = nullptr);
     [[nodiscard]] Result<void> update_table_heap_pages(TableInfo& table, PageID first_pid,
                                                        PageID last_pid,
                                                        transaction::Transaction* txn = nullptr);

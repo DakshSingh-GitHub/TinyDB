@@ -19,6 +19,9 @@ public final class OpCode {
     public static final byte DB_USER_SWITCH = 0x0B;
     public static final byte DB_USER_LIST = 0x0C;
     public static final byte PARENT_USER_CREATE = 0x0D;
+    public static final byte PREPARE_STMT = 0x0E;
+    public static final byte EXEC_PREPARED = 0x0F;
+    public static final byte CLOSE_STMT = 0x10;
 
     // Responses
     public static final byte PONG = (byte) 0x81;
@@ -29,6 +32,8 @@ public final class OpCode {
     public static final byte DB_OPENED = (byte) 0x86;
     public static final byte SCHEMA_INFO_RESPONSE = (byte) 0x87;
     public static final byte DB_USERS_RESPONSE = (byte) 0x88;
+    public static final byte STMT_PREPARED = (byte) 0x89;
+    public static final byte STMT_CLOSED = (byte) 0x8A;
     public static final byte ERROR = (byte) 0xFF;
 
     private OpCode() {

@@ -20,14 +20,18 @@ extern "C" {
 #define TINYDB_API
 #endif
 
-#define TINYDB_ABI_VERSION 2u
+#define TINYDB_ABI_VERSION 3u
 
 enum tinydb_data_type {
     TINYDB_TYPE_NULL = 0,
     TINYDB_TYPE_INT64 = 1,
     TINYDB_TYPE_DOUBLE = 2,
     TINYDB_TYPE_VARCHAR = 3,
-    TINYDB_TYPE_BOOL = 4
+    TINYDB_TYPE_BOOL = 4,
+    TINYDB_TYPE_BLOB = 5,
+    TINYDB_TYPE_TIMESTAMP = 6,
+    TINYDB_TYPE_DATE = 7,
+    TINYDB_TYPE_JSON = 8
 };
 
 enum tinydb_error_code {
@@ -137,6 +141,34 @@ TINYDB_API tinydb_result_t* tinydb_session_exec(tinydb_session_t* session, const
  * Returns 1 if session currently has an active explicit transaction, 0 otherwise.
  */
 TINYDB_API uint8_t tinydb_session_in_transaction(tinydb_session_t* session);
+
+/*
+ * Prepares a single parameterized SQL statement (? or $1, $2, ...) on session.
+ * Returns 0 on success and populates *out_stmt_id and optional *out_param_count.
+ * Returns non-zero on failure with optional *out_err (caller frees with tinydb_free_string).
+ */
+TINYDB_API int32_t tinydb_session_prepare(tinydb_session_t* session,
+                                          const char* sql,
+                                          uint64_t* out_stmt_id,
+                                          uint32_t* out_param_count,
+                                          char** out_err);
+
+/*
+ * Executes a previously prepared statement with an array of bound tinydb_cell_t parameters.
+ * Returns a heap-allocated tinydb_result_t (caller frees with tinydb_free_result).
+ */
+TINYDB_API tinydb_result_t* tinydb_session_exec_prepared(tinydb_session_t* session,
+                                                         uint64_t stmt_id,
+                                                         const tinydb_cell_t* params,
+                                                         size_t num_params);
+
+/*
+ * Closes and frees a prepared statement on session.
+ * Returns 0 on success, non-zero on failure with optional *out_err.
+ */
+TINYDB_API int32_t tinydb_session_close_prepared(tinydb_session_t* session,
+                                                 uint64_t stmt_id,
+                                                 char** out_err);
 
 /*
  * Closes and frees a tinydb_session_t returned by tinydb_session_open.

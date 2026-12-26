@@ -1,9 +1,11 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -27,16 +29,22 @@ struct QueryResult {
     double elapsed_ms{0.0};
 };
 
+using SubqueryEvaluator = std::function<Result<QueryResult>(const SelectStmt&)>;
+
 struct ExecutionContext {
     storage::BufferPool* buffer_pool{nullptr};
     Catalog* catalog{nullptr};
     transaction::TransactionManager* txn_manager{nullptr};
     transaction::Transaction* txn{nullptr};
     transaction::Snapshot snapshot{};
+    const std::vector<Value>* params{nullptr};
+    const SubqueryEvaluator* subquery_eval{nullptr};
 };
 
 [[nodiscard]] Result<Value> evaluate_expr(const Expr& expr, const TableInfo* schema,
-                                          const Tuple* tuple);
+                                          const Tuple* tuple,
+                                          const std::vector<Value>* params = nullptr,
+                                          const SubqueryEvaluator* subquery_eval = nullptr);
 
 // Volcano pull-based iterator interface.
 class Executor {
@@ -101,7 +109,8 @@ private:
 class FilterExecutor : public Executor {
 public:
     FilterExecutor(std::unique_ptr<Executor> child, std::shared_ptr<const TableInfo> schema,
-                   const Expr* predicate);
+                   const Expr* predicate, const std::vector<Value>* params = nullptr,
+                   const SubqueryEvaluator* subquery_eval = nullptr);
 
     [[nodiscard]] Result<void> init() override;
     [[nodiscard]] Result<std::optional<Tuple>> next() override;
@@ -115,12 +124,16 @@ private:
     std::unique_ptr<Executor> child_;
     std::shared_ptr<const TableInfo> schema_;
     const Expr* predicate_;
+    const std::vector<Value>* params_{nullptr};
+    const SubqueryEvaluator* subquery_eval_{nullptr};
 };
 
 class ProjectExecutor : public Executor {
 public:
     ProjectExecutor(std::unique_ptr<Executor> child, std::shared_ptr<const TableInfo> schema,
-                    const std::vector<SelectItem>& select_list);
+                    const std::vector<SelectItem>& select_list,
+                    const std::vector<Value>* params = nullptr,
+                    const SubqueryEvaluator* subquery_eval = nullptr);
 
     [[nodiscard]] Result<void> init() override;
     [[nodiscard]] Result<std::optional<Tuple>> next() override;
@@ -133,13 +146,18 @@ private:
     std::unique_ptr<Executor> child_;
     std::shared_ptr<const TableInfo> schema_;
     const std::vector<SelectItem>& select_list_;
+    const std::vector<Value>* params_{nullptr};
+    const SubqueryEvaluator* subquery_eval_{nullptr};
     std::vector<std::string> columns_;
 };
 
 class SortExecutor : public Executor {
 public:
     SortExecutor(std::unique_ptr<Executor> child, std::shared_ptr<const TableInfo> schema,
-                 std::vector<OrderByItem> order_by);
+                 const std::vector<OrderByItem>* order_by,
+                 const std::vector<Value>* params = nullptr,
+                 const SubqueryEvaluator* subquery_eval = nullptr,
+                 const std::vector<SelectItem>* select_aliases = nullptr);
 
     [[nodiscard]] Result<void> init() override;
     [[nodiscard]] Result<std::optional<Tuple>> next() override;
@@ -151,15 +169,18 @@ public:
 private:
     std::unique_ptr<Executor> child_;
     std::shared_ptr<const TableInfo> schema_;
-    std::vector<OrderByItem> order_by_;
-    std::vector<std::pair<std::size_t, bool>> sort_keys_;
+    const std::vector<OrderByItem>* order_by_{nullptr};
+    const std::vector<Value>* params_{nullptr};
+    const SubqueryEvaluator* subquery_eval_{nullptr};
+    const std::vector<SelectItem>* select_aliases_{nullptr};
     std::vector<Tuple> sorted_rows_;
     std::size_t cursor_{0};
 };
 
 class LimitExecutor : public Executor {
 public:
-    LimitExecutor(std::unique_ptr<Executor> child, uint64_t limit);
+    LimitExecutor(std::unique_ptr<Executor> child, std::optional<uint64_t> limit,
+                  uint64_t offset = 0);
 
     [[nodiscard]] Result<void> init() override;
     [[nodiscard]] Result<std::optional<Tuple>> next() override;
@@ -170,8 +191,139 @@ public:
 
 private:
     std::unique_ptr<Executor> child_;
-    uint64_t limit_{0};
+    std::optional<uint64_t> limit_;
+    uint64_t offset_{0};
+    uint64_t skipped_{0};
     uint64_t emitted_{0};
+};
+
+class MaterializedScanExecutor : public Executor {
+public:
+    MaterializedScanExecutor(std::vector<std::string> columns, std::vector<Tuple> rows);
+
+    [[nodiscard]] Result<void> init() override;
+    [[nodiscard]] Result<std::optional<Tuple>> next() override;
+    [[nodiscard]] const std::vector<std::string>& output_columns() const override
+    {
+        return columns_;
+    }
+
+private:
+    std::vector<std::string> columns_;
+    std::vector<Tuple> rows_;
+    std::size_t cursor_{0};
+};
+
+class DistinctExecutor : public Executor {
+public:
+    explicit DistinctExecutor(std::unique_ptr<Executor> child);
+
+    [[nodiscard]] Result<void> init() override;
+    [[nodiscard]] Result<std::optional<Tuple>> next() override;
+    [[nodiscard]] const std::vector<std::string>& output_columns() const override
+    {
+        return child_->output_columns();
+    }
+
+private:
+    std::unique_ptr<Executor> child_;
+    std::vector<Tuple> unique_rows_;
+    std::size_t cursor_{0};
+};
+
+class NestedLoopJoinExecutor : public Executor {
+public:
+    NestedLoopJoinExecutor(std::unique_ptr<Executor> left, std::unique_ptr<Executor> right,
+                           JoinType join_type, std::shared_ptr<const TableInfo> combined_schema,
+                           std::size_t left_col_count, std::size_t right_col_count,
+                           const Expr* on_condition, const std::vector<Value>* params = nullptr,
+                           const SubqueryEvaluator* subquery_eval = nullptr);
+
+    [[nodiscard]] Result<void> init() override;
+    [[nodiscard]] Result<std::optional<Tuple>> next() override;
+    [[nodiscard]] const std::vector<std::string>& output_columns() const override
+    {
+        return columns_;
+    }
+
+private:
+    std::unique_ptr<Executor> left_;
+    std::unique_ptr<Executor> right_;
+    JoinType join_type_;
+    std::shared_ptr<const TableInfo> combined_schema_;
+    std::size_t left_col_count_{0};
+    std::size_t right_col_count_{0};
+    const Expr* on_condition_{nullptr};
+    const std::vector<Value>* params_{nullptr};
+    const SubqueryEvaluator* subquery_eval_{nullptr};
+    std::vector<std::string> columns_;
+    std::vector<Tuple> output_rows_;
+    std::size_t cursor_{0};
+};
+
+class HashJoinExecutor : public Executor {
+public:
+    HashJoinExecutor(std::unique_ptr<Executor> left, std::unique_ptr<Executor> right,
+                     JoinType join_type, std::shared_ptr<const TableInfo> left_schema,
+                     std::shared_ptr<const TableInfo> right_schema,
+                     std::shared_ptr<const TableInfo> combined_schema, const Expr* left_key_expr,
+                     const Expr* right_key_expr, const Expr* residual_on,
+                     const std::vector<Value>* params = nullptr,
+                     const SubqueryEvaluator* subquery_eval = nullptr);
+
+    [[nodiscard]] Result<void> init() override;
+    [[nodiscard]] Result<std::optional<Tuple>> next() override;
+    [[nodiscard]] const std::vector<std::string>& output_columns() const override
+    {
+        return columns_;
+    }
+
+private:
+    std::unique_ptr<Executor> left_;
+    std::unique_ptr<Executor> right_;
+    JoinType join_type_;
+    std::shared_ptr<const TableInfo> left_schema_;
+    std::shared_ptr<const TableInfo> right_schema_;
+    std::shared_ptr<const TableInfo> combined_schema_;
+    const Expr* left_key_expr_{nullptr};
+    const Expr* right_key_expr_{nullptr};
+    const Expr* residual_on_{nullptr};
+    const std::vector<Value>* params_{nullptr};
+    const SubqueryEvaluator* subquery_eval_{nullptr};
+    std::vector<std::string> columns_;
+    std::vector<Tuple> output_rows_;
+    std::size_t cursor_{0};
+};
+
+class HashAggregateExecutor : public Executor {
+public:
+    HashAggregateExecutor(std::unique_ptr<Executor> child,
+                          std::shared_ptr<const TableInfo> input_schema,
+                          const std::vector<ExprPtr>* group_by,
+                          std::vector<const FunctionCallExpr*> aggregates,
+                          const Expr* having_clause, const std::vector<Value>* params = nullptr,
+                          const SubqueryEvaluator* subquery_eval = nullptr);
+
+    [[nodiscard]] Result<void> init() override;
+    [[nodiscard]] Result<std::optional<Tuple>> next() override;
+    [[nodiscard]] const std::vector<std::string>& output_columns() const override
+    {
+        return columns_;
+    }
+    [[nodiscard]] std::shared_ptr<const TableInfo> output_schema() const { return output_schema_; }
+
+private:
+    std::unique_ptr<Executor> child_;
+    std::shared_ptr<const TableInfo> input_schema_;
+    const std::vector<ExprPtr>* group_by_{nullptr};
+    std::vector<const FunctionCallExpr*> aggregates_;
+    const Expr* having_clause_{nullptr};
+    const std::vector<Value>* params_{nullptr};
+    const SubqueryEvaluator* subquery_eval_{nullptr};
+    std::shared_ptr<TableInfo> output_schema_;
+    std::vector<std::string> columns_;
+    std::vector<Tuple> output_rows_;
+    std::size_t cursor_{0};
 };
 
 class InsertExecutor : public Executor {
@@ -185,12 +337,17 @@ public:
         return columns_;
     }
     [[nodiscard]] uint64_t affected_rows() const noexcept { return inserted_count_; }
+    [[nodiscard]] const std::vector<Tuple>& returning_rows() const noexcept
+    {
+        return returning_rows_;
+    }
 
 private:
     ExecutionContext ctx_;
     std::shared_ptr<TableInfo> table_;
     const InsertStmt& stmt_;
     std::vector<std::string> columns_;
+    std::vector<Tuple> returning_rows_;
     uint64_t inserted_count_{0};
     bool done_{false};
 };
@@ -207,6 +364,10 @@ public:
         return columns_;
     }
     [[nodiscard]] uint64_t affected_rows() const noexcept { return updated_count_; }
+    [[nodiscard]] const std::vector<Tuple>& returning_rows() const noexcept
+    {
+        return returning_rows_;
+    }
 
 private:
     ExecutionContext ctx_;
@@ -215,6 +376,7 @@ private:
     const UpdateStmt& stmt_;
     std::vector<std::string> columns_;
     std::vector<std::pair<RID, Tuple>> targets_;
+    std::vector<Tuple> returning_rows_;
     uint64_t updated_count_{0};
     bool done_{false};
 };
@@ -231,6 +393,10 @@ public:
         return columns_;
     }
     [[nodiscard]] uint64_t affected_rows() const noexcept { return deleted_count_; }
+    [[nodiscard]] const std::vector<Tuple>& returning_rows() const noexcept
+    {
+        return returning_rows_;
+    }
 
 private:
     ExecutionContext ctx_;
@@ -238,6 +404,7 @@ private:
     std::unique_ptr<Executor> child_;
     std::vector<std::string> columns_;
     std::vector<std::pair<RID, Tuple>> targets_;
+    std::vector<Tuple> returning_rows_;
     uint64_t deleted_count_{0};
     bool done_{false};
 };
@@ -247,8 +414,9 @@ public:
     QueryEngine(storage::BufferPool* buffer_pool, Catalog* catalog,
                 transaction::TransactionManager* txn_manager);
 
-    [[nodiscard]] Result<QueryResult> execute_statement(const Statement& stmt,
-                                                        transaction::Transaction* txn);
+    [[nodiscard]] Result<QueryResult> execute_statement(
+        const Statement& stmt, transaction::Transaction* txn,
+        const std::vector<Value>* params = nullptr);
     [[nodiscard]] Result<std::string> explain_statement(const Statement& stmt) const;
 
 private:
@@ -256,17 +424,36 @@ private:
                                                         transaction::Transaction* txn);
     [[nodiscard]] Result<QueryResult> exec_drop_table(const DropTableStmt& stmt,
                                                       transaction::Transaction* txn);
+    [[nodiscard]] Result<QueryResult> exec_drop_index(const DropIndexStmt& stmt,
+                                                      transaction::Transaction* txn);
+    [[nodiscard]] Result<QueryResult> exec_alter_table(const AlterTableStmt& stmt,
+                                                       transaction::Transaction* txn);
     [[nodiscard]] Result<QueryResult> exec_create_index(const CreateIndexStmt& stmt,
                                                         transaction::Transaction* txn);
     [[nodiscard]] Result<QueryResult> exec_insert(const InsertStmt& stmt,
-                                                  transaction::Transaction* txn);
+                                                  transaction::Transaction* txn,
+                                                  const std::vector<Value>* params);
     [[nodiscard]] Result<QueryResult> exec_select(const SelectStmt& stmt,
-                                                  transaction::Transaction* txn);
+                                                  transaction::Transaction* txn,
+                                                  const std::vector<Value>* params);
     [[nodiscard]] Result<QueryResult> exec_update(const UpdateStmt& stmt,
-                                                  transaction::Transaction* txn);
+                                                  transaction::Transaction* txn,
+                                                  const std::vector<Value>* params);
     [[nodiscard]] Result<QueryResult> exec_delete(const DeleteStmt& stmt,
-                                                  transaction::Transaction* txn);
+                                                  transaction::Transaction* txn,
+                                                  const std::vector<Value>* params);
     [[nodiscard]] Result<QueryResult> exec_vacuum(const VacuumStmt& stmt);
+
+    struct CteEntry {
+        std::shared_ptr<const TableInfo> schema;
+        std::vector<Tuple> rows;
+    };
+    using CteMap = std::unordered_map<std::string, CteEntry>;
+
+    [[nodiscard]] Result<QueryResult> exec_select_with_ctes(const SelectStmt& stmt,
+                                                            transaction::Transaction* txn,
+                                                            const std::vector<Value>* params,
+                                                            const CteMap* outer_ctes);
 
     std::unique_ptr<Executor> build_scan_executor(ExecutionContext ctx,
                                                   std::shared_ptr<const TableInfo> table,

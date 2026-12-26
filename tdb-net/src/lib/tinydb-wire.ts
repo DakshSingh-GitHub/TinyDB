@@ -29,6 +29,9 @@ export const OpCode = {
   DB_USER_SWITCH: 0x0b,
   DB_USER_LIST: 0x0c,
   PARENT_USER_CREATE: 0x0d,
+  PREPARE_STMT: 0x0e,
+  EXEC_PREPARED: 0x0f,
+  CLOSE_STMT: 0x10,
 
   // Responses
   PONG: 0x81,
@@ -39,6 +42,8 @@ export const OpCode = {
   DB_OPENED: 0x86,
   SCHEMA_INFO_RESPONSE: 0x87,
   DB_USERS_RESPONSE: 0x88,
+  STMT_PREPARED: 0x89,
+  STMT_CLOSED: 0x8a,
   ERROR: 0xff,
 } as const;
 
@@ -75,6 +80,14 @@ export type WireResponse =
   | {
       type: "DB_USERS";
       usersJson: string;
+    }
+  | {
+      type: "STMT_PREPARED";
+      stmtId: number;
+      paramCount: number;
+    }
+  | {
+      type: "STMT_CLOSED";
     }
   | {
       type: "ERROR";
@@ -201,6 +214,16 @@ export function buildParentUserCreateFrame(
   );
 }
 
+export function buildPrepareStmtFrame(sql: string): Buffer {
+  return encodeFrame(OpCode.PREPARE_STMT, encodeString(sql));
+}
+
+export function buildCloseStmtFrame(stmtId: bigint | number): Buffer {
+  const buf = Buffer.allocUnsafe(8);
+  buf.writeBigInt64BE(BigInt(stmtId), 0);
+  return encodeFrame(OpCode.CLOSE_STMT, buf);
+}
+
 class PayloadReader {
   private offset = 0;
 
@@ -273,6 +296,17 @@ class PayloadReader {
     return s;
   }
 
+  readBytes(len: number): Buffer {
+    if (len < 0 || len > this.remaining) {
+      throw new WireProtocolError(
+        `Byte length ${len} exceeds remaining payload bytes ${this.remaining}`
+      );
+    }
+    const slice = this.buf.subarray(this.offset, this.offset + len);
+    this.offset += len;
+    return slice;
+  }
+
   ensureConsumed(opName: string): void {
     if (this.remaining !== 0) {
       throw new WireProtocolError(`${opName} has ${this.remaining} trailing unread bytes`);
@@ -292,6 +326,14 @@ function tagToDataType(tag: number): WireDataType {
       return "VARCHAR";
     case 4:
       return "BOOL";
+    case 5:
+      return "BLOB";
+    case 6:
+      return "TIMESTAMP";
+    case 7:
+      return "DATE";
+    case 8:
+      return "JSON";
     default:
       throw new WireProtocolError(`Unknown DataType tag: ${tag}`);
   }
@@ -316,6 +358,25 @@ function readWireCell(reader: PayloadReader): WireCell {
       return { type: "VARCHAR", value: reader.readString() };
     case "BOOL":
       return { type: "BOOL", value: reader.readByte() !== 0 };
+    case "BLOB": {
+      const len = reader.readNonNegativeInt32("blob length");
+      const bytes = reader.readBytes(len);
+      return { type: "BLOB", value: `0x${bytes.toString("hex")}` };
+    }
+    case "TIMESTAMP": {
+      const micros = reader.readBigInt64();
+      const ms = Number(micros / 1000n);
+      const iso = Number.isFinite(ms) ? new Date(ms).toISOString() : micros.toString();
+      return { type: "TIMESTAMP", value: iso };
+    }
+    case "DATE": {
+      const days = reader.readInt32();
+      const d = new Date(days * 86_400_000);
+      const isoDate = Number.isFinite(d.getTime()) ? d.toISOString().slice(0, 10) : String(days);
+      return { type: "DATE", value: isoDate };
+    }
+    case "JSON":
+      return { type: "JSON", value: reader.readString() };
   }
 }
 
@@ -434,6 +495,16 @@ export function decodeResponseFrame(opCode: number, payload: Buffer): WireRespon
       const usersJson = reader.readString();
       reader.ensureConsumed("DB_USERS_RESPONSE");
       return { type: "DB_USERS", usersJson };
+    }
+    case OpCode.STMT_PREPARED: {
+      const stmtId = reader.readInt64Number();
+      const paramCount = reader.readNonNegativeInt32("paramCount");
+      reader.ensureConsumed("STMT_PREPARED");
+      return { type: "STMT_PREPARED", stmtId, paramCount };
+    }
+    case OpCode.STMT_CLOSED: {
+      reader.ensureConsumed("STMT_CLOSED");
+      return { type: "STMT_CLOSED" };
     }
     case OpCode.ERROR: {
       const errorCode = reader.readInt32();

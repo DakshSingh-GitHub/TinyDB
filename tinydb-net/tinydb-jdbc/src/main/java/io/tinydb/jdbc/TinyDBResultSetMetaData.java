@@ -54,6 +54,10 @@ public final class TinyDBResultSetMetaData implements ResultSetMetaData {
             case DOUBLE -> Types.DOUBLE;
             case VARCHAR -> Types.VARCHAR;
             case BOOL -> Types.BOOLEAN;
+            case BLOB -> Types.VARBINARY;
+            case TIMESTAMP -> Types.TIMESTAMP;
+            case DATE -> Types.DATE;
+            case JSON -> Types.VARCHAR;
             case NULL -> Types.NULL;
         };
     }
@@ -65,6 +69,10 @@ public final class TinyDBResultSetMetaData implements ResultSetMetaData {
             case DOUBLE -> "DOUBLE";
             case VARCHAR -> "VARCHAR";
             case BOOL -> "BOOL";
+            case BLOB -> "BLOB";
+            case TIMESTAMP -> "TIMESTAMP";
+            case DATE -> "DATE";
+            case JSON -> "JSON";
             case NULL -> "NULL";
         };
     }
@@ -74,8 +82,11 @@ public final class TinyDBResultSetMetaData implements ResultSetMetaData {
         return switch (columnTypes[checkColumnIndex(column)]) {
             case INT64 -> Long.class.getName();
             case DOUBLE -> Double.class.getName();
-            case VARCHAR -> String.class.getName();
+            case VARCHAR, JSON -> String.class.getName();
             case BOOL -> Boolean.class.getName();
+            case BLOB -> byte[].class.getName();
+            case TIMESTAMP -> java.sql.Timestamp.class.getName();
+            case DATE -> java.sql.Date.class.getName();
             case NULL -> Object.class.getName();
         };
     }
@@ -122,7 +133,9 @@ public final class TinyDBResultSetMetaData implements ResultSetMetaData {
             case INT64 -> 20;
             case DOUBLE -> 24;
             case BOOL -> 5;
-            case VARCHAR -> 255;
+            case VARCHAR, JSON, BLOB -> 255;
+            case TIMESTAMP -> 26;
+            case DATE -> 10;
             case NULL -> 4;
         };
     }
@@ -139,7 +152,9 @@ public final class TinyDBResultSetMetaData implements ResultSetMetaData {
             case INT64 -> 19;
             case DOUBLE -> 17;
             case BOOL -> 1;
-            case VARCHAR, NULL -> 0;
+            case TIMESTAMP -> 26;
+            case DATE -> 10;
+            case VARCHAR, BLOB, JSON, NULL -> 0;
         };
     }
 

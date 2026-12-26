@@ -39,6 +39,9 @@ public final class ProtocolCodec {
             case ProtocolMessage.DbUserSwitchRequest req -> encodeDbUserSwitch(req);
             case ProtocolMessage.DbUserListRequest _ -> new Frame(OpCode.DB_USER_LIST, EMPTY);
             case ProtocolMessage.ParentUserCreateRequest req -> encodeParentUserCreate(req);
+            case ProtocolMessage.PrepareStmtRequest req -> encodeSingleString(OpCode.PREPARE_STMT, req.sql());
+            case ProtocolMessage.ExecPreparedRequest req -> encodeExecPrepared(req);
+            case ProtocolMessage.CloseStmtRequest req -> encodeLongPayload(OpCode.CLOSE_STMT, req.stmtId());
             case ProtocolMessage.PongResponse _ -> new Frame(OpCode.PONG, EMPTY);
             case ProtocolMessage.ResultSetResponse rs -> encodeResultSet(rs);
             case ProtocolMessage.UpdateOkResponse upd -> encodeUpdateOk(upd);
@@ -47,6 +50,8 @@ public final class ProtocolCodec {
             case ProtocolMessage.DbOpenedResponse opened -> encodeDbOpened(opened);
             case ProtocolMessage.SchemaInfoResponse schema -> encodeSchemaInfo(schema);
             case ProtocolMessage.DbUsersResponse users -> encodeSingleString(OpCode.DB_USERS_RESPONSE, users.usersJson());
+            case ProtocolMessage.StmtPreparedResponse prep -> encodeStmtPrepared(prep);
+            case ProtocolMessage.StmtClosedResponse _ -> new Frame(OpCode.STMT_CLOSED, EMPTY);
             case ProtocolMessage.ErrorResponse err -> encodeError(err);
         };
     }
@@ -83,6 +88,9 @@ public final class ProtocolCodec {
                 yield ProtocolMessage.DbUserListRequest.INSTANCE;
             }
             case OpCode.PARENT_USER_CREATE -> decodeParentUserCreate(payload);
+            case OpCode.PREPARE_STMT -> new ProtocolMessage.PrepareStmtRequest(decodeSingleString(payload, "PREPARE_STMT"));
+            case OpCode.EXEC_PREPARED -> decodeExecPrepared(payload);
+            case OpCode.CLOSE_STMT -> new ProtocolMessage.CloseStmtRequest(decodeLongPayload(payload, "CLOSE_STMT"));
             default -> throw new ProtocolException(
                     "Unexpected request OpCode: 0x" + Integer.toHexString(Byte.toUnsignedInt(frame.opCode())));
         };
@@ -103,6 +111,11 @@ public final class ProtocolCodec {
             case OpCode.DB_OPENED -> decodeDbOpened(payload);
             case OpCode.SCHEMA_INFO_RESPONSE -> decodeSchemaInfo(payload);
             case OpCode.DB_USERS_RESPONSE -> new ProtocolMessage.DbUsersResponse(decodeSingleString(payload, "DB_USERS_RESPONSE"));
+            case OpCode.STMT_PREPARED -> decodeStmtPrepared(payload);
+            case OpCode.STMT_CLOSED -> {
+                requireEmptyPayload(payload, "STMT_CLOSED");
+                yield ProtocolMessage.StmtClosedResponse.INSTANCE;
+            }
             case OpCode.ERROR -> decodeError(payload);
             default -> throw new ProtocolException(
                     "Unexpected response OpCode: 0x" + Integer.toHexString(Byte.toUnsignedInt(frame.opCode())));
@@ -493,6 +506,24 @@ public final class ProtocolCodec {
                 dos.writeByte(DataType.BOOL.tag());
                 dos.writeByte(bv.value() ? 1 : 0);
             }
+            case WireValue.BlobValue bl -> {
+                dos.writeByte(DataType.BLOB.tag());
+                byte[] bytes = bl.value();
+                dos.writeInt(bytes.length);
+                dos.write(bytes);
+            }
+            case WireValue.TimestampValue ts -> {
+                dos.writeByte(DataType.TIMESTAMP.tag());
+                dos.writeLong(ts.microsSinceEpoch());
+            }
+            case WireValue.DateValue dt -> {
+                dos.writeByte(DataType.DATE.tag());
+                dos.writeInt(dt.daysSinceEpoch());
+            }
+            case WireValue.JsonValue jv -> {
+                dos.writeByte(DataType.JSON.tag());
+                writeString(dos, jv.value());
+            }
         }
     }
 
@@ -504,6 +535,21 @@ public final class ProtocolCodec {
             case DOUBLE -> new WireValue.DoubleValue(readDouble(buf));
             case VARCHAR -> new WireValue.StringValue(readString(buf));
             case BOOL -> new WireValue.BoolValue(readByte(buf) != 0);
+            case BLOB -> {
+                int len = readNonNegativeInt(buf, "blob length");
+                if (len > buf.remaining()) {
+                    throw new ProtocolException(
+                            "Blob length " + len + " exceeds remaining payload bytes " + buf.remaining());
+                }
+                byte[] bytes = new byte[len];
+                if (len > 0) {
+                    buf.get(bytes);
+                }
+                yield new WireValue.BlobValue(bytes);
+            }
+            case TIMESTAMP -> new WireValue.TimestampValue(readLong(buf));
+            case DATE -> new WireValue.DateValue(readInt(buf));
+            case JSON -> new WireValue.JsonValue(readString(buf));
         };
     }
 
@@ -660,5 +706,68 @@ public final class ProtocolCodec {
         String role = readString(buf);
         ensureFullyConsumed(buf, "PARENT_USER_CREATE");
         return new ProtocolMessage.ParentUserCreateRequest(username, password, role);
+    }
+
+    private static Frame encodeLongPayload(byte opCode, long value) {
+        ByteBuffer buf = ByteBuffer.allocate(8);
+        buf.putLong(value);
+        return new Frame(opCode, buf.array());
+    }
+
+    private static long decodeLongPayload(byte[] payload, String opName) throws ProtocolException {
+        ByteBuffer buf = ByteBuffer.wrap(payload);
+        long value = readLong(buf);
+        ensureFullyConsumed(buf, opName);
+        return value;
+    }
+
+    private static Frame encodeStmtPrepared(ProtocolMessage.StmtPreparedResponse resp) {
+        ByteBuffer buf = ByteBuffer.allocate(12);
+        buf.putLong(resp.stmtId());
+        buf.putInt(resp.paramCount());
+        return new Frame(OpCode.STMT_PREPARED, buf.array());
+    }
+
+    private static ProtocolMessage.StmtPreparedResponse decodeStmtPrepared(byte[] payload) throws ProtocolException {
+        ByteBuffer buf = ByteBuffer.wrap(payload);
+        long stmtId = readLong(buf);
+        int paramCount = readNonNegativeInt(buf, "paramCount");
+        ensureFullyConsumed(buf, "STMT_PREPARED");
+        return new ProtocolMessage.StmtPreparedResponse(stmtId, paramCount);
+    }
+
+    private static Frame encodeExecPrepared(ProtocolMessage.ExecPreparedRequest req) throws ProtocolException {
+        try {
+            ByteArrayOutputStream baos = new ByteArrayOutputStream(128);
+            DataOutputStream dos = new DataOutputStream(baos);
+            dos.writeLong(req.stmtId());
+            dos.writeInt(req.params().size());
+            for (WireValue val : req.params()) {
+                writeValue(dos, val);
+            }
+            dos.flush();
+            byte[] bytes = baos.toByteArray();
+            checkPayloadSize(bytes.length);
+            return new Frame(OpCode.EXEC_PREPARED, bytes);
+        } catch (ProtocolException e) {
+            throw e;
+        } catch (IOException e) {
+            throw new ProtocolException("Failed to encode EXEC_PREPARED", e);
+        }
+    }
+
+    private static ProtocolMessage.ExecPreparedRequest decodeExecPrepared(byte[] payload) throws ProtocolException {
+        ByteBuffer buf = ByteBuffer.wrap(payload);
+        long stmtId = readLong(buf);
+        int count = readNonNegativeInt(buf, "paramCount");
+        if (count > buf.remaining()) {
+            throw new ProtocolException("Declared param count exceeds remaining payload: " + count);
+        }
+        List<WireValue> params = new ArrayList<>(count);
+        for (int i = 0; i < count; i++) {
+            params.add(readValue(buf));
+        }
+        ensureFullyConsumed(buf, "EXEC_PREPARED");
+        return new ProtocolMessage.ExecPreparedRequest(stmtId, params);
     }
 }

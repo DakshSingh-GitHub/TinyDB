@@ -23,7 +23,10 @@ import java.sql.SQLXML;
 import java.sql.Statement;
 import java.sql.Time;
 import java.sql.Timestamp;
+import java.time.Instant;
+import java.time.LocalDate;
 import java.util.Calendar;
+import java.util.HexFormat;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
@@ -150,6 +153,10 @@ public final class TinyDBResultSet implements ResultSet {
             case WireValue.IntValue iv -> Long.toString(iv.value());
             case WireValue.DoubleValue dv -> Double.toString(dv.value());
             case WireValue.BoolValue bv -> Boolean.toString(bv.value());
+            case WireValue.BlobValue bl -> "0x" + HexFormat.of().formatHex(bl.value());
+            case WireValue.TimestampValue ts -> formatTimestamp(ts.microsSinceEpoch());
+            case WireValue.DateValue dt -> LocalDate.ofEpochDay(dt.daysSinceEpoch()).toString();
+            case WireValue.JsonValue jv -> jv.value();
         };
     }
 
@@ -167,6 +174,10 @@ public final class TinyDBResultSet implements ResultSet {
             case WireValue.IntValue iv -> iv.value() != 0L;
             case WireValue.DoubleValue dv -> dv.value() != 0.0;
             case WireValue.StringValue sv -> Boolean.parseBoolean(sv.value());
+            case WireValue.JsonValue jv -> Boolean.parseBoolean(jv.value());
+            case WireValue.BlobValue bl -> bl.value().length > 0;
+            case WireValue.TimestampValue ts -> ts.microsSinceEpoch() != 0L;
+            case WireValue.DateValue dt -> dt.daysSinceEpoch() != 0;
         };
     }
 
@@ -190,6 +201,10 @@ public final class TinyDBResultSet implements ResultSet {
                     throw new SQLException("Cannot convert VARCHAR to int: " + sv.value(), "22018", e);
                 }
             }
+            case WireValue.DateValue dt -> dt.daysSinceEpoch();
+            case WireValue.TimestampValue ts -> (int) ts.microsSinceEpoch();
+            case WireValue.BlobValue _, WireValue.JsonValue _ ->
+                    throw new SQLException("Cannot convert " + cell.type() + " to int", "22018");
         };
     }
 
@@ -213,6 +228,10 @@ public final class TinyDBResultSet implements ResultSet {
                     throw new SQLException("Cannot convert VARCHAR to long: " + sv.value(), "22018", e);
                 }
             }
+            case WireValue.DateValue dt -> (long) dt.daysSinceEpoch();
+            case WireValue.TimestampValue ts -> ts.microsSinceEpoch();
+            case WireValue.BlobValue _, WireValue.JsonValue _ ->
+                    throw new SQLException("Cannot convert " + cell.type() + " to long", "22018");
         };
     }
 
@@ -236,6 +255,10 @@ public final class TinyDBResultSet implements ResultSet {
                     throw new SQLException("Cannot convert VARCHAR to double: " + sv.value(), "22018", e);
                 }
             }
+            case WireValue.DateValue dt -> (double) dt.daysSinceEpoch();
+            case WireValue.TimestampValue ts -> (double) ts.microsSinceEpoch();
+            case WireValue.BlobValue _, WireValue.JsonValue _ ->
+                    throw new SQLException("Cannot convert " + cell.type() + " to double", "22018");
         };
     }
 
@@ -253,7 +276,23 @@ public final class TinyDBResultSet implements ResultSet {
             case WireValue.DoubleValue dv -> dv.value();
             case WireValue.StringValue sv -> sv.value();
             case WireValue.BoolValue bv -> bv.value();
+            case WireValue.BlobValue bl -> bl.value();
+            case WireValue.TimestampValue ts -> toSqlTimestamp(ts.microsSinceEpoch());
+            case WireValue.DateValue dt -> Date.valueOf(LocalDate.ofEpochDay(dt.daysSinceEpoch()));
+            case WireValue.JsonValue jv -> jv.value();
         };
+    }
+
+    private static Timestamp toSqlTimestamp(long microsSinceEpoch) {
+        long secs = Math.floorDiv(microsSinceEpoch, 1_000_000L);
+        int nanos = (int) Math.floorMod(microsSinceEpoch, 1_000_000L) * 1_000;
+        return Timestamp.from(Instant.ofEpochSecond(secs, nanos));
+    }
+
+    private static String formatTimestamp(long microsSinceEpoch) {
+        long secs = Math.floorDiv(microsSinceEpoch, 1_000_000L);
+        int nanos = (int) Math.floorMod(microsSinceEpoch, 1_000_000L) * 1_000;
+        return Instant.ofEpochSecond(secs, nanos).toString();
     }
 
     @Override
@@ -376,12 +415,27 @@ public final class TinyDBResultSet implements ResultSet {
 
     @Override
     public byte[] getBytes(int columnIndex) throws SQLException {
-        throw new SQLFeatureNotSupportedException("getBytes is not supported");
+        WireValue cell = readCell(columnIndex);
+        return switch (cell) {
+            case WireValue.NullValue _ -> null;
+            case WireValue.BlobValue bl -> bl.value();
+            case WireValue.StringValue sv -> sv.value().getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            case WireValue.JsonValue jv -> jv.value().getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            default -> throw new SQLException("Cannot convert " + cell.type() + " to byte[]", "22018");
+        };
     }
 
     @Override
     public Date getDate(int columnIndex) throws SQLException {
-        throw new SQLFeatureNotSupportedException("getDate is not supported");
+        WireValue cell = readCell(columnIndex);
+        return switch (cell) {
+            case WireValue.NullValue _ -> null;
+            case WireValue.DateValue dt -> Date.valueOf(LocalDate.ofEpochDay(dt.daysSinceEpoch()));
+            case WireValue.TimestampValue ts -> Date.valueOf(LocalDate.ofEpochDay(
+                    Math.floorDiv(ts.microsSinceEpoch(), 86_400_000_000L)));
+            case WireValue.StringValue sv -> Date.valueOf(LocalDate.parse(sv.value().trim()));
+            default -> throw new SQLException("Cannot convert " + cell.type() + " to Date", "22018");
+        };
     }
 
     @Override
@@ -391,7 +445,14 @@ public final class TinyDBResultSet implements ResultSet {
 
     @Override
     public Timestamp getTimestamp(int columnIndex) throws SQLException {
-        throw new SQLFeatureNotSupportedException("getTimestamp is not supported");
+        WireValue cell = readCell(columnIndex);
+        return switch (cell) {
+            case WireValue.NullValue _ -> null;
+            case WireValue.TimestampValue ts -> toSqlTimestamp(ts.microsSinceEpoch());
+            case WireValue.DateValue dt -> toSqlTimestamp((long) dt.daysSinceEpoch() * 86_400_000_000L);
+            case WireValue.StringValue sv -> Timestamp.valueOf(sv.value().trim().replace('T', ' ').replace("Z", ""));
+            default -> throw new SQLException("Cannot convert " + cell.type() + " to Timestamp", "22018");
+        };
     }
 
     @Override
@@ -433,12 +494,12 @@ public final class TinyDBResultSet implements ResultSet {
 
     @Override
     public byte[] getBytes(String columnLabel) throws SQLException {
-        throw new SQLFeatureNotSupportedException("getBytes is not supported");
+        return getBytes(findColumn(columnLabel));
     }
 
     @Override
     public Date getDate(String columnLabel) throws SQLException {
-        throw new SQLFeatureNotSupportedException("getDate is not supported");
+        return getDate(findColumn(columnLabel));
     }
 
     @Override
@@ -448,7 +509,7 @@ public final class TinyDBResultSet implements ResultSet {
 
     @Override
     public Timestamp getTimestamp(String columnLabel) throws SQLException {
-        throw new SQLFeatureNotSupportedException("getTimestamp is not supported");
+        return getTimestamp(findColumn(columnLabel));
     }
 
     @Override
