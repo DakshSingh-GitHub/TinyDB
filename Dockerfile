@@ -10,7 +10,8 @@ COPY include/ ./include/
 COPY src/ ./src/
 COPY main.cpp ./
 COPY docs/ ./docs/
-RUN cmake -B build -G Ninja -DCMAKE_CXX_COMPILER=g++-14 \
+RUN find /src -exec touch {} + \
+    && cmake -B build -G Ninja -DCMAKE_CXX_COMPILER=g++-14 \
     -DBUILD_TESTING=OFF -DTINYDB_BUILD_BENCHMARKS=OFF -DTINYDB_BUILD_EXAMPLES=OFF \
     && cmake --build build --target tinydb_shared -j
 
