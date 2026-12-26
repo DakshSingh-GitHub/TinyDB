@@ -1,13 +1,24 @@
 #include <atomic>
+#include <array>
+#include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <string>
 #include <thread>
 #include <vector>
 
+#if !defined(_WIN32)
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
+
 #include <gtest/gtest.h>
 
 #include "tinydb/database.hpp"
 #include "tinydb/index/bplus_tree.hpp"
+#include "tinydb/server/wire_server.hpp"
 #include "tinydb/storage/slotted_page.hpp"
 
 using namespace tinydb;
@@ -1014,3 +1025,185 @@ TEST(SqlIntegrationTest, Phase4StreamingCursorLifecycleAndInvalidation)
     std::filesystem::remove(path);
     std::filesystem::remove(std::filesystem::path(path.string() + ".wal"));
 }
+
+#if !defined(_WIN32)
+TEST(SqlIntegration, Phase6NativeWireServerServesConcurrentClients)
+{
+    const auto path = temp_db_path("phase6_wire_server");
+    auto db_res = Database::open(path);
+    ASSERT_TRUE(db_res.has_value()) << db_res.error().message;
+    auto shared_db = std::shared_ptr<Database>(std::move(*db_res));
+    ASSERT_TRUE(shared_db->execute("CREATE TABLE srv_t (id INT PRIMARY KEY, v VARCHAR);").has_value());
+    for (int i = 1; i <= 50; ++i) {
+        ASSERT_TRUE(shared_db->execute("INSERT INTO srv_t VALUES (" + std::to_string(i) + ", 'val_" +
+                                       std::to_string(i) + "');")
+                        .has_value());
+    }
+
+    server::WireServerConfig cfg{};
+    cfg.host = "127.0.0.1";
+    cfg.port = 0; // ephemeral
+    cfg.max_connections = 16;
+    server::WireServer srv(shared_db, cfg);
+    ASSERT_TRUE(srv.start().has_value());
+    const uint16_t port = srv.bound_port();
+    ASSERT_GT(port, 0u);
+
+    auto connect_loopback = [port]() -> int {
+        int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        if (fd < 0) return -1;
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(port);
+        ::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+        if (::connect(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0) {
+            ::close(fd);
+            return -1;
+        }
+        return fd;
+    };
+
+    auto put_u32_be = [](std::vector<uint8_t>& b, uint32_t v) {
+        b.push_back(static_cast<uint8_t>((v >> 24) & 0xffu));
+        b.push_back(static_cast<uint8_t>((v >> 16) & 0xffu));
+        b.push_back(static_cast<uint8_t>((v >> 8) & 0xffu));
+        b.push_back(static_cast<uint8_t>(v & 0xffu));
+    };
+    auto put_i64_be = [](std::vector<uint8_t>& b, int64_t v) {
+        const auto u = static_cast<uint64_t>(v);
+        for (int i = 7; i >= 0; --i) {
+            b.push_back(static_cast<uint8_t>((u >> (i * 8)) & 0xffu));
+        }
+    };
+    auto read_i32_be = [](const uint8_t* p) -> int32_t {
+        return static_cast<int32_t>((static_cast<uint32_t>(p[0]) << 24) |
+                                    (static_cast<uint32_t>(p[1]) << 16) |
+                                    (static_cast<uint32_t>(p[2]) << 8) |
+                                    static_cast<uint32_t>(p[3]));
+    };
+    auto read_i64_be = [](const uint8_t* p) -> int64_t {
+        uint64_t u = 0;
+        for (int i = 0; i < 8; ++i) u = (u << 8) | p[i];
+        return static_cast<int64_t>(u);
+    };
+    auto write_all = [](int fd, const uint8_t* p, std::size_t n) -> bool {
+        std::size_t sent = 0;
+        while (sent < n) {
+            ssize_t r = ::send(fd, p + sent, n - sent, 0);
+            if (r <= 0) return false;
+            sent += static_cast<std::size_t>(r);
+        }
+        return true;
+    };
+    auto read_all = [](int fd, uint8_t* p, std::size_t n) -> bool {
+        std::size_t got = 0;
+        while (got < n) {
+            ssize_t r = ::recv(fd, p + got, n - got, 0);
+            if (r <= 0) return false;
+            got += static_cast<std::size_t>(r);
+        }
+        return true;
+    };
+    auto rpc = [&](int fd, uint8_t op, const std::vector<uint8_t>& payload,
+                   uint8_t& resp_op, std::vector<uint8_t>& resp_payload) -> bool {
+        std::vector<uint8_t> frame = {0x54, 0x01, op};
+        put_u32_be(frame, static_cast<uint32_t>(payload.size()));
+        frame.insert(frame.end(), payload.begin(), payload.end());
+        if (!write_all(fd, frame.data(), frame.size())) return false;
+        std::array<uint8_t, 7> hdr{};
+        if (!read_all(fd, hdr.data(), hdr.size())) return false;
+        if (hdr[0] != 0x54 || hdr[1] != 0x01) return false;
+        resp_op = hdr[2];
+        const auto rlen = static_cast<uint32_t>(read_i32_be(hdr.data() + 3));
+        resp_payload.resize(rlen);
+        return rlen == 0 || read_all(fd, resp_payload.data(), rlen);
+    };
+
+    // Exercise PING, QUERY, PREPARE_STMT/EXEC_PREPARED/CLOSE_STMT, QUERY_STREAM/FETCH_BATCH, CLOSE
+    // across 4 concurrent clients.
+    std::atomic<int> passed{0};
+    std::vector<std::thread> threads;
+    for (int t = 0; t < 4; ++t) {
+        threads.emplace_back([&, t]() {
+            int fd = connect_loopback();
+            if (fd < 0) return;
+            uint8_t rop = 0;
+            std::vector<uint8_t> rp;
+
+            // PING
+            if (!rpc(fd, 0x01, {}, rop, rp) || rop != 0x81) { ::close(fd); return; }
+
+            // QUERY
+            std::string sql = "SELECT id, v FROM srv_t WHERE id = " + std::to_string(t + 1) + ";";
+            std::vector<uint8_t> qbuf;
+            put_u32_be(qbuf, static_cast<uint32_t>(sql.size()));
+            qbuf.insert(qbuf.end(), sql.begin(), sql.end());
+            if (!rpc(fd, 0x02, qbuf, rop, rp) || rop != 0x82) { ::close(fd); return; }
+
+            // PREPARE_STMT
+            std::string psql = "SELECT id FROM srv_t WHERE id = ?;";
+            std::vector<uint8_t> pbuf;
+            put_u32_be(pbuf, static_cast<uint32_t>(psql.size()));
+            pbuf.insert(pbuf.end(), psql.begin(), psql.end());
+            if (!rpc(fd, 0x0E, pbuf, rop, rp) || rop != 0x89 || rp.size() != 12) { ::close(fd); return; }
+            const int64_t stmt_id = read_i64_be(rp.data());
+
+            // EXEC_PREPARED
+            std::vector<uint8_t> ebuf;
+            put_i64_be(ebuf, stmt_id);
+            put_u32_be(ebuf, 1);
+            ebuf.push_back(1); // INT64 tag
+            put_i64_be(ebuf, 10 + t);
+            if (!rpc(fd, 0x0F, ebuf, rop, rp) || rop != 0x82) { ::close(fd); return; }
+
+            // CLOSE_STMT
+            std::vector<uint8_t> csbuf;
+            put_i64_be(csbuf, stmt_id);
+            if (!rpc(fd, 0x10, csbuf, rop, rp) || rop != 0x8A) { ::close(fd); return; }
+
+            // QUERY_STREAM + FETCH_BATCH
+            std::string ssql = "SELECT id FROM srv_t ORDER BY id ASC;";
+            std::vector<uint8_t> sbuf;
+            put_u32_be(sbuf, static_cast<uint32_t>(ssql.size()));
+            sbuf.insert(sbuf.end(), ssql.begin(), ssql.end());
+            put_u32_be(sbuf, 15);
+            if (!rpc(fd, 0x11, sbuf, rop, rp) || rop != 0x8B) { ::close(fd); return; }
+            const int64_t cid = read_i64_be(rp.data());
+            bool has_more = (rp[17] != 0);
+            int batches = 1;
+            while (has_more) {
+                std::vector<uint8_t> fbuf;
+                put_i64_be(fbuf, cid);
+                put_u32_be(fbuf, 15);
+                if (!rpc(fd, 0x12, fbuf, rop, rp) || rop != 0x8C) { ::close(fd); return; }
+                has_more = (rp[0] != 0);
+                ++batches;
+            }
+            if (batches < 3) { ::close(fd); return; }
+
+            // CLOSE
+            if (!rpc(fd, 0x04, {}, rop, rp) || rop != 0x83) { ::close(fd); return; }
+            ::close(fd);
+            passed.fetch_add(1);
+        });
+    }
+    for (auto& th : threads) {
+        th.join();
+    }
+    EXPECT_EQ(passed.load(), 4);
+
+    // Invalid magic frame returns ERROR (0xFF) cleanly.
+    int bad_fd = connect_loopback();
+    ASSERT_GE(bad_fd, 0);
+    const std::array<uint8_t, 7> bad_hdr = {0x00, 0x01, 0x01, 0, 0, 0, 0};
+    ASSERT_TRUE(write_all(bad_fd, bad_hdr.data(), bad_hdr.size()));
+    std::array<uint8_t, 7> err_hdr{};
+    ASSERT_TRUE(read_all(bad_fd, err_hdr.data(), err_hdr.size()));
+    EXPECT_EQ(err_hdr[2], 0xFF);
+    ::close(bad_fd);
+
+    srv.stop();
+    std::filesystem::remove(path);
+    std::filesystem::remove(std::filesystem::path(path.string() + ".wal"));
+}
+#endif

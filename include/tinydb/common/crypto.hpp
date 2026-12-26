@@ -45,4 +45,31 @@ using Sha256Digest = std::array<uint8_t, kSha256DigestSize>;
 // Verifies plaintext password against portable pbkdf2_sha256$<iter>$<salt>$<dk> hash.
 [[nodiscard]] bool verify_password(std::string_view password, std::string_view stored_hash);
 
+// AES-256-GCM (FIPS-197 + NIST SP 800-38D), zero external dependencies.
+inline constexpr std::size_t kAes256KeySize = 32;
+inline constexpr std::size_t kGcmNonceSize  = 12;
+inline constexpr std::size_t kGcmTagSize    = 16;
+
+using Aes256Key = std::array<uint8_t, kAes256KeySize>;
+using GcmNonce  = std::array<uint8_t, kGcmNonceSize>;
+using GcmTag    = std::array<uint8_t, kGcmTagSize>;
+
+// Encrypts plaintext into ciphertext (ciphertext.size() == plaintext.size(); in-place allowed).
+// Writes 16-byte authentication tag into out_tag.
+void aes256_gcm_encrypt(const Aes256Key& key,
+                        const GcmNonce& nonce,
+                        std::span<const uint8_t> aad,
+                        std::span<const uint8_t> plaintext,
+                        std::span<uint8_t> ciphertext,
+                        GcmTag& out_tag) noexcept;
+
+// Decrypts ciphertext into plaintext (in-place allowed) and verifies expected_tag in constant time.
+// Returns false (and zeroes plaintext buffer) if authentication fails.
+[[nodiscard]] bool aes256_gcm_decrypt(const Aes256Key& key,
+                                      const GcmNonce& nonce,
+                                      std::span<const uint8_t> aad,
+                                      std::span<const uint8_t> ciphertext,
+                                      const GcmTag& expected_tag,
+                                      std::span<uint8_t> plaintext) noexcept;
+
 } // namespace tinydb::crypto

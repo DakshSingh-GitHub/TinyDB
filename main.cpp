@@ -11,11 +11,18 @@
 #include <vector>
 
 #if !defined(_WIN32)
+#include <csignal>
 #include <termios.h>
 #include <unistd.h>
 #endif
 
+#include <atomic>
+#include <chrono>
+#include <cstdlib>
+#include <thread>
+
 #include "tinydb/database.hpp"
+#include "tinydb/server/wire_server.hpp"
 #include "tinydb/version.hpp"
 
 namespace {
@@ -291,7 +298,9 @@ void print_cli_help()
     std::cout << "TinyDB " << tinydb::version() << " - Embedded ACID SQL Database Engine\n\n"
               << "Usage:\n"
               << "  tinydb [--db <path>] [--user <name>] [--password <pass>] [--exec \"<sql>\"] "
-                 "[--version] [--help]\n\n"
+                 "[--version] [--help]\n"
+              << "  tinydb serve <db_path> [--host 127.0.0.1] [--port 9090] "
+                 "[--max-connections 64] [--encryption-key-env <ENV>]\n\n"
               << "Options:\n"
               << "  --db <path>        Database file path (default: tinydb.db)\n"
               << "  --user <name>      Username for authentication\n"
@@ -1905,6 +1914,72 @@ std::optional<std::string> read_interactive_statement(std::string_view first_pro
 
 int main(int argc, char* argv[])
 {
+    if (argc >= 2 && std::string_view(argv[1]) == "serve") {
+        if (argc < 3) {
+            std::cerr << "Usage: tinydb serve <db_path> [--host 127.0.0.1] [--port 9090] "
+                         "[--max-connections 64] [--encryption-key-env <ENV>]\n";
+            return 1;
+        }
+        std::filesystem::path serve_db = argv[2];
+        server::WireServerConfig srv_cfg{};
+        Config db_cfg{};
+        for (int i = 3; i < argc; ++i) {
+            const std::string_view arg = argv[i];
+            if (arg == "--host" && i + 1 < argc) {
+                srv_cfg.host = argv[++i];
+            } else if (arg == "--port" && i + 1 < argc) {
+                srv_cfg.port = static_cast<uint16_t>(std::stoul(argv[++i]));
+            } else if (arg == "--max-connections" && i + 1 < argc) {
+                srv_cfg.max_connections = static_cast<std::size_t>(std::stoull(argv[++i]));
+            } else if (arg == "--encryption-key-env" && i + 1 < argc) {
+                const char* env_name = argv[++i];
+                const char* env_val = std::getenv(env_name);
+                if (env_val == nullptr || env_val[0] == '\0') {
+                    std::cerr << "Error: Environment variable '" << env_name
+                              << "' is not set or empty\n";
+                    return 1;
+                }
+                db_cfg.encryption_key = env_val;
+                srv_cfg.encryption_key = env_val;
+            } else if (arg == "--help" || arg == "-h") {
+                print_cli_help();
+                return 0;
+            } else {
+                std::cerr << "Error: Unknown serve option '" << arg << "'\n";
+                return 1;
+            }
+        }
+
+        auto db_res = Database::open(serve_db, db_cfg);
+        if (!db_res) {
+            std::cerr << "Failed to open database [" << error_code_to_string(db_res.error().code)
+                      << "]: " << db_res.error().message << "\n";
+            return 1;
+        }
+        auto shared_db = std::shared_ptr<Database>(std::move(*db_res));
+        server::WireServer wire_server(shared_db, srv_cfg);
+        if (auto sr = wire_server.start(); !sr) {
+            std::cerr << "Failed to start server [" << error_code_to_string(sr.error().code)
+                      << "]: " << sr.error().message << "\n";
+            return 1;
+        }
+
+        static std::atomic<bool> g_stop_requested{false};
+        g_stop_requested.store(false);
+        std::signal(SIGINT, [](int) { g_stop_requested.store(true); });
+#if !defined(_WIN32)
+        std::signal(SIGTERM, [](int) { g_stop_requested.store(true); });
+#endif
+        std::cout << "TinyDB native server listening on " << srv_cfg.host << ":"
+                  << wire_server.bound_port() << " (db=" << serve_db.string() << ")\n"
+                  << std::flush;
+        while (!g_stop_requested.load()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        wire_server.stop();
+        return 0;
+    }
+
     std::filesystem::path db_path = "tinydb.db";
     std::optional<std::string> exec_sql;
     std::optional<std::string> cli_user;

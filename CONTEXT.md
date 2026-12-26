@@ -1,7 +1,7 @@
 # TinyDB — Engineering Context & Session Change Log
 
 > **Last Updated:** 2026-12-26
-> **Purpose:** Persistent engineering handoff summarizing the competitive analysis, completed Phase 1–4 engine/server upgrades, verification results, deployment details, and remaining roadmap.
+> **Purpose:** Persistent engineering handoff summarizing the competitive analysis, completed Phase 1–6 engine/server upgrades, verification results, deployment details, and remaining roadmap.
 
 ---
 
@@ -143,15 +143,67 @@ A full codebase audit across the C++23 core (`include/`, `src/`), Java 25 FFM/se
 
 ---
 
-## 6. Verification & Benchmarks
+## 6. Completed Work — Phase 5: Production JDBC Driver & Ecosystem Interoperability
 
-- **C++23 (`ctest --test-dir cmake-build-debug`)**: **81/81 tests passing (100%)**
+### 6.1 JDBC URL Auth, Database Selection & Properties (`tinydb-jdbc`)
+- **`TinyDBDriver.java`, `TinyDBConnection.java`**
+  - Added `ConnectionParams` and `parseConnectionParams()` supporting `jdbc:tinydb://<host>[:<port>][/<dbPath>][?key=val...]`, IPv6 hosts, URL-decoded values, `Properties` overriding URL params, and `getPropertyInfo()`.
+  - Added `AUTH` and `OPEN_DB` handshake inside `TinyDBConnection.open(ConnectionParams)` with socket cleanup on error (and `08001` placeholder error when `ssl=true` until Phase 6.1a).
+
+### 6.2 `TinyDBPreparedStatement`, Batch Execution & `getGeneratedKeys()`
+- **`TinyDBPreparedStatement.java`, `TinyDBStatement.java`, `TinyDBConnection.java`**
+  - Implemented server-side `PreparedStatement` (`PREPARE_STMT` / `EXEC_PREPARED` / `CLOSE_STMT`) with 1-based setters for all 9 TinyDB types, bounds/unbound checks (`07009`/`07001`), lazy `BEGIN;` under `autoCommit = false`, and idempotent `close()`.
+  - Implemented `addBatch()` / `clearBatch()` / `executeBatch()` (throwing `BatchUpdateException` with partial counts on error) and `RETURN_GENERATED_KEYS` / `getGeneratedKeys()` via `RETURNING *`.
+
+### 6.3 `TinyDBDatabaseMetaData` & Streamed `TinyDBResultSet`
+- **`TinyDBDatabaseMetaData.java`, `TinyDBResultSet.java`, `TinyDBStatement.java`**
+  - Implemented `DatabaseMetaData` backed by `SCHEMA_INFO` (`getCatalogs`, `getSchemas`, `getTableTypes`, `getTables`, `getColumns`, `getPrimaryKeys`, `getIndexInfo`, `getTypeInfo`, and capability flags).
+  - Wired `setFetchSize()` / `fetchSize` URL param into `QUERY_STREAM` + `FETCH_BATCH` + best-effort `CLOSE_CURSOR` on early close in `TinyDBResultSet`.
+
+### 6.4 Optional PostgreSQL Wire Protocol v3 Adapter (`--pg-port`)
+- **`PgTypeOid.java`, `PgWireCodec.java`, `PgWireServer.java`, `ServerConfig.java`, `ServerMain.java`, `TinyDBServer.java`**
+  - Added `--pg-port <port>` (disabled when `0`), supporting `SSLRequest` (`'N'`), Startup v3.0, optional cleartext password auth, Simple Query (`'Q'`, incl. `SET client_encoding` and `SELECT version()` probes), Extended Query (`'P'`/`'B'`/`'D'`/`'E'`/`'C'`/`'S'` with error-state skipping until Sync), and Terminate (`'X'`).
+
+---
+
+## 7. Completed Work — Phase 6: End-to-End Security & Deployment Footprint
+
+### 7.1 TLS 1.3 on Binary TCP Wire Protocol
+- **`tinydb-net/tinydb-server/src/main/java/io/tinydb/server/TlsContextFactory.java`, `ServerConfig.java`, `ServerMain.java`, `TinyDBServer.java`**
+  - Zero-dependency PEM loader (`java.security` X.509 certificate chain + unencrypted PKCS#8 private key for RSA/EC/Ed25519/Ed448) with leaf certificate validity check at startup.
+  - Added `--tls-cert <pem>`, `--tls-key <pkcs8-pem>`, and `--require-tls` (fail-closed validation when cert/key missing). Enforces `TLSv1.3` only on `SSLServerSocket`.
+- **`tinydb-net/tinydb-jdbc/src/main/java/io/tinydb/jdbc/TinyDBConnection.java`, `tdb-net/src/lib/session-pool.ts`**
+  - Wired `ssl=true`, `sslTrustStore`, and `sslTrustStorePassword` in `TinyDBConnection` (enforcing `TLSv1.3`).
+  - Wired `TINYDB_TLS=true`, `TINYDB_TLS_CA`, and `TINYDB_TLS_REJECT_UNAUTHORIZED` in Next.js `openTcpSocket()` with `minVersion: "TLSv1.3"`.
+
+### 7.2 Zero-Dependency AES-256-GCM Primitive & Encryption at Rest
+- **`include/tinydb/common/crypto.hpp`, `src/common/crypto.cpp`**
+  - Implemented FIPS-197 AES-256 and NIST SP 800-38D GCM (`aes256_gcm_encrypt` / `aes256_gcm_decrypt`) with constant-time tag verification, plaintext zeroing on failure, and round-key wiping.
+- **`include/tinydb/common/config.hpp`, `include/tinydb/storage/disk_manager.hpp`, `src/storage/disk_manager.cpp`, `src/database.cpp`, `include/tinydb/c_api.h`, `src/c_api.cpp`**
+  - Added `DB_ENC_MAGIC` (`"TDBE"`), `WAL_ENC_MAGIC` (`"TWE1"`), and `Config::encryption_key`.
+  - Encrypted `.db` format: 4,096-byte header (`TDBE`, version 1, AES-256-GCM, PBKDF2-HMAC-SHA256 100k iters, 16-byte salt, encrypted `"TINYDB_KEY_CHECK"` verification block), and 4,128-byte physical page slots (`[nonce(12)][ct(4096)][tag(16)][reserved(4)]`) with page-ID AAD (`u32_le(p) || "TDBP"`).
+  - Encrypted `.wal` format: framed authenticated chunks (`["TWE1"][u32_le len][nonce(12)][ct][tag(16)]`) with file-offset AAD (`u64_le(offset) || "TDBW"`) and torn-tail tolerance.
+  - Added `tinydb_open_encrypted` C ABI entry point, Java FFM bindings (`NativeBindings.openEncrypted`, `TinyDBEngine.open(Path, String)`), and `--encryption-key-env <ENV_VAR>` on `ServerMain` and `tinydb serve`.
+
+### 7.3 `jlink` Slim Container Images & Native C++23 `tinydb serve`
+- **`Dockerfile`, `Dockerfile.server`**
+  - Added `jlink` minimal Java 25 JRE (`java.base,java.logging,java.sql,java.naming,java.security.jgss,jdk.crypto.ec`) on `ubuntu:24.04` (matching `native-builder` glibc/libstdc++ ABI) in both the combined studio image (`Dockerfile`) and a new headless server-only image (`Dockerfile.server`).
+- **`include/tinydb/server/wire_server.hpp`, `src/server/wire_server.cpp`, `CMakeLists.txt`, `main.cpp`**
+  - Implemented `tinydb::server::WireServer` speaking the 7-byte binary wire protocol v1 (`PING`, `QUERY`, `CHECKPOINT`, `CLOSE`, `SCHEMA_INFO`, `PREPARE_STMT`, `EXEC_PREPARED`, `CLOSE_STMT`, `QUERY_STREAM`, `FETCH_BATCH`, `CLOSE_CURSOR`) with 4 MiB streaming batch cap and per-connection `Session`.
+  - Added `tinydb serve <db_path> [--host] [--port] [--max-connections] [--encryption-key-env]` subcommand in `main.cpp`.
+
+---
+
+## 8. Verification & Benchmarks
+
+- **C++23 (`ctest --test-dir build/release`)**: **84/84 tests passing (100%)**
   - New Phase 1 tests (`tests/integration/mvcc_integration_test.cpp`): `ParallelMultiSessionReadWriteWorkload`, `ReadCommittedLockWaitUnblocksOnCommit`, `SharedReadOnlyOpenAllowsConcurrentReadersAndRejectsWrites`.
   - New Phase 2 tests (`tests/recovery/recovery_test.cpp`): `OverflowTupleInsertUpdateRollbackAndCrashRecovery`, `DropTableReclaimsPagesAndStopsFileGrowth`, `PhysiologicalBTreeWalAndWalLoggedVacuumSurviveCrash`, `DetectsCorruptedHeapPageChecksum`.
   - New Phase 3 tests (`tests/integration/sql_integration_test.cpp`): `Phase3ExtendedDataTypesAndJsonExtract`, `Phase3PreparedStatementsQMarkAndDollar`, `Phase3JoinsAggregatesSubqueriesCtesAndExpressions`, `Phase3AlterTableCompositeKeysConstraintsUpsertReturning`.
   - New Phase 4 tests: `OptimizerTest.*` (4 unit tests in `tests/unit/optimizer_test.cpp`), plus `Phase4AnalyzeStatsAndHistograms`, `Phase4IndexOrderLimitPushdown`, `Phase4DpJoinOrderingAndExplain`, `Phase4ExternalMergeSortSpillsAndCleansUpTempFiles`, and `Phase4StreamingCursorLifecycleAndInvalidation` in `tests/integration/sql_integration_test.cpp`.
-- **Java 25 (`mvn -B -f tinydb-net/pom.xml test`)**: **28/28 tests — BUILD SUCCESS** across all 4 modules (`tinydb-native`, `tinydb-protocol`, `tinydb-server`, `tinydb-jdbc`), including `streamingCursorTransfersOver20MiBResultSet` in `TinyDBServerTest.java`.
-- **Release build (`cmake --build build/release -j 8`)**: succeeded cleanly (ABI v4 `libtinydb.dylib` in sync).
+  - New Phase 6 tests: `CryptoAuthTest.Aes256GcmNistSp80038dTestCases13To16AndTamperDetection` (`tests/unit/auth_test.cpp`), `CrashRecovery.Phase6EncryptedDbRoundTripCrashRecoveryAndTamperDetection` (`tests/recovery/recovery_test.cpp`), and `SqlIntegration.Phase6NativeWireServerServesConcurrentClients` (`tests/integration/sql_integration_test.cpp`).
+- **Java 25 (`mvn -B -f tinydb-net/pom.xml clean test`)**: **33/33 tests — BUILD SUCCESS** across all 4 modules (`tinydb-native`: 6, `tinydb-protocol`: 6, `tinydb-server`: 11 incl. `streamingCursorTransfersOver20MiBResultSet` and `PgWireServerTest`, `tinydb-jdbc`: 10 incl. `urlParsingPropertyPrecedenceAndDbSelection`, `preparedStatementAllTypesBatchAndGeneratedKeys`, `databaseMetaDataAndStreamedResultSet`, and `tls13EndToEndServerAndJdbcConnection`).
+- **Release build (`cmake --build build/release -j 8`)**: succeeded cleanly (ABI v4 `libtinydb.dylib` in sync, zero warnings under `-Wall -Wextra -Wpedantic -Wconversion -Wshadow`).
 - **Next.js 15 (`tsc --noEmit`)**: **0 type errors**.
 - **Debug Benchmark (`./cmake-build-debug/tinydb_bench`, 10k rows, 512-frame pool, `sync_on_commit = false`)**:
   - Sequential Inserts: **979 ops/s → 1,579 ops/s (+61%)**; p50 **987.2 µs → 617.2 µs**
@@ -161,19 +213,17 @@ A full codebase audit across the C++23 core (`include/`, `src/`), Java 25 FFM/se
 
 ---
 
-## 7. Cloud Run Deployment Topology
+## 9. Cloud Run Deployment Topology
 
 - **GCP Project:** `vlyxir-96a0b`
 - **Cloud Run Service:** `tinydb-studio` (`us-central1`, `--max-instances 1`)
-- **Latest Deployed Revision:** `tinydb-studio-00022-9ng` (`sha256:d8d9698165993b026c07f34809dfe76e132e4c58047fff65679f9fed55cbb2af`, 100% traffic)
+- **Latest Deployed Revision:** `tinydb-studio-00024-7mm` (`sha256:7eadf92490929422543f30902122089ba4eb90059ca6f81dc08a4bcc5aef2185`, 100% traffic)
 - **Service URL:** `https://tinydb-studio-1010324864813.us-central1.run.app`
 - **Firebase Hosting Site:** `tinydb-net` (`https://tinydb-net.web.app`) rewriting `**` → Cloud Run `tinydb-studio`
-- **Container (`Dockerfile`):** Multi-stage build compiling C++23 `libtinydb.so`, Java 25 `tinydb-server.jar`, and Next.js 15 standalone `tdb-net`, launched together via `docker/entrypoint.sh`.
+- **Container (`Dockerfile`):** Multi-stage build compiling C++23 `libtinydb.so`, Java 25 `tinydb-server.jar` + minimal `jlink` JRE on `ubuntu:24.04`, and Next.js 15 standalone `tdb-net`, launched together via `docker/entrypoint.sh`. Headless server image available in `Dockerfile.server`.
 
 ---
 
-## 8. Next Up (Phases 5–6)
+## 10. Status
 
-See [`implementation_plan.md`](./implementation_plan.md) for full details:
-1. **Phase 5:** `TinyDBPreparedStatement`, `TinyDBDatabaseMetaData`, JDBC URL auth, optional PostgreSQL wire v3.
-2. **Phase 6:** TLS 1.3 on TCP wire, AES-256-GCM page encryption at rest, `jlink` slim runtime / native `tinydb serve`.
+All 6 phases in [`implementation_plan.md`](./implementation_plan.md) are **completed**.

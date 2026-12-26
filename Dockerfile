@@ -21,6 +21,11 @@ WORKDIR /src/tinydb-net
 COPY tinydb-net/ .
 RUN mvn -B -DskipTests package
 
+RUN jlink \
+    --add-modules java.base,java.logging,java.sql,java.naming,java.security.jgss,jdk.crypto.ec \
+    --strip-debug --no-man-pages --no-header-files --compress=zip-6 \
+    --output /opt/jre-minimal
+
 # Stage 3: Build tdb-net Next.js standalone app
 FROM node:22-bookworm-slim AS web-builder
 WORKDIR /src/tdb-net
@@ -42,15 +47,17 @@ ENV NEXT_TELEMETRY_DISABLED=1 \
     NEXT_PUBLIC_FIREBASE_APP_ID=${NEXT_PUBLIC_FIREBASE_APP_ID}
 RUN npm run build
 
-# Stage 4: Combined runtime (Java 25 JRE + Node.js 22 + libtinydb.so + Next.js)
-FROM eclipse-temurin:25-jre
+# Stage 4: Combined runtime (ubuntu:24.04 + minimal jlink Java 25 JRE + Node.js 22 + libtinydb.so + Next.js)
+FROM ubuntu:24.04
 RUN apt-get update && apt-get install -y --no-install-recommends \
     libstdc++6 ca-certificates && rm -rf /var/lib/apt/lists/* \
     && groupadd --system tinydb && useradd --system --gid tinydb --create-home tinydb \
     && mkdir -p /opt/tinydb/lib /data/.tinydb /app \
     && chown -R tinydb:tinydb /opt/tinydb /data /app
 
+COPY --from=java-builder /opt/jre-minimal /opt/jre-minimal
 COPY --from=web-builder /usr/local/bin/node /usr/local/bin/node
+ENV PATH="/opt/jre-minimal/bin:${PATH}"
 
 WORKDIR /opt/tinydb
 COPY --from=native-builder /src/build/libtinydb.so /opt/tinydb/lib/libtinydb.so
@@ -62,7 +69,8 @@ COPY --from=web-builder /src/tdb-net/.next/static ./.next/static
 COPY --from=web-builder /src/tdb-net/public ./public
 
 COPY docker/entrypoint.sh /opt/tinydb/entrypoint.sh
-RUN chmod +x /opt/tinydb/entrypoint.sh && chown -R tinydb:tinydb /opt/tinydb /app /data && node -v && java -version
+RUN chmod +x /opt/tinydb/entrypoint.sh && chown -R tinydb:tinydb /opt/tinydb /app /data \
+    && node -v && java -version && ldd /opt/tinydb/lib/libtinydb.so
 
 USER tinydb
 

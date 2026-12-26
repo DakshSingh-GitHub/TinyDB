@@ -1,4 +1,6 @@
+import fs from "node:fs";
 import net from "node:net";
+import tls from "node:tls";
 import crypto from "node:crypto";
 import {
   buildCheckpointFrame,
@@ -97,18 +99,44 @@ export function resolveServerTarget(req: Request, bodyOverride?: { host?: string
 
 export function openTcpSocket(target: ServerTarget, timeoutMs = CONNECT_TIMEOUT_MS): Promise<net.Socket> {
   return new Promise((resolve, reject) => {
-    const socket = net.createConnection({ host: target.host, port: target.port });
+    const useTls = process.env.TINYDB_TLS === "true";
+    const caPath = process.env.TINYDB_TLS_CA?.trim();
+    const rejectUnauthorized = process.env.TINYDB_TLS_REJECT_UNAUTHORIZED !== "false";
+
+    const onConnect = () => {
+      clearTimeout(timer);
+      resolve(socket);
+    };
+
+    let socket: net.Socket;
+    if (useTls) {
+      let ca: Buffer | undefined;
+      if (caPath) {
+        try {
+          ca = fs.readFileSync(caPath);
+        } catch (err) {
+          reject(new Error(`Failed to read TINYDB_TLS_CA file '${caPath}': ${(err as Error).message}`));
+          return;
+        }
+      }
+      socket = tls.connect({
+        host: target.host,
+        port: target.port,
+        minVersion: "TLSv1.3",
+        ca,
+        rejectUnauthorized,
+      });
+      socket.once("secureConnect", onConnect);
+    } else {
+      socket = net.createConnection({ host: target.host, port: target.port });
+      socket.once("connect", onConnect);
+    }
     socket.setNoDelay(true);
 
     const timer = setTimeout(() => {
       socket.destroy();
       reject(new Error(`Connection timed out after ${timeoutMs}ms (${target.host}:${target.port})`));
     }, timeoutMs);
-
-    socket.once("connect", () => {
-      clearTimeout(timer);
-      resolve(socket);
-    });
 
     socket.once("error", (err) => {
       clearTimeout(timer);

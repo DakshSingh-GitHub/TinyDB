@@ -3,6 +3,7 @@
 #include <array>
 #include <cerrno>
 #include <cstring>
+#include <string_view>
 
 #if defined(_WIN32)
 #ifndef NOMINMAX
@@ -242,16 +243,154 @@ Result<void> truncate_handle(NativeHandle fd, uint64_t size)
 
 #endif
 
+constexpr std::size_t kEncHeaderSize = PAGE_SIZE; // 4096
+constexpr uint16_t kEncVersion = 1;
+constexpr uint16_t kEncCipherAes256Gcm = 1;
+constexpr std::size_t kEncPageSlotSize =
+    crypto::kGcmNonceSize + PAGE_SIZE + crypto::kGcmTagSize + 4; // 4128
+constexpr std::size_t kEncWalFrameOverhead =
+    4 + 4 + crypto::kGcmNonceSize + crypto::kGcmTagSize; // 36
+constexpr std::string_view kKeyCheckPlaintext = "TINYDB_KEY_CHECK";
+
+void write_u16_le(uint8_t* p, uint16_t v) noexcept
+{
+    p[0] = static_cast<uint8_t>(v & 0xffu);
+    p[1] = static_cast<uint8_t>((v >> 8) & 0xffu);
+}
+
+void write_u32_be(uint8_t* p, uint32_t v) noexcept
+{
+    p[0] = static_cast<uint8_t>((v >> 24) & 0xffu);
+    p[1] = static_cast<uint8_t>((v >> 16) & 0xffu);
+    p[2] = static_cast<uint8_t>((v >> 8) & 0xffu);
+    p[3] = static_cast<uint8_t>(v & 0xffu);
+}
+
+uint32_t read_u32_be(const uint8_t* p) noexcept
+{
+    return (static_cast<uint32_t>(p[0]) << 24) | (static_cast<uint32_t>(p[1]) << 16) |
+           (static_cast<uint32_t>(p[2]) << 8) | static_cast<uint32_t>(p[3]);
+}
+
+void write_u32_le(uint8_t* p, uint32_t v) noexcept
+{
+    p[0] = static_cast<uint8_t>(v & 0xffu);
+    p[1] = static_cast<uint8_t>((v >> 8) & 0xffu);
+    p[2] = static_cast<uint8_t>((v >> 16) & 0xffu);
+    p[3] = static_cast<uint8_t>((v >> 24) & 0xffu);
+}
+
+void write_u64_le(uint8_t* p, uint64_t v) noexcept
+{
+    for (std::size_t i = 0; i < 8; ++i) {
+        p[i] = static_cast<uint8_t>((v >> (i * 8u)) & 0xffu);
+    }
+}
+
+uint16_t read_u16_le(const uint8_t* p) noexcept
+{
+    return static_cast<uint16_t>(p[0]) | static_cast<uint16_t>(static_cast<uint16_t>(p[1]) << 8);
+}
+
+uint32_t read_u32_le(const uint8_t* p) noexcept
+{
+    return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
+           (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
+}
+
+std::array<uint8_t, 8> make_page_aad(PageID page_id) noexcept
+{
+    std::array<uint8_t, 8> aad{};
+    write_u32_le(aad.data(), page_id);
+    aad[4] = 'T';
+    aad[5] = 'D';
+    aad[6] = 'B';
+    aad[7] = 'P';
+    return aad;
+}
+
+std::array<uint8_t, 12> make_wal_aad(uint64_t file_offset) noexcept
+{
+    std::array<uint8_t, 12> aad{};
+    write_u64_le(aad.data(), file_offset);
+    aad[8] = 'T';
+    aad[9] = 'D';
+    aad[10] = 'B';
+    aad[11] = 'W';
+    return aad;
+}
+
+void zero_key(crypto::Aes256Key& key) noexcept
+{
+    volatile uint8_t* p = key.data();
+    for (std::size_t i = 0; i < key.size(); ++i) {
+        p[i] = 0;
+    }
+}
+
+Result<crypto::GcmNonce> random_nonce()
+{
+    auto bytes = crypto::random_bytes(crypto::kGcmNonceSize);
+    if (!bytes) {
+        return std::unexpected(bytes.error());
+    }
+    crypto::GcmNonce nonce{};
+    std::memcpy(nonce.data(), bytes->data(), crypto::kGcmNonceSize);
+    return nonce;
+}
+
+Result<std::array<std::byte, kEncPageSlotSize>> encrypt_page_slot(
+    const crypto::Aes256Key& key, PageID page_id, std::span<const std::byte, PAGE_SIZE> plain)
+{
+    auto nonce = random_nonce();
+    if (!nonce) {
+        return std::unexpected(nonce.error());
+    }
+    std::array<std::byte, kEncPageSlotSize> slot{};
+    std::memcpy(slot.data(), nonce->data(), crypto::kGcmNonceSize);
+    const auto aad = make_page_aad(page_id);
+    const std::span<const uint8_t> pt(reinterpret_cast<const uint8_t*>(plain.data()), PAGE_SIZE);
+    const std::span<uint8_t> ct(reinterpret_cast<uint8_t*>(slot.data() + crypto::kGcmNonceSize),
+                                PAGE_SIZE);
+    crypto::GcmTag tag{};
+    crypto::aes256_gcm_encrypt(key, *nonce, aad, pt, ct, tag);
+    std::memcpy(slot.data() + crypto::kGcmNonceSize + PAGE_SIZE, tag.data(), crypto::kGcmTagSize);
+    // Trailing 4 bytes remain zero (reserved).
+    return slot;
+}
+
+Result<void> decrypt_page_slot(const crypto::Aes256Key& key, PageID page_id,
+                               const std::array<std::byte, kEncPageSlotSize>& slot,
+                               std::span<std::byte, PAGE_SIZE> out)
+{
+    crypto::GcmNonce nonce{};
+    std::memcpy(nonce.data(), slot.data(), crypto::kGcmNonceSize);
+    crypto::GcmTag tag{};
+    std::memcpy(tag.data(), slot.data() + crypto::kGcmNonceSize + PAGE_SIZE, crypto::kGcmTagSize);
+    const auto aad = make_page_aad(page_id);
+    const std::span<const uint8_t> ct(
+        reinterpret_cast<const uint8_t*>(slot.data() + crypto::kGcmNonceSize), PAGE_SIZE);
+    const std::span<uint8_t> pt(reinterpret_cast<uint8_t*>(out.data()), PAGE_SIZE);
+    if (!crypto::aes256_gcm_decrypt(key, nonce, aad, ct, tag, pt)) {
+        return make_error(ErrorCode::CorruptPage,
+                          "AES-256-GCM authentication failed for page " + std::to_string(page_id));
+    }
+    return {};
+}
+
 } // namespace
 
 DiskManager::DiskManager(std::filesystem::path db_path, std::filesystem::path wal_path,
                          NativeHandle db_fd, NativeHandle wal_fd, PageID num_pages,
-                         uint64_t wal_size, bool read_only)
+                         uint64_t wal_size, bool read_only, bool encrypted,
+                         crypto::Aes256Key enc_key)
     : db_path_(std::move(db_path))
     , wal_path_(std::move(wal_path))
     , db_fd_(db_fd)
     , wal_fd_(wal_fd)
     , read_only_(read_only)
+    , encrypted_(encrypted)
+    , enc_key_(enc_key)
     , num_pages_(num_pages)
     , wal_size_(wal_size)
 {}
@@ -268,10 +407,12 @@ void DiskManager::close() noexcept
     db_fd_ = kInvalidNativeHandle;
     close_locked_handle(wal_fd_);
     wal_fd_ = kInvalidNativeHandle;
+    zero_key(enc_key_);
 }
 
 Result<std::unique_ptr<DiskManager>> DiskManager::open(const std::filesystem::path& db_path,
-                                                       bool read_only)
+                                                       bool read_only,
+                                                       std::string_view encryption_key)
 {
     if (!read_only && db_path.has_parent_path()) {
         std::error_code ec;
@@ -372,16 +513,163 @@ Result<std::unique_ptr<DiskManager>> DiskManager::open(const std::filesystem::pa
     }
 
     const uint64_t db_bytes = *db_sz;
-    if (db_bytes % PAGE_SIZE != 0) {
-        close_locked_handle(db_fd);
-        close_locked_handle(wal_fd);
-        return make_error(ErrorCode::CorruptPage,
-                          "Database file size is not a multiple of PAGE_SIZE");
+    bool encrypted = false;
+    crypto::Aes256Key derived_key{};
+    PageID num_pages = 0;
+
+    if (db_bytes == 0) {
+        if (!encryption_key.empty()) {
+            if (read_only) {
+                close_locked_handle(db_fd);
+                close_locked_handle(wal_fd);
+                return make_error(ErrorCode::InvalidArgument,
+                                  "Cannot initialize encrypted database in read-only mode");
+            }
+            auto salt = crypto::random_bytes(crypto::kPbkdf2SaltSize);
+            auto vnonce = random_nonce();
+            if (!salt || !vnonce) {
+                close_locked_handle(db_fd);
+                close_locked_handle(wal_fd);
+                return make_error(ErrorCode::IOError, "Failed to generate encryption header salt/nonce");
+            }
+            const auto dk = crypto::pbkdf2_hmac_sha256(
+                encryption_key, *salt, crypto::kPbkdf2Iterations, crypto::kAes256KeySize);
+            std::memcpy(derived_key.data(), dk.data(), crypto::kAes256KeySize);
+
+            std::array<uint8_t, kEncHeaderSize> hdr{};
+            write_u32_be(hdr.data() + 0, DB_ENC_MAGIC);
+            write_u16_le(hdr.data() + 4, kEncVersion);
+            write_u16_le(hdr.data() + 6, kEncCipherAes256Gcm);
+            write_u32_le(hdr.data() + 8, crypto::kPbkdf2Iterations);
+            std::memcpy(hdr.data() + 12, salt->data(), crypto::kPbkdf2SaltSize);
+            std::memcpy(hdr.data() + 28, vnonce->data(), crypto::kGcmNonceSize);
+
+            const std::span<const uint8_t> pt(
+                reinterpret_cast<const uint8_t*>(kKeyCheckPlaintext.data()),
+                kKeyCheckPlaintext.size());
+            const std::span<uint8_t> ct(hdr.data() + 40, kKeyCheckPlaintext.size());
+            const std::span<const uint8_t> aad(hdr.data(), 28);
+            crypto::GcmTag tag{};
+            crypto::aes256_gcm_encrypt(derived_key, *vnonce, aad, pt, ct, tag);
+            std::memcpy(hdr.data() + 56, tag.data(), crypto::kGcmTagSize);
+
+            if (auto wres = pwrite_all(db_fd, reinterpret_cast<const std::byte*>(hdr.data()),
+                                       hdr.size(), 0);
+                !wres) {
+                zero_key(derived_key);
+                close_locked_handle(db_fd);
+                close_locked_handle(wal_fd);
+                return std::unexpected(wres.error());
+            }
+            if (auto sres = sync_handle(db_fd, "db file header"); !sres) {
+                zero_key(derived_key);
+                close_locked_handle(db_fd);
+                close_locked_handle(wal_fd);
+                return std::unexpected(sres.error());
+            }
+            encrypted = true;
+            num_pages = 0;
+        } else {
+            encrypted = false;
+            num_pages = 0;
+        }
+    } else {
+        std::array<uint8_t, 4> magic_buf{};
+        if (db_bytes >= 4) {
+            if (auto rres = pread_all(db_fd, reinterpret_cast<std::byte*>(magic_buf.data()), 4, 0);
+                !rres) {
+                close_locked_handle(db_fd);
+                close_locked_handle(wal_fd);
+                return std::unexpected(rres.error());
+            }
+        }
+        const uint32_t magic = (db_bytes >= 4) ? read_u32_be(magic_buf.data()) : 0u;
+        if (magic == DB_ENC_MAGIC) {
+            if (db_bytes < kEncHeaderSize) {
+                close_locked_handle(db_fd);
+                close_locked_handle(wal_fd);
+                return make_error(ErrorCode::CorruptPage,
+                                  "Encrypted database header is truncated");
+            }
+            if (encryption_key.empty()) {
+                close_locked_handle(db_fd);
+                close_locked_handle(wal_fd);
+                return make_error(ErrorCode::PermissionDenied,
+                                  "Database is encrypted; encryption key required");
+            }
+            std::array<uint8_t, kEncHeaderSize> hdr{};
+            if (auto rres = pread_all(db_fd, reinterpret_cast<std::byte*>(hdr.data()), hdr.size(), 0);
+                !rres) {
+                close_locked_handle(db_fd);
+                close_locked_handle(wal_fd);
+                return std::unexpected(rres.error());
+            }
+            const uint16_t enc_version = read_u16_le(hdr.data() + 4);
+            const uint16_t cipher_id = read_u16_le(hdr.data() + 6);
+            const uint32_t kdf_iters = read_u32_le(hdr.data() + 8);
+            if (enc_version != kEncVersion || cipher_id != kEncCipherAes256Gcm ||
+                kdf_iters < 1000 || kdf_iters > 2'000'000) {
+                close_locked_handle(db_fd);
+                close_locked_handle(wal_fd);
+                return make_error(ErrorCode::CorruptPage,
+                                  "Unsupported or corrupted encryption header parameters");
+            }
+
+            const std::span<const uint8_t> salt(hdr.data() + 12, crypto::kPbkdf2SaltSize);
+            const auto dk = crypto::pbkdf2_hmac_sha256(
+                encryption_key, salt, kdf_iters, crypto::kAes256KeySize);
+            std::memcpy(derived_key.data(), dk.data(), crypto::kAes256KeySize);
+
+            crypto::GcmNonce vnonce{};
+            std::memcpy(vnonce.data(), hdr.data() + 28, crypto::kGcmNonceSize);
+            crypto::GcmTag vtag{};
+            std::memcpy(vtag.data(), hdr.data() + 56, crypto::kGcmTagSize);
+            std::array<uint8_t, 16> check_pt{};
+            const std::span<const uint8_t> vct(hdr.data() + 40, check_pt.size());
+            const std::span<const uint8_t> aad(hdr.data(), 28);
+            const bool key_ok = crypto::aes256_gcm_decrypt(
+                                    derived_key, vnonce, aad, vct, vtag, check_pt) &&
+                                std::memcmp(check_pt.data(), kKeyCheckPlaintext.data(),
+                                            kKeyCheckPlaintext.size()) == 0;
+            if (!key_ok) {
+                zero_key(derived_key);
+                close_locked_handle(db_fd);
+                close_locked_handle(wal_fd);
+                return make_error(ErrorCode::PermissionDenied,
+                                  "Invalid encryption key for database");
+            }
+
+            const uint64_t data_bytes = db_bytes - kEncHeaderSize;
+            if (data_bytes % kEncPageSlotSize != 0) {
+                zero_key(derived_key);
+                close_locked_handle(db_fd);
+                close_locked_handle(wal_fd);
+                return make_error(ErrorCode::CorruptPage,
+                                  "Encrypted database file size is not aligned to page slot size");
+            }
+            num_pages = static_cast<PageID>(data_bytes / kEncPageSlotSize);
+            encrypted = true;
+        } else {
+            if (!encryption_key.empty()) {
+                close_locked_handle(db_fd);
+                close_locked_handle(wal_fd);
+                return make_error(ErrorCode::InvalidArgument,
+                                  "Cannot open unencrypted database with an encryption key");
+            }
+            if (db_bytes % PAGE_SIZE != 0) {
+                close_locked_handle(db_fd);
+                close_locked_handle(wal_fd);
+                return make_error(ErrorCode::CorruptPage,
+                                  "Database file size is not a multiple of PAGE_SIZE");
+            }
+            num_pages = static_cast<PageID>(db_bytes / PAGE_SIZE);
+            encrypted = false;
+        }
     }
 
-    const auto num_pages = static_cast<PageID>(db_bytes / PAGE_SIZE);
     return std::unique_ptr<DiskManager>(new DiskManager(
-        db_path, std::move(wal_path), db_fd, wal_fd, num_pages, wal_bytes, read_only));
+        db_path, std::move(wal_path), db_fd, wal_fd, num_pages, wal_bytes, read_only,
+        encrypted, derived_key));
 }
 
 Result<void> DiskManager::read_page(PageID page_id, std::span<std::byte, PAGE_SIZE> out)
@@ -395,9 +683,22 @@ Result<void> DiskManager::read_page(PageID page_id, std::span<std::byte, PAGE_SI
                           "read_page out of range: page_id=" + std::to_string(page_id) +
                               ", num_pages=" + std::to_string(num_pages_));
     }
-    const uint64_t offset = static_cast<uint64_t>(page_id) * static_cast<uint64_t>(PAGE_SIZE);
-    if (auto res = pread_all(db_fd_, out.data(), PAGE_SIZE, offset); !res) {
-        return res;
+    if (encrypted_) {
+        const uint64_t offset = kEncHeaderSize +
+                                static_cast<uint64_t>(page_id) *
+                                    static_cast<uint64_t>(kEncPageSlotSize);
+        std::array<std::byte, kEncPageSlotSize> slot{};
+        if (auto res = pread_all(db_fd_, slot.data(), slot.size(), offset); !res) {
+            return res;
+        }
+        if (auto dec = decrypt_page_slot(enc_key_, page_id, slot, out); !dec) {
+            return dec;
+        }
+    } else {
+        const uint64_t offset = static_cast<uint64_t>(page_id) * static_cast<uint64_t>(PAGE_SIZE);
+        if (auto res = pread_all(db_fd_, out.data(), PAGE_SIZE, offset); !res) {
+            return res;
+        }
     }
     pages_read_.fetch_add(1, std::memory_order_relaxed);
     return {};
@@ -416,9 +717,22 @@ Result<void> DiskManager::write_page(PageID page_id, std::span<const std::byte, 
         return make_error(ErrorCode::InvalidArgument,
                           "write_page beyond end of file: page_id=" + std::to_string(page_id));
     }
-    const uint64_t offset = static_cast<uint64_t>(page_id) * static_cast<uint64_t>(PAGE_SIZE);
-    if (auto res = pwrite_all(db_fd_, data.data(), PAGE_SIZE, offset); !res) {
-        return res;
+    if (encrypted_) {
+        auto slot = encrypt_page_slot(enc_key_, page_id, data);
+        if (!slot) {
+            return std::unexpected(slot.error());
+        }
+        const uint64_t offset = kEncHeaderSize +
+                                static_cast<uint64_t>(page_id) *
+                                    static_cast<uint64_t>(kEncPageSlotSize);
+        if (auto res = pwrite_all(db_fd_, slot->data(), slot->size(), offset); !res) {
+            return res;
+        }
+    } else {
+        const uint64_t offset = static_cast<uint64_t>(page_id) * static_cast<uint64_t>(PAGE_SIZE);
+        if (auto res = pwrite_all(db_fd_, data.data(), PAGE_SIZE, offset); !res) {
+            return res;
+        }
     }
     if (page_id == num_pages_) {
         ++num_pages_;
@@ -438,9 +752,22 @@ Result<PageID> DiskManager::allocate_page()
     }
     const PageID new_id = num_pages_;
     static constexpr std::array<std::byte, PAGE_SIZE> kZeroPage{};
-    const uint64_t offset = static_cast<uint64_t>(new_id) * static_cast<uint64_t>(PAGE_SIZE);
-    if (auto res = pwrite_all(db_fd_, kZeroPage.data(), PAGE_SIZE, offset); !res) {
-        return std::unexpected(res.error());
+    if (encrypted_) {
+        auto slot = encrypt_page_slot(enc_key_, new_id, kZeroPage);
+        if (!slot) {
+            return std::unexpected(slot.error());
+        }
+        const uint64_t offset = kEncHeaderSize +
+                                static_cast<uint64_t>(new_id) *
+                                    static_cast<uint64_t>(kEncPageSlotSize);
+        if (auto res = pwrite_all(db_fd_, slot->data(), slot->size(), offset); !res) {
+            return std::unexpected(res.error());
+        }
+    } else {
+        const uint64_t offset = static_cast<uint64_t>(new_id) * static_cast<uint64_t>(PAGE_SIZE);
+        if (auto res = pwrite_all(db_fd_, kZeroPage.data(), PAGE_SIZE, offset); !res) {
+            return std::unexpected(res.error());
+        }
     }
     ++num_pages_;
     pages_written_.fetch_add(1, std::memory_order_relaxed);
@@ -458,10 +785,23 @@ Result<void> DiskManager::ensure_page_exists(PageID page_id)
     }
     static constexpr std::array<std::byte, PAGE_SIZE> kZeroPage{};
     while (num_pages_ <= page_id) {
-        const uint64_t offset =
-            static_cast<uint64_t>(num_pages_) * static_cast<uint64_t>(PAGE_SIZE);
-        if (auto res = pwrite_all(db_fd_, kZeroPage.data(), PAGE_SIZE, offset); !res) {
-            return res;
+        if (encrypted_) {
+            auto slot = encrypt_page_slot(enc_key_, num_pages_, kZeroPage);
+            if (!slot) {
+                return std::unexpected(slot.error());
+            }
+            const uint64_t offset = kEncHeaderSize +
+                                    static_cast<uint64_t>(num_pages_) *
+                                        static_cast<uint64_t>(kEncPageSlotSize);
+            if (auto res = pwrite_all(db_fd_, slot->data(), slot->size(), offset); !res) {
+                return res;
+            }
+        } else {
+            const uint64_t offset =
+                static_cast<uint64_t>(num_pages_) * static_cast<uint64_t>(PAGE_SIZE);
+            if (auto res = pwrite_all(db_fd_, kZeroPage.data(), PAGE_SIZE, offset); !res) {
+                return res;
+            }
         }
         ++num_pages_;
     }
@@ -490,10 +830,36 @@ Result<uint64_t> DiskManager::append_wal(std::span<const std::byte> data)
         return make_error(ErrorCode::IOError, "WAL file is closed");
     }
     if (!data.empty()) {
-        if (auto res = pwrite_all(wal_fd_, data.data(), data.size(), wal_size_); !res) {
-            return std::unexpected(res.error());
+        if (encrypted_) {
+            auto nonce = random_nonce();
+            if (!nonce) {
+                return std::unexpected(nonce.error());
+            }
+            std::vector<std::byte> frame(kEncWalFrameOverhead + data.size());
+            auto* raw = reinterpret_cast<uint8_t*>(frame.data());
+            write_u32_be(raw + 0, WAL_ENC_MAGIC);
+            write_u32_le(raw + 4, static_cast<uint32_t>(data.size()));
+            std::memcpy(raw + 8, nonce->data(), crypto::kGcmNonceSize);
+
+            const auto aad = make_wal_aad(wal_size_);
+            const std::span<const uint8_t> pt(reinterpret_cast<const uint8_t*>(data.data()),
+                                              data.size());
+            const std::span<uint8_t> ct(raw + 8 + crypto::kGcmNonceSize, data.size());
+            crypto::GcmTag tag{};
+            crypto::aes256_gcm_encrypt(enc_key_, *nonce, aad, pt, ct, tag);
+            std::memcpy(raw + 8 + crypto::kGcmNonceSize + data.size(), tag.data(),
+                        crypto::kGcmTagSize);
+
+            if (auto res = pwrite_all(wal_fd_, frame.data(), frame.size(), wal_size_); !res) {
+                return std::unexpected(res.error());
+            }
+            wal_size_ += frame.size();
+        } else {
+            if (auto res = pwrite_all(wal_fd_, data.data(), data.size(), wal_size_); !res) {
+                return std::unexpected(res.error());
+            }
+            wal_size_ += data.size();
         }
-        wal_size_ += data.size();
     }
     return wal_size_;
 }
@@ -519,7 +885,41 @@ Result<std::vector<std::byte>> DiskManager::read_wal()
             return std::unexpected(res.error());
         }
     }
-    return buf;
+    if (!encrypted_) {
+        return buf;
+    }
+
+    std::vector<std::byte> decrypted;
+    std::size_t pos = 0;
+    const auto* raw = reinterpret_cast<const uint8_t*>(buf.data());
+    while (pos + kEncWalFrameOverhead <= sz) {
+        const uint32_t magic = read_u32_be(raw + pos);
+        const uint32_t payload_len = read_u32_le(raw + pos + 4);
+        if (magic != WAL_ENC_MAGIC) {
+            break; // Torn or corrupted tail frame.
+        }
+        if (static_cast<uint64_t>(pos) + kEncWalFrameOverhead + payload_len > sz) {
+            break; // Truncated frame at EOF.
+        }
+        crypto::GcmNonce nonce{};
+        std::memcpy(nonce.data(), raw + pos + 8, crypto::kGcmNonceSize);
+        const std::span<const uint8_t> ct(raw + pos + 8 + crypto::kGcmNonceSize, payload_len);
+        crypto::GcmTag tag{};
+        std::memcpy(tag.data(), raw + pos + 8 + crypto::kGcmNonceSize + payload_len,
+                    crypto::kGcmTagSize);
+        const auto aad = make_wal_aad(static_cast<uint64_t>(pos));
+
+        const std::size_t old_size = decrypted.size();
+        decrypted.resize(old_size + payload_len);
+        const std::span<uint8_t> pt(reinterpret_cast<uint8_t*>(decrypted.data() + old_size),
+                                    payload_len);
+        if (!crypto::aes256_gcm_decrypt(enc_key_, nonce, aad, ct, tag, pt)) {
+            decrypted.resize(old_size);
+            break; // Authentication failure on torn tail frame.
+        }
+        pos += kEncWalFrameOverhead + payload_len;
+    }
+    return decrypted;
 }
 
 Result<void> DiskManager::sync_wal()

@@ -343,6 +343,14 @@ uint32_t tinydb_abi_version(void)
 
 int32_t tinydb_open(const char* db_path, tinydb_handle_t** out_handle, char** out_err)
 {
+    return tinydb_open_encrypted(db_path, nullptr, out_handle, out_err);
+}
+
+int32_t tinydb_open_encrypted(const char* db_path,
+                              const char* encryption_key,
+                              tinydb_handle_t** out_handle,
+                              char** out_err)
+{
     try {
         if (out_err != nullptr) {
             *out_err = nullptr;
@@ -358,7 +366,12 @@ int32_t tinydb_open(const char* db_path, tinydb_handle_t** out_handle, char** ou
             return encode_status_error(tinydb::ErrorCode::InvalidArgument);
         }
 
-        auto db_res = tinydb::Database::open(std::filesystem::path(db_path));
+        tinydb::Config cfg{};
+        if (encryption_key != nullptr && encryption_key[0] != '\0') {
+            cfg.encryption_key = encryption_key;
+        }
+
+        auto db_res = tinydb::Database::open(std::filesystem::path(db_path), std::move(cfg));
         if (!db_res) {
             write_out_err(out_err, db_res.error().message);
             return encode_status_error(db_res.error().code);
@@ -375,7 +388,7 @@ int32_t tinydb_open(const char* db_path, tinydb_handle_t** out_handle, char** ou
         write_out_err(out_err, e.what());
         return encode_status_error(tinydb::ErrorCode::IOError);
     } catch (...) {
-        write_out_err(out_err, "Unknown native exception in tinydb_open");
+        write_out_err(out_err, "Unknown native exception in tinydb_open_encrypted");
         return encode_status_error(tinydb::ErrorCode::IOError);
     }
 }

@@ -7,9 +7,11 @@
 #include <memory>
 #include <mutex>
 #include <span>
+#include <string_view>
 #include <vector>
 
 #include "tinydb/common/config.hpp"
+#include "tinydb/common/crypto.hpp"
 #include "tinydb/common/status.hpp"
 #include "tinydb/common/types.hpp"
 
@@ -25,7 +27,8 @@ public:
     DiskManager& operator=(DiskManager&&) = delete;
 
     [[nodiscard]] static Result<std::unique_ptr<DiskManager>> open(
-        const std::filesystem::path& db_path, bool read_only = false);
+        const std::filesystem::path& db_path, bool read_only = false,
+        std::string_view encryption_key = {});
 
     [[nodiscard]] Result<void> read_page(PageID page_id, std::span<std::byte, PAGE_SIZE> out);
     [[nodiscard]] Result<void> write_page(PageID page_id,
@@ -47,6 +50,7 @@ public:
     [[nodiscard]] const std::filesystem::path& db_path() const noexcept { return db_path_; }
     [[nodiscard]] const std::filesystem::path& wal_path() const noexcept { return wal_path_; }
     [[nodiscard]] bool is_read_only() const noexcept { return read_only_; }
+    [[nodiscard]] bool is_encrypted() const noexcept { return encrypted_; }
 
     void close() noexcept;
 
@@ -60,13 +64,16 @@ private:
 #endif
 
     DiskManager(std::filesystem::path db_path, std::filesystem::path wal_path, NativeHandle db_fd,
-                NativeHandle wal_fd, PageID num_pages, uint64_t wal_size, bool read_only);
+                NativeHandle wal_fd, PageID num_pages, uint64_t wal_size, bool read_only,
+                bool encrypted, crypto::Aes256Key enc_key);
 
     std::filesystem::path db_path_;
     std::filesystem::path wal_path_;
     NativeHandle db_fd_{kInvalidHandle};
     NativeHandle wal_fd_{kInvalidHandle};
     bool read_only_{false};
+    bool encrypted_{false};
+    crypto::Aes256Key enc_key_{};
 
     mutable std::mutex db_mutex_;
     mutable std::mutex wal_mutex_;

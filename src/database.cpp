@@ -233,7 +233,7 @@ Database::~Database()
 
 Result<std::unique_ptr<Database>> Database::open(const std::filesystem::path& db_path, Config cfg)
 {
-    auto dm = storage::DiskManager::open(db_path, cfg.read_only);
+    auto dm = storage::DiskManager::open(db_path, cfg.read_only, cfg.encryption_key);
     if (!dm) {
         return std::unexpected(dm.error());
     }

@@ -31,10 +31,18 @@ public final class TinyDBEngine implements AutoCloseable {
     }
 
     public static TinyDBEngine open(Path dbPath) {
-        return open(dbPath, NativeBindings.resolveDefaultLibraryPath());
+        return open(dbPath, NativeBindings.resolveDefaultLibraryPath(), null);
+    }
+
+    public static TinyDBEngine open(Path dbPath, String encryptionKey) {
+        return open(dbPath, NativeBindings.resolveDefaultLibraryPath(), encryptionKey);
     }
 
     public static TinyDBEngine open(Path dbPath, Path libraryPath) {
+        return open(dbPath, libraryPath, null);
+    }
+
+    public static TinyDBEngine open(Path dbPath, Path libraryPath, String encryptionKey) {
         Objects.requireNonNull(dbPath, "dbPath must not be null");
         Objects.requireNonNull(libraryPath, "libraryPath must not be null");
 
@@ -47,7 +55,13 @@ public final class TinyDBEngine implements AutoCloseable {
             outHandle.set(ValueLayout.ADDRESS, 0, MemorySegment.NULL);
             outErr.set(ValueLayout.ADDRESS, 0, MemorySegment.NULL);
 
-            int rc = bindings.open(pathSeg, outHandle, outErr);
+            int rc;
+            if (encryptionKey != null && !encryptionKey.isEmpty()) {
+                MemorySegment keySeg = callArena.allocateFrom(encryptionKey, StandardCharsets.UTF_8);
+                rc = bindings.openEncrypted(pathSeg, keySeg, outHandle, outErr);
+            } else {
+                rc = bindings.open(pathSeg, outHandle, outErr);
+            }
             MemorySegment errPtr = outErr.get(ValueLayout.ADDRESS, 0);
             try {
                 if (rc != 0) {

@@ -38,22 +38,47 @@ import java.util.Map;
 public final class TinyDBResultSet implements ResultSet {
 
     private final TinyDBStatement statement;
+    private final TinyDBConnection connection;
     private final List<String> columns;
-    private final List<List<WireValue>> rows;
+    private List<List<WireValue>> rows;
     private final Map<String, Integer> columnIndexByLowerName;
     private final TinyDBResultSetMetaData metaData;
 
+    private final long streamCursorId;
+    private boolean streamHasMore;
+    private int fetchSize;
     private int cursor = -1;
+    private int absoluteRow = 0;
     private boolean lastWasNull = false;
     private boolean closed = false;
 
     TinyDBResultSet(TinyDBStatement statement, ProtocolMessage.ResultSetResponse response) {
         this.statement = statement;
+        this.connection = null;
         this.columns = response.columns();
         this.rows = response.rows();
+        this.streamCursorId = 0L;
+        this.streamHasMore = false;
+        this.fetchSize = 0;
         this.columnIndexByLowerName = new HashMap<>(columns.size() * 2);
         for (int i = 0; i < columns.size(); i++) {
             // Preserve first matching column per JDBC specification.
+            columnIndexByLowerName.putIfAbsent(columns.get(i).toLowerCase(Locale.ROOT), i + 1);
+        }
+        this.metaData = new TinyDBResultSetMetaData(columns, rows);
+    }
+
+    TinyDBResultSet(TinyDBStatement statement, TinyDBConnection connection,
+                    ProtocolMessage.StreamOpenedResponse initial, int fetchSize) {
+        this.statement = statement;
+        this.connection = connection;
+        this.columns = initial.columns();
+        this.rows = initial.rows();
+        this.streamCursorId = initial.cursorId();
+        this.streamHasMore = initial.hasMore();
+        this.fetchSize = fetchSize > 0 ? fetchSize : 1000;
+        this.columnIndexByLowerName = new HashMap<>(columns.size() * 2);
+        for (int i = 0; i < columns.size(); i++) {
             columnIndexByLowerName.putIfAbsent(columns.get(i).toLowerCase(Locale.ROOT), i + 1);
         }
         this.metaData = new TinyDBResultSetMetaData(columns, rows);
@@ -64,7 +89,19 @@ public final class TinyDBResultSet implements ResultSet {
         ensureOpen();
         if (cursor + 1 < rows.size()) {
             cursor++;
+            absoluteRow++;
             return true;
+        }
+        while (streamHasMore && connection != null && streamCursorId > 0L) {
+            ProtocolMessage.BatchDataResponse batch =
+                    connection.fetchStreamBatch(streamCursorId, fetchSize, columns.size());
+            this.rows = batch.rows();
+            this.streamHasMore = batch.hasMore();
+            if (!rows.isEmpty()) {
+                cursor = 0;
+                absoluteRow++;
+                return true;
+            }
         }
         cursor = rows.size();
         return false;
@@ -72,7 +109,14 @@ public final class TinyDBResultSet implements ResultSet {
 
     @Override
     public void close() {
+        if (closed) {
+            return;
+        }
         closed = true;
+        if (streamCursorId > 0L && streamHasMore && connection != null) {
+            streamHasMore = false;
+            connection.closeStream(streamCursorId);
+        }
     }
 
     @Override
@@ -117,7 +161,7 @@ public final class TinyDBResultSet implements ResultSet {
         if (cursor < 0 || cursor >= rows.size()) {
             return 0;
         }
-        return cursor + 1;
+        return absoluteRow;
     }
 
     @Override
@@ -329,7 +373,7 @@ public final class TinyDBResultSet implements ResultSet {
     @Override
     public int getFetchSize() throws SQLException {
         ensureOpen();
-        return 0;
+        return fetchSize;
     }
 
     @Override
@@ -338,6 +382,7 @@ public final class TinyDBResultSet implements ResultSet {
         if (rows < 0) {
             throw new SQLException("Fetch size must be >= 0", "22023");
         }
+        this.fetchSize = rows;
     }
 
     @Override

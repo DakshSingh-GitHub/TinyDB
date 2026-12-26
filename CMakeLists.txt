@@ -26,6 +26,7 @@ add_library(tinydb_core STATIC
     src/query/optimizer.cpp
     src/query/parser.cpp
     src/query/statistics.cpp
+    src/server/wire_server.cpp
     src/storage/arc_replacer.cpp
     src/storage/buffer_pool.cpp
     src/storage/deserializer.cpp

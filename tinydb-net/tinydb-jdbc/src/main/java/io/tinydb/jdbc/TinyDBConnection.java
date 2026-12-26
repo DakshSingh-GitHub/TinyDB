@@ -5,6 +5,7 @@ import io.tinydb.protocol.Frame;
 import io.tinydb.protocol.FrameCodec;
 import io.tinydb.protocol.ProtocolCodec;
 import io.tinydb.protocol.ProtocolMessage;
+import io.tinydb.protocol.WireValue;
 
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
@@ -13,6 +14,14 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.net.Socket;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.security.GeneralSecurityException;
+import java.security.KeyStore;
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLSocket;
+import javax.net.ssl.SSLSocketFactory;
+import javax.net.ssl.TrustManagerFactory;
 import java.sql.Array;
 import java.sql.Blob;
 import java.sql.CallableStatement;
@@ -21,6 +30,7 @@ import java.sql.Connection;
 import java.sql.DatabaseMetaData;
 import java.sql.NClob;
 import java.sql.PreparedStatement;
+import java.sql.ResultSet;
 import java.sql.SQLClientInfoException;
 import java.sql.SQLException;
 import java.sql.SQLFeatureNotSupportedException;
@@ -29,6 +39,7 @@ import java.sql.SQLXML;
 import java.sql.Savepoint;
 import java.sql.Statement;
 import java.sql.Struct;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
@@ -48,6 +59,9 @@ public final class TinyDBConnection implements Connection {
     private final InputStream in;
     private final OutputStream out;
     private final int defaultSocketTimeoutMs;
+    private final int defaultFetchSize;
+    private final String url;
+    private final String username;
     private final ReentrantLock ioLock = new ReentrantLock(true);
 
     private volatile boolean closed = false;
@@ -56,31 +70,138 @@ public final class TinyDBConnection implements Connection {
     private volatile int transactionIsolation = Connection.TRANSACTION_READ_COMMITTED;
     private int nextSavepointId = 1;
 
-    private TinyDBConnection(Socket socket, int defaultSocketTimeoutMs) throws IOException {
+    private TinyDBConnection(Socket socket, int defaultSocketTimeoutMs, int defaultFetchSize,
+                             String url, String username) throws IOException {
         this.socket = socket;
         this.defaultSocketTimeoutMs = defaultSocketTimeoutMs;
+        this.defaultFetchSize = defaultFetchSize;
+        this.url = url;
+        this.username = username;
         this.in = new BufferedInputStream(socket.getInputStream(), 8192);
         this.out = new BufferedOutputStream(socket.getOutputStream(), 8192);
     }
 
     static TinyDBConnection open(String host, int port, int connectTimeoutMs, int socketTimeoutMs)
             throws SQLException {
+        return open(new TinyDBDriver.ConnectionParams(
+                host, port, null, null, null, connectTimeoutMs, socketTimeoutMs,
+                0, false, null, null, true));
+    }
+
+    static TinyDBConnection open(TinyDBDriver.ConnectionParams params) throws SQLException {
         Socket socket = new Socket();
         try {
-            socket.connect(new InetSocketAddress(host, port), connectTimeoutMs);
+            socket.connect(new InetSocketAddress(params.host(), params.port()), params.connectTimeoutMs());
             socket.setTcpNoDelay(true);
-            if (socketTimeoutMs > 0) {
-                socket.setSoTimeout(socketTimeoutMs);
+            if (params.socketTimeoutMs() > 0) {
+                socket.setSoTimeout(params.socketTimeoutMs());
             }
-            return new TinyDBConnection(socket, socketTimeoutMs);
+            if (params.ssl()) {
+                SSLSocketFactory sslFactory = buildSslSocketFactory(
+                        params.sslTrustStore(), params.sslTrustStorePassword());
+                SSLSocket sslSocket = (SSLSocket) sslFactory.createSocket(
+                        socket, params.host(), params.port(), true);
+                socket = sslSocket;
+                sslSocket.setEnabledProtocols(new String[]{"TLSv1.3"});
+                if (params.socketTimeoutMs() > 0) {
+                    sslSocket.setSoTimeout(params.socketTimeoutMs());
+                }
+                sslSocket.setTcpNoDelay(true);
+                sslSocket.startHandshake();
+            }
+            String jdbcUrl = TinyDBDriver.URL_PREFIX + params.host() + ":" + params.port()
+                    + (params.dbPath() != null ? "/" + params.dbPath() : "");
+            TinyDBConnection conn = new TinyDBConnection(
+                    socket, params.socketTimeoutMs(), params.defaultFetchSize(), jdbcUrl, params.user());
+
+            // Authenticate if username was provided.
+            if (params.user() != null && !params.user().isBlank()) {
+                String pw = params.password() == null ? "" : params.password();
+                conn.ioLock.lock();
+                try {
+                    ProtocolMessage.Response authResp = conn.sendAndReceiveLocked(
+                            new ProtocolMessage.AuthRequest(params.user(), pw));
+                    if (authResp instanceof ProtocolMessage.ErrorResponse err) {
+                        throw SqlStateMapper.toSqlException(err);
+                    }
+                } finally {
+                    conn.ioLock.unlock();
+                }
+            }
+
+            // Select database file if path segment was provided.
+            if (params.dbPath() != null && !params.dbPath().isBlank()) {
+                conn.ioLock.lock();
+                try {
+                    ProtocolMessage.Response openResp = conn.sendAndReceiveLocked(
+                            new ProtocolMessage.OpenDbRequest(params.dbPath(), params.createIfMissing()));
+                    if (openResp instanceof ProtocolMessage.ErrorResponse err) {
+                        throw SqlStateMapper.toSqlException(err);
+                    }
+                } finally {
+                    conn.ioLock.unlock();
+                }
+            }
+
+            return conn;
+        } catch (SQLException e) {
+            try {
+                socket.close();
+            } catch (IOException ignored) {
+                // Ignore secondary close error.
+            }
+            throw e;
         } catch (IOException e) {
             try {
                 socket.close();
             } catch (IOException ignored) {
                 // Ignore secondary close error.
             }
-            throw new SQLException("Failed to connect to TinyDB server at " + host + ":" + port, "08001", e);
+            throw new SQLException("Failed to connect to TinyDB server at "
+                    + params.host() + ":" + params.port(), "08001", e);
         }
+    }
+
+    private static SSLSocketFactory buildSslSocketFactory(String trustStorePath, String trustStorePassword)
+            throws SQLException, IOException {
+        try {
+            SSLContext sslContext = SSLContext.getInstance("TLSv1.3");
+            if (trustStorePath != null && !trustStorePath.isBlank()) {
+                Path path = Path.of(trustStorePath);
+                String lower = trustStorePath.toLowerCase(Locale.ROOT);
+                String ksType = (lower.endsWith(".p12") || lower.endsWith(".pfx"))
+                        ? "PKCS12"
+                        : KeyStore.getDefaultType();
+                KeyStore ts = KeyStore.getInstance(ksType);
+                char[] pass = (trustStorePassword == null || trustStorePassword.isEmpty())
+                        ? null
+                        : trustStorePassword.toCharArray();
+                try (InputStream is = Files.newInputStream(path)) {
+                    ts.load(is, pass);
+                }
+                TrustManagerFactory tmf = TrustManagerFactory.getInstance(
+                        TrustManagerFactory.getDefaultAlgorithm());
+                tmf.init(ts);
+                sslContext.init(null, tmf.getTrustManagers(), null);
+            } else {
+                sslContext.init(null, null, null);
+            }
+            return sslContext.getSocketFactory();
+        } catch (GeneralSecurityException e) {
+            throw new SQLException("Failed to configure TLS 1.3 client context: " + e.getMessage(), "08001", e);
+        }
+    }
+
+    int defaultFetchSize() {
+        return defaultFetchSize;
+    }
+
+    String jdbcUrl() {
+        return url;
+    }
+
+    String username() {
+        return username;
     }
 
     ProtocolMessage.Response executeSql(String sql) throws SQLException {
@@ -96,21 +217,11 @@ public final class TinyDBConnection implements Connection {
                     || isRollbackEnd
                     || upperTrimmed.startsWith("SET TRANSACTION ISOLATION LEVEL");
 
-            if (!autoCommit && !inExplicitTransaction && !isTxnControl) {
-                ProtocolMessage.Response beginResp = sendAndReceiveLocked(new ProtocolMessage.QueryRequest("BEGIN;"));
-                if (beginResp instanceof ProtocolMessage.ErrorResponse err) {
-                    throw SqlStateMapper.toSqlException(err);
-                }
-                inExplicitTransaction = true;
-            }
+            beginIfNeededLocked(isTxnControl);
 
             ProtocolMessage.Response resp = sendAndReceiveLocked(new ProtocolMessage.QueryRequest(sql));
             if (resp instanceof ProtocolMessage.ErrorResponse err) {
-                if (err.errorCode() == ErrorCodes.DEADLOCK
-                        || err.errorCode() == ErrorCodes.TX_ABORTED
-                        || err.errorCode() == ErrorCodes.SERIALIZATION_FAILURE) {
-                    inExplicitTransaction = false;
-                }
+                clearTxnOnFatalErrorLocked(err);
                 throw SqlStateMapper.toSqlException(err);
             }
 
@@ -125,7 +236,176 @@ public final class TinyDBConnection implements Connection {
         }
     }
 
-    private static String stripLeadingSqlComments(String sql) {
+    ProtocolMessage.StmtPreparedResponse prepareOnServer(String sql) throws SQLException {
+        Objects.requireNonNull(sql, "sql must not be null");
+        ioLock.lock();
+        try {
+            ensureOpenLocked();
+            ProtocolMessage.Response resp = sendAndReceiveLocked(new ProtocolMessage.PrepareStmtRequest(sql));
+            if (resp instanceof ProtocolMessage.ErrorResponse err) {
+                throw SqlStateMapper.toSqlException(err);
+            }
+            if (resp instanceof ProtocolMessage.StmtPreparedResponse prepared) {
+                return prepared;
+            }
+            throw new SQLException("Unexpected response to PREPARE_STMT: " + resp, "HY000");
+        } finally {
+            ioLock.unlock();
+        }
+    }
+
+    ProtocolMessage.Response executePreparedOnServer(long stmtId, List<WireValue> params, String sql)
+            throws SQLException {
+        ioLock.lock();
+        try {
+            ensureOpenLocked();
+            String upperTrimmed = stripLeadingSqlComments(sql).toUpperCase(Locale.ROOT);
+            boolean isRollbackEnd = upperTrimmed.startsWith("ROLLBACK")
+                    && !upperTrimmed.startsWith("ROLLBACK TO");
+            boolean isTxnControl = upperTrimmed.startsWith("BEGIN")
+                    || upperTrimmed.startsWith("COMMIT")
+                    || isRollbackEnd
+                    || upperTrimmed.startsWith("SET TRANSACTION ISOLATION LEVEL");
+
+            beginIfNeededLocked(isTxnControl);
+
+            ProtocolMessage.Response resp = sendAndReceiveLocked(
+                    new ProtocolMessage.ExecPreparedRequest(stmtId, params));
+            if (resp instanceof ProtocolMessage.ErrorResponse err) {
+                clearTxnOnFatalErrorLocked(err);
+                throw SqlStateMapper.toSqlException(err);
+            }
+            if (upperTrimmed.startsWith("BEGIN")) {
+                inExplicitTransaction = true;
+            } else if (upperTrimmed.startsWith("COMMIT") || isRollbackEnd) {
+                inExplicitTransaction = false;
+            }
+            return resp;
+        } finally {
+            ioLock.unlock();
+        }
+    }
+
+    void closePreparedOnServer(long stmtId) throws SQLException {
+        if (closed) {
+            return;
+        }
+        ioLock.lock();
+        try {
+            if (closed) {
+                return;
+            }
+            ProtocolMessage.Response resp = sendAndReceiveLocked(new ProtocolMessage.CloseStmtRequest(stmtId));
+            if (resp instanceof ProtocolMessage.ErrorResponse err) {
+                throw SqlStateMapper.toSqlException(err);
+            }
+        } finally {
+            ioLock.unlock();
+        }
+    }
+
+    ProtocolMessage.SchemaInfoResponse fetchSchemaInfo() throws SQLException {
+        ioLock.lock();
+        try {
+            ensureOpenLocked();
+            ProtocolMessage.Response resp = sendAndReceiveLocked(ProtocolMessage.SchemaInfoRequest.INSTANCE);
+            if (resp instanceof ProtocolMessage.ErrorResponse err) {
+                throw SqlStateMapper.toSqlException(err);
+            }
+            if (resp instanceof ProtocolMessage.SchemaInfoResponse schema) {
+                return schema;
+            }
+            throw new SQLException("Unexpected response to SCHEMA_INFO: " + resp, "HY000");
+        } finally {
+            ioLock.unlock();
+        }
+    }
+
+    ProtocolMessage.StreamOpenedResponse openStream(String sql, int batchSize) throws SQLException {
+        ioLock.lock();
+        try {
+            ensureOpenLocked();
+            beginIfNeededLocked(false);
+            ProtocolMessage.Response resp = sendAndReceiveLocked(
+                    new ProtocolMessage.QueryStreamRequest(sql, batchSize));
+            if (resp instanceof ProtocolMessage.ErrorResponse err) {
+                clearTxnOnFatalErrorLocked(err);
+                throw SqlStateMapper.toSqlException(err);
+            }
+            if (resp instanceof ProtocolMessage.StreamOpenedResponse opened) {
+                return opened;
+            }
+            throw new SQLException("Unexpected response to QUERY_STREAM: " + resp, "HY000");
+        } finally {
+            ioLock.unlock();
+        }
+    }
+
+    ProtocolMessage.BatchDataResponse fetchStreamBatch(long cursorId, int batchSize, int numCols)
+            throws SQLException {
+        ioLock.lock();
+        try {
+            ensureOpenLocked();
+            Frame reqFrame = ProtocolCodec.encode(new ProtocolMessage.FetchBatchRequest(cursorId, batchSize));
+            FrameCodec.writeFrame(out, reqFrame);
+            Frame respFrame = FrameCodec.readFrame(in);
+            if (respFrame.opCode() == io.tinydb.protocol.OpCode.ERROR) {
+                ProtocolMessage.ErrorResponse err =
+                        (ProtocolMessage.ErrorResponse) ProtocolCodec.decodeResponse(respFrame);
+                clearTxnOnFatalErrorLocked(err);
+                throw SqlStateMapper.toSqlException(err);
+            }
+            return ProtocolCodec.decodeBatchData(respFrame, numCols);
+        } catch (IOException e) {
+            closed = true;
+            try {
+                socket.close();
+            } catch (IOException ignored) {
+                // Best-effort close.
+            }
+            throw new SQLException("I/O error fetching stream batch: " + e.getMessage(), "08006", e);
+        } finally {
+            ioLock.unlock();
+        }
+    }
+
+    void closeStream(long cursorId) {
+        if (closed || cursorId <= 0) {
+            return;
+        }
+        ioLock.lock();
+        try {
+            if (closed) {
+                return;
+            }
+            sendAndReceiveLocked(new ProtocolMessage.CloseCursorRequest(cursorId));
+        } catch (SQLException ignored) {
+            // Best-effort cursor release.
+        } finally {
+            ioLock.unlock();
+        }
+    }
+
+    private void beginIfNeededLocked(boolean isTxnControl) throws SQLException {
+        if (!autoCommit && !inExplicitTransaction && !isTxnControl) {
+            ProtocolMessage.Response beginResp = sendAndReceiveLocked(
+                    new ProtocolMessage.QueryRequest("BEGIN;"));
+            if (beginResp instanceof ProtocolMessage.ErrorResponse err) {
+                throw SqlStateMapper.toSqlException(err);
+            }
+            inExplicitTransaction = true;
+        }
+    }
+
+    private void clearTxnOnFatalErrorLocked(ProtocolMessage.ErrorResponse err) {
+        if (err.errorCode() == ErrorCodes.DEADLOCK
+                || err.errorCode() == ErrorCodes.TX_ABORTED
+                || err.errorCode() == ErrorCodes.SERIALIZATION_FAILURE) {
+            inExplicitTransaction = false;
+        }
+    }
+
+    static String stripLeadingSqlComments(String sql) {
         int i = 0;
         int n = sql.length();
         while (i < n) {
@@ -350,7 +630,24 @@ public final class TinyDBConnection implements Connection {
 
     @Override
     public PreparedStatement prepareStatement(String sql) throws SQLException {
-        throw new SQLFeatureNotSupportedException("prepareStatement is not supported");
+        return prepareStatement(sql, Statement.NO_GENERATED_KEYS);
+    }
+
+    @Override
+    public PreparedStatement prepareStatement(String sql, int autoGeneratedKeys) throws SQLException {
+        ensureOpen();
+        return new TinyDBPreparedStatement(this, sql, autoGeneratedKeys == Statement.RETURN_GENERATED_KEYS);
+    }
+
+    @Override
+    public PreparedStatement prepareStatement(String sql, int resultSetType, int resultSetConcurrency)
+            throws SQLException {
+        ensureOpen();
+        if (resultSetType != ResultSet.TYPE_FORWARD_ONLY || resultSetConcurrency != ResultSet.CONCUR_READ_ONLY) {
+            throw new SQLFeatureNotSupportedException(
+                    "Only TYPE_FORWARD_ONLY and CONCUR_READ_ONLY are supported");
+        }
+        return prepareStatement(sql, Statement.NO_GENERATED_KEYS);
     }
 
     @Override
@@ -366,7 +663,8 @@ public final class TinyDBConnection implements Connection {
 
     @Override
     public DatabaseMetaData getMetaData() throws SQLException {
-        throw new SQLFeatureNotSupportedException("getMetaData is not supported");
+        ensureOpen();
+        return new TinyDBDatabaseMetaData(this);
     }
 
     @Override
@@ -435,12 +733,6 @@ public final class TinyDBConnection implements Connection {
     @Override
     public Statement createStatement(int resultSetType, int resultSetConcurrency) throws SQLException {
         throw new SQLFeatureNotSupportedException("Custom result set types are not supported");
-    }
-
-    @Override
-    public PreparedStatement prepareStatement(String sql, int resultSetType, int resultSetConcurrency)
-            throws SQLException {
-        throw new SQLFeatureNotSupportedException("prepareStatement is not supported");
     }
 
     @Override
@@ -592,11 +884,6 @@ public final class TinyDBConnection implements Connection {
     public CallableStatement prepareCall(String sql, int resultSetType, int resultSetConcurrency,
                                          int resultSetHoldability) throws SQLException {
         throw new SQLFeatureNotSupportedException("prepareCall is not supported");
-    }
-
-    @Override
-    public PreparedStatement prepareStatement(String sql, int autoGeneratedKeys) throws SQLException {
-        throw new SQLFeatureNotSupportedException("prepareStatement is not supported");
     }
 
     @Override

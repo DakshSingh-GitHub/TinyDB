@@ -543,3 +543,136 @@ TEST(CrashRecovery, DetectsCorruptedHeapPageChecksum)
     std::filesystem::remove(path);
     std::filesystem::remove(std::filesystem::path(path.string() + ".wal"));
 }
+
+TEST(CrashRecovery, Phase6EncryptedDbRoundTripCrashRecoveryAndTamperDetection)
+{
+    const auto path = temp_db_path("phase6_encrypted");
+    const auto wal_path = std::filesystem::path(path.string() + ".wal");
+    const std::string key = "correct-horse-battery-staple-2026";
+    const std::string secret_payload = "TOP_SECRET_CONFIDENTIAL_ROW_PAYLOAD_98765";
+
+    PageID heap_pid = INVALID_PAGE_ID;
+    {
+        Config cfg{};
+        cfg.encryption_key = key;
+        auto db_res = Database::open(path, cfg);
+        ASSERT_TRUE(db_res.has_value()) << db_res.error().message;
+        auto& db = **db_res;
+
+        ASSERT_TRUE(db.execute("CREATE TABLE vault (id INT PRIMARY KEY, secret VARCHAR);").has_value());
+        ASSERT_TRUE(db.execute("INSERT INTO vault VALUES (1, '" + secret_payload + "');").has_value());
+        ASSERT_TRUE(db.execute("INSERT INTO vault VALUES (2, 'SECOND_SECRET_VALUE');").has_value());
+
+        auto schema = db.table_schema("vault");
+        ASSERT_TRUE(schema.has_value());
+        heap_pid = schema->first_heap_page_id;
+        ASSERT_NE(heap_pid, INVALID_PAGE_ID);
+
+        // Simulate crash: leave encrypted WAL + uncommitted transaction on disk.
+        ASSERT_TRUE(db.execute("BEGIN;").has_value());
+        ASSERT_TRUE(db.execute("INSERT INTO vault VALUES (3, 'UNCOMMITTED_SECRET');").has_value());
+        db.simulate_crash();
+    }
+
+    // Raw .db and .wal files on disk must NOT contain plaintext secret strings.
+    auto read_file_str = [](const std::filesystem::path& p) {
+        std::ifstream ifs(p, std::ios::binary);
+        return std::string((std::istreambuf_iterator<char>(ifs)),
+                           std::istreambuf_iterator<char>());
+    };
+    const std::string raw_db = read_file_str(path);
+    EXPECT_EQ(raw_db.substr(0, 4), "TDBE");
+    EXPECT_EQ(raw_db.find(secret_payload), std::string::npos);
+    EXPECT_EQ(raw_db.find("UNCOMMITTED_SECRET"), std::string::npos);
+    if (std::filesystem::exists(wal_path)) {
+        const std::string raw_wal = read_file_str(wal_path);
+        EXPECT_EQ(raw_wal.find(secret_payload), std::string::npos);
+        EXPECT_EQ(raw_wal.find("UNCOMMITTED_SECRET"), std::string::npos);
+    }
+
+    // Opening with empty or wrong key must fail with PermissionDenied.
+    {
+        auto no_key = Database::open(path);
+        ASSERT_FALSE(no_key.has_value());
+        EXPECT_EQ(no_key.error().code, ErrorCode::PermissionDenied);
+
+        Config bad_cfg{};
+        bad_cfg.encryption_key = "wrong-passphrase";
+        auto bad_key = Database::open(path, bad_cfg);
+        ASSERT_FALSE(bad_key.has_value());
+        EXPECT_EQ(bad_key.error().code, ErrorCode::PermissionDenied);
+    }
+
+    // Reopen with correct key: ARIES recovery replays encrypted WAL and undoes txn 3.
+    {
+        Config cfg{};
+        cfg.encryption_key = key;
+        auto db_res = Database::open(path, cfg);
+        ASSERT_TRUE(db_res.has_value()) << db_res.error().message;
+        auto& db = **db_res;
+        auto q = db.execute("SELECT id, secret FROM vault ORDER BY id ASC;");
+        ASSERT_TRUE(q.has_value()) << q.error().message;
+        ASSERT_EQ(q->rows.size(), 2u);
+        EXPECT_EQ(value_to_string(q->rows[0][1]), secret_payload);
+        EXPECT_EQ(value_to_string(q->rows[1][1]), "SECOND_SECRET_VALUE");
+    }
+
+    // Read-only open on encrypted DB succeeds for SELECT and rejects writes.
+    {
+        Config ro_cfg{};
+        ro_cfg.read_only = true;
+        ro_cfg.encryption_key = key;
+        auto ro_res = Database::open(path, ro_cfg);
+        ASSERT_TRUE(ro_res.has_value()) << ro_res.error().message;
+        auto q = (*ro_res)->execute("SELECT id FROM vault ORDER BY id ASC;");
+        ASSERT_TRUE(q.has_value()) << q.error().message;
+        EXPECT_EQ(q->rows.size(), 2u);
+        auto w = (*ro_res)->execute("INSERT INTO vault VALUES (99, 'nope');");
+        EXPECT_FALSE(w.has_value());
+    }
+
+    // Tamper 1 byte inside encrypted page slot -> must fail with CorruptPage.
+    {
+        std::fstream f(path, std::ios::in | std::ios::out | std::ios::binary);
+        ASSERT_TRUE(f.is_open());
+        // Slot offset: 4096 (header) + heap_pid * 4128 + 12 (nonce) + 100 (ciphertext)
+        const std::streamoff pos =
+            4096 + static_cast<std::streamoff>(heap_pid) * 4128 + 112;
+        f.seekg(pos);
+        char b = 0;
+        f.read(&b, 1);
+        b = static_cast<char>(b ^ 0x01);
+        f.seekp(pos);
+        f.write(&b, 1);
+        f.flush();
+    }
+    {
+        Config cfg{};
+        cfg.encryption_key = key;
+        auto db_res = Database::open(path, cfg);
+        ASSERT_TRUE(db_res.has_value()) << db_res.error().message;
+        auto q = (*db_res)->execute("SELECT * FROM vault;");
+        ASSERT_FALSE(q.has_value());
+        EXPECT_EQ(q.error().code, ErrorCode::CorruptPage);
+    }
+
+    // Opening a plaintext DB with an encryption key must fail with InvalidArgument.
+    const auto plain_path = temp_db_path("phase6_plain_mismatch");
+    {
+        auto db_res = Database::open(plain_path);
+        ASSERT_TRUE(db_res.has_value());
+        ASSERT_TRUE((*db_res)->execute("CREATE TABLE t (id INT PRIMARY KEY);").has_value());
+    }
+    {
+        Config enc_cfg{};
+        enc_cfg.encryption_key = key;
+        auto mismatch = Database::open(plain_path, enc_cfg);
+        ASSERT_FALSE(mismatch.has_value());
+        EXPECT_EQ(mismatch.error().code, ErrorCode::InvalidArgument);
+    }
+
+    std::filesystem::remove(path);
+    std::filesystem::remove(wal_path);
+    std::filesystem::remove(plain_path);
+    std::filesystem::remove(std::filesystem::path(plain_path.string() + ".wal"));
+}

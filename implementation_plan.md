@@ -12,16 +12,16 @@ This plan addresses all four gap areas identified in [USP.md](./USP.md), ordered
 | **Phase 2** | Storage Limits & Throughput | >4 KB rows (overflow pages), space reclamation, WAL-safe `VACUUM`, physiological B+Tree WAL & group commit | **Completed** |
 | **Phase 3** | SQL & Data Types | `JOIN`, `GROUP BY`/aggregates, `ALTER TABLE`, `FK`, `BLOB`/`TIMESTAMP`/`JSON`, parameterized SQL | **Completed** |
 | **Phase 4** | Optimizer & Streaming | `ANALYZE` stats, cost-based plans, index-order `ORDER BY`, external sort, >16 MiB streaming | **Completed** |
-| **Phase 5** | JDBC & Ecosystem | `PreparedStatement`, `DatabaseMetaData`, JDBC auth, optional PostgreSQL wire v3 | Pending |
-| **Phase 6** | Security & Footprint | TLS 1.3 on TCP, AES-256-GCM encryption at rest, `jlink` slim image / native `tinydb serve` | Pending |
+| **Phase 5** | JDBC & Ecosystem | `PreparedStatement`, `DatabaseMetaData`, JDBC auth, optional PostgreSQL wire v3 | **Completed** |
+| **Phase 6** | Security & Footprint | TLS 1.3 on TCP, AES-256-GCM encryption at rest, `jlink` slim image / native `tinydb serve` | **Completed** |
 
 ```mermaid
 flowchart LR
     P1["Phase 1: Concurrency & Multi-Tenancy ✅"] --> P2["Phase 2: Storage, Overflow & WAL Speed ✅"]
     P2 --> P3["Phase 3: SQL, Types & Prepared Stmts ✅"]
     P3 --> P4["Phase 4: Cost Optimizer & Streaming ✅"]
-    P3 --> P5["Phase 5: Full JDBC & Ecosystem"]
-    P1 --> P6["Phase 6: TLS, Encryption & Footprint"]
+    P3 --> P5["Phase 5: Full JDBC & Ecosystem ✅"]
+    P1 --> P6["Phase 6: TLS, Encryption & Footprint ✅"]
 ```
 
 ---
@@ -482,13 +482,13 @@ private:
 
 ---
 
-## Phase 5: Production JDBC Driver & Ecosystem Interoperability (Pending)
+## Phase 5: Production JDBC Driver & Ecosystem Interoperability (Completed)
 
 > **Goal:** Make `tinydb-jdbc` drop-in compatible with DBeaver, DataGrip, Flyway, Spring/Hibernate, and JVM apps, and add an optional PostgreSQL Wire Protocol v3 listener (`--pg-port`) for `psql`, Python, Node, Go, and Rust clients.
 
 ---
 
-### Sub-Task 5.1a: JDBC URL Auth, Database Selection & Connection Properties
+### Sub-Task 5.1a: JDBC URL Auth, Database Selection & Connection Properties — Done
 
 #### 1. Target Files & Exact Signatures
 - **Modify:**
@@ -533,7 +533,7 @@ static ConnectionParams parseConnectionParams(String url, Properties info) throw
 
 ---
 
-### Sub-Task 5.1b: `TinyDBPreparedStatement`, Batch Execution & `getGeneratedKeys()`
+### Sub-Task 5.1b: `TinyDBPreparedStatement`, Batch Execution & `getGeneratedKeys()` — Done
 
 #### 1. Target Files & Exact Signatures
 - **Create:**
@@ -567,7 +567,7 @@ static ConnectionParams parseConnectionParams(String url, Properties info) throw
 
 ---
 
-### Sub-Task 5.1c: `TinyDBDatabaseMetaData` & Streamed `TinyDBResultSet`
+### Sub-Task 5.1c: `TinyDBDatabaseMetaData` & Streamed `TinyDBResultSet` — Done
 
 #### 1. Target Files & Exact Signatures
 - **Create:**
@@ -602,7 +602,7 @@ static ConnectionParams parseConnectionParams(String url, Properties info) throw
 
 ---
 
-### Sub-Task 5.2a: Optional PostgreSQL Wire Protocol v3 Adapter (`--pg-port`)
+### Sub-Task 5.2a: Optional PostgreSQL Wire Protocol v3 Adapter (`--pg-port`) — Done
 
 #### 1. Target Files & Exact Signatures
 - **Create:**
@@ -656,13 +656,13 @@ static ConnectionParams parseConnectionParams(String url, Properties info) throw
 
 ---
 
-## Phase 6: End-to-End Security & Deployment Footprint (Pending)
+## Phase 6: End-to-End Security & Deployment Footprint (Completed)
 
 > **Goal:** Encrypt data in transit (TLS 1.3), encrypt data at rest (zero-dependency AES-256-GCM page + WAL encryption), shrink container footprint with `jlink`, and add a native single-binary C++23 `tinydb serve` mode.
 
 ---
 
-### Sub-Task 6.1a: TLS 1.3 on Binary TCP Wire Protocol (Java Server, JDBC & Next.js)
+### Sub-Task 6.1a: TLS 1.3 on Binary TCP Wire Protocol (Java Server, JDBC & Next.js) — Done
 
 #### 1. Target Files & Exact Signatures
 - **Create:**
@@ -692,7 +692,7 @@ public final class TlsContextFactory {
 
 ---
 
-### Sub-Task 6.2a: Zero-Dependency AES-256-GCM Primitive in `crypto`
+### Sub-Task 6.2a: Zero-Dependency AES-256-GCM Primitive in `crypto` — Done
 
 #### 1. Target Files & Exact Signatures
 - **Modify:**
@@ -749,7 +749,7 @@ void aes256_gcm_encrypt(const Aes256Key& key,
 
 ---
 
-### Sub-Task 6.2b: Transparent Page-Level & WAL Encryption at Rest
+### Sub-Task 6.2b: Transparent Page-Level & WAL Encryption at Rest — Done
 
 #### 1. Target Files & Exact Signatures
 - **Modify:**
@@ -797,7 +797,7 @@ void aes256_gcm_encrypt(const Aes256Key& key,
 
 ---
 
-### Sub-Task 6.3a: `jlink` Minimal Java 25 JRE & Split Container Images
+### Sub-Task 6.3a: `jlink` Minimal Java 25 JRE & Split Container Images — Done
 
 #### 1. Target Files & Exact Changes
 - **Modify:** `Dockerfile`
@@ -817,7 +817,7 @@ void aes256_gcm_encrypt(const Aes256Key& key,
 
 ---
 
-### Sub-Task 6.3b: Native C++23 `tinydb serve` Single-Binary TCP Server Mode
+### Sub-Task 6.3b: Native C++23 `tinydb serve` Single-Binary TCP Server Mode — Done
 
 #### 1. Target Files & Exact Signatures
 - **Create:**

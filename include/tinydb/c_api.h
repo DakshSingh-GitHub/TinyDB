@@ -89,6 +89,16 @@ TINYDB_API uint32_t tinydb_abi_version(void);
 TINYDB_API int32_t tinydb_open(const char* db_path, tinydb_handle_t** out_handle, char** out_err);
 
 /*
+ * Opens or creates an AES-256-GCM encrypted TinyDB database at db_path.
+ * If encryption_key is NULL or empty, behaves like tinydb_open.
+ * Returns 0 on success and populates *out_handle.
+ */
+TINYDB_API int32_t tinydb_open_encrypted(const char* db_path,
+                                         const char* encryption_key,
+                                         tinydb_handle_t** out_handle,
+                                         char** out_err);
+
+/*
  * Executes one or more SQL statements against handle.
  * Returns a heap-allocated tinydb_result_t (caller frees with tinydb_free_result),
  * or NULL only on catastrophic out-of-memory.

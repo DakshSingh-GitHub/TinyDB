@@ -23,6 +23,9 @@ import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.SocketException;
+import java.security.GeneralSecurityException;
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLServerSocket;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
@@ -115,7 +118,22 @@ public final class TinyDBServer implements AutoCloseable {
         this.sessionExecutor = Executors.newVirtualThreadPerTaskExecutor();
         try {
             InetAddress bindAddr = InetAddress.getByName(config.host());
-            this.serverSocket = new ServerSocket(config.port(), BACKLOG, bindAddr);
+            if (config.tlsEnabled()) {
+                SSLContext sslContext = TlsContextFactory.createServerContext(
+                        config.tlsCertPath(), config.tlsKeyPath());
+                SSLServerSocket sslServerSocket = (SSLServerSocket) sslContext
+                        .getServerSocketFactory()
+                        .createServerSocket(config.port(), BACKLOG, bindAddr);
+                sslServerSocket.setEnabledProtocols(new String[]{"TLSv1.3"});
+                this.serverSocket = sslServerSocket;
+            } else {
+                this.serverSocket = new ServerSocket(config.port(), BACKLOG, bindAddr);
+            }
+        } catch (GeneralSecurityException e) {
+            this.sessionExecutor.close();
+            engine.close();
+            this.engines.clear();
+            throw new IOException("Failed to initialize TLS 1.3 server context: " + e.getMessage(), e);
         } catch (IOException | RuntimeException e) {
             this.sessionExecutor.close();
             engine.close();
@@ -126,14 +144,14 @@ public final class TinyDBServer implements AutoCloseable {
 
     public static TinyDBServer open(Path dbPath, ServerConfig config) throws IOException {
         Objects.requireNonNull(dbPath, "dbPath must not be null");
-        TinyDBEngine engine = TinyDBEngine.open(dbPath);
+        TinyDBEngine engine = TinyDBEngine.open(dbPath, config.encryptionKey());
         return new TinyDBServer(config, engine, dbPath, null);
     }
 
     public static TinyDBServer open(Path dbPath, Path libraryPath, ServerConfig config) throws IOException {
         Objects.requireNonNull(dbPath, "dbPath must not be null");
         Objects.requireNonNull(libraryPath, "libraryPath must not be null");
-        TinyDBEngine engine = TinyDBEngine.open(dbPath, libraryPath);
+        TinyDBEngine engine = TinyDBEngine.open(dbPath, libraryPath, config.encryptionKey());
         return new TinyDBServer(config, engine, dbPath, libraryPath);
     }
 
@@ -145,6 +163,56 @@ public final class TinyDBServer implements AutoCloseable {
             this.acceptThread = Thread.ofVirtual()
                     .name("tinydb-accept-" + port())
                     .start(this::acceptLoop);
+        }
+    }
+
+    public TinyDBSession openDefaultSession() {
+        Path path = this.defaultDbPath;
+        ManagedEngine managed = (path != null) ? engines.get(path) : null;
+        if (managed == null || managed.engine.isClosed()) {
+            return null;
+        }
+        TinyDBSession session = managed.engine.openSession();
+        managed.sessions.add(session);
+        managed.lastUsedMs = System.currentTimeMillis();
+        return session;
+    }
+
+    public void closeDefaultSession(TinyDBSession session) {
+        if (session == null) {
+            return;
+        }
+        Path path = this.defaultDbPath;
+        ManagedEngine managed = (path != null) ? engines.get(path) : null;
+        if (managed != null) {
+            managed.sessions.remove(session);
+        }
+        try {
+            session.close();
+        } catch (RuntimeException ignored) {
+            // Best-effort close.
+        }
+    }
+
+    public boolean isAuthRequired(Socket socket) {
+        return isAuthRequiredForSocket(socket);
+    }
+
+    public boolean authenticatePgSession(TinyDBSession session, String username, String password) {
+        MasterAuthStore.AuthResult parentRes = MasterAuthStore.authenticateOrInitialize(username, password);
+        if (parentRes.ok()) {
+            try {
+                session.setParentPrincipal(username, parentRes.role());
+                return true;
+            } catch (RuntimeException e) {
+                return false;
+            }
+        }
+        try {
+            session.authenticate(username, password);
+            return true;
+        } catch (RuntimeException e) {
+            return false;
         }
     }
 
@@ -1139,8 +1207,8 @@ public final class TinyDBServer implements AutoCloseable {
 
     private TinyDBEngine openEngine(Path dbPath) {
         return (libraryPath != null)
-                ? TinyDBEngine.open(dbPath, libraryPath)
-                : TinyDBEngine.open(dbPath);
+                ? TinyDBEngine.open(dbPath, libraryPath, config.encryptionKey())
+                : TinyDBEngine.open(dbPath, config.encryptionKey());
     }
 
     private static long safeLastModifiedMillis(Path path) {

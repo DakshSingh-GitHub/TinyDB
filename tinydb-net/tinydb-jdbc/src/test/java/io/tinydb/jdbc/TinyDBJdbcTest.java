@@ -148,7 +148,7 @@ class TinyDBJdbcTest {
 
                 // Unsupported optional JDBC methods throw SQLFeatureNotSupportedException
                 assertThrows(SQLFeatureNotSupportedException.class,
-                        () -> conn.prepareStatement("SELECT 1"));
+                        () -> conn.prepareCall("{call foo()}"));
             }
         }
     }
@@ -403,6 +403,361 @@ class TinyDBJdbcTest {
                     assertFalse(rs.next());
                 }
             }
+        }
+    }
+
+    @Test
+    void urlParsingPropertyPrecedenceAndDbSelection() throws Exception {
+        // IPv6 literal, path, URL-encoded password, and Properties overriding query params.
+        java.util.Properties overrides = new java.util.Properties();
+        overrides.setProperty("fetchSize", "25");
+        TinyDBDriver.ConnectionParams cp = TinyDBDriver.parseConnectionParams(
+                "jdbc:tinydb://[::1]:9091/sub/my.db?user=tdb&password=a%26b%3Dc%251&fetchSize=10&createIfMissing=false",
+                overrides);
+        assertEquals("::1", cp.host());
+        assertEquals(9091, cp.port());
+        assertEquals("sub/my.db", cp.dbPath());
+        assertEquals("tdb", cp.user());
+        assertEquals("a&b=c%1", cp.password());
+        assertEquals(25, cp.defaultFetchSize());
+        assertFalse(cp.createIfMissing());
+
+        TinyDBDriver drv = new TinyDBDriver();
+        assertTrue(drv.getPropertyInfo("jdbc:tinydb://localhost:9090", null).length >= 6);
+
+        // ssl=true with unreachable port fails with SQLState 08001 (TLS client path is now active)
+        SQLException sslEx = assertThrows(SQLException.class, () ->
+                DriverManager.getConnection("jdbc:tinydb://127.0.0.1:1?ssl=true&connectTimeout=500"));
+        assertEquals("08001", sslEx.getSQLState());
+
+        // DB selection via URL path segment opens the target .db file.
+        Path defaultDb = tempDir.resolve("default_srv.db");
+        Path altDb = tempDir.resolve("alt_srv.db");
+        try (TinyDBServer server = TinyDBServer.open(defaultDb, ServerConfig.onPort(0))) {
+            server.start();
+            String encodedAlt = java.net.URLEncoder.encode(altDb.toString(), java.nio.charset.StandardCharsets.UTF_8);
+            String url = "jdbc:tinydb://127.0.0.1:" + server.port() + "/" + encodedAlt;
+            try (Connection conn = DriverManager.getConnection(url);
+                 Statement stmt = conn.createStatement()) {
+                stmt.executeUpdate("CREATE TABLE alt_tbl (id INT PRIMARY KEY)");
+                stmt.executeUpdate("INSERT INTO alt_tbl VALUES (7)");
+                try (ResultSet rs = stmt.executeQuery("SELECT id FROM alt_tbl")) {
+                    assertTrue(rs.next());
+                    assertEquals(7, rs.getInt(1));
+                }
+            }
+            assertEquals(2, server.openDatabaseCount());
+        }
+    }
+
+    @Test
+    void preparedStatementAllTypesBatchAndGeneratedKeys() throws Exception {
+        Path dbPath = tempDir.resolve("jdbc_ps.db");
+        try (TinyDBServer server = TinyDBServer.open(dbPath, ServerConfig.onPort(0))) {
+            server.start();
+            String url = "jdbc:tinydb://127.0.0.1:" + server.port();
+
+            try (Connection conn = DriverManager.getConnection(url)) {
+                try (Statement st = conn.createStatement()) {
+                    st.executeUpdate(
+                            "CREATE TABLE ps_tbl ("
+                                    + "id INT PRIMARY KEY, "
+                                    + "d DOUBLE, "
+                                    + "s VARCHAR, "
+                                    + "b BOOL, "
+                                    + "bl BLOB, "
+                                    + "ts TIMESTAMP, "
+                                    + "dt DATE, "
+                                    + "j JSON)");
+                }
+
+                byte[] blob = new byte[]{1, 2, 3, (byte) 0xFE};
+                java.sql.Date sqlDate = java.sql.Date.valueOf("2026-12-26");
+                java.sql.Timestamp sqlTs = java.sql.Timestamp.from(java.time.Instant.ofEpochSecond(1_766_707_200L, 123_000L));
+
+                // RETURN_GENERATED_KEYS on INSERT via PreparedStatement
+                try (java.sql.PreparedStatement ps = conn.prepareStatement(
+                        "INSERT INTO ps_tbl VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                        Statement.RETURN_GENERATED_KEYS)) {
+                    // Out-of-range index throws 07009
+                    assertEquals("07009", assertThrows(SQLException.class, () -> ps.setInt(9, 1)).getSQLState());
+                    // Unbound parameter throws 07001
+                    assertEquals("07001", assertThrows(SQLException.class, ps::executeUpdate).getSQLState());
+
+                    ps.setLong(1, 1L);
+                    ps.setDouble(2, 3.5);
+                    ps.setString(3, "hello");
+                    ps.setBoolean(4, true);
+                    ps.setBytes(5, blob);
+                    ps.setTimestamp(6, sqlTs);
+                    ps.setDate(7, sqlDate);
+                    ps.setObject(8, "{\"k\":42}");
+                    assertEquals(1, ps.executeUpdate());
+
+                    try (ResultSet keys = ps.getGeneratedKeys()) {
+                        assertTrue(keys.next());
+                        assertEquals(1L, keys.getLong(1));
+                        assertFalse(keys.next());
+                    }
+                }
+
+                // Double-close is idempotent
+                java.sql.PreparedStatement closeTest = conn.prepareStatement("SELECT id FROM ps_tbl");
+                closeTest.close();
+                closeTest.close();
+                assertTrue(closeTest.isClosed());
+
+                // Query back with PreparedStatement and verify typed values
+                try (java.sql.PreparedStatement sel = conn.prepareStatement(
+                        "SELECT id, d, s, b, bl, ts, dt, j FROM ps_tbl WHERE id = ?")) {
+                    sel.setLong(1, 1L);
+                    try (ResultSet rs = sel.executeQuery()) {
+                        assertTrue(rs.next());
+                        assertEquals(1L, rs.getLong(1));
+                        assertEquals(3.5, rs.getDouble(2), 1e-9);
+                        assertEquals("hello", rs.getString(3));
+                        assertTrue(rs.getBoolean(4));
+                        org.junit.jupiter.api.Assertions.assertArrayEquals(blob, (byte[]) rs.getObject(5));
+                        assertEquals(sqlTs.toInstant(), ((java.sql.Timestamp) rs.getObject(6)).toInstant());
+                        assertEquals(sqlDate, rs.getObject(7));
+                        assertEquals("{\"k\":42}", rs.getString(8));
+                    }
+                }
+
+                // Batch execution via PreparedStatement
+                try (java.sql.PreparedStatement bp = conn.prepareStatement(
+                        "INSERT INTO ps_tbl (id, s) VALUES (?, ?)")) {
+                    for (int i = 2; i <= 5; i++) {
+                        bp.setInt(1, i);
+                        bp.setString(2, "batch-" + i);
+                        bp.addBatch();
+                    }
+                    int[] counts = bp.executeBatch();
+                    org.junit.jupiter.api.Assertions.assertArrayEquals(new int[]{1, 1, 1, 1}, counts);
+                }
+
+                // Statement batch failure throws BatchUpdateException
+                try (Statement st = conn.createStatement()) {
+                    st.addBatch("INSERT INTO ps_tbl (id, s) VALUES (10, 'ok')");
+                    st.addBatch("INSERT INTO ps_tbl (id, s) VALUES (1, 'dup')");
+                    java.sql.BatchUpdateException bue = assertThrows(
+                            java.sql.BatchUpdateException.class, st::executeBatch);
+                    assertEquals(1, bue.getUpdateCounts().length);
+                }
+
+                // Statement executeUpdate with RETURN_GENERATED_KEYS
+                try (Statement st = conn.createStatement()) {
+                    assertEquals(1, st.executeUpdate(
+                            "INSERT INTO ps_tbl (id, s) VALUES (20, 'genkey')",
+                            Statement.RETURN_GENERATED_KEYS));
+                    try (ResultSet keys = st.getGeneratedKeys()) {
+                        assertTrue(keys.next());
+                        assertEquals(20L, keys.getLong(1));
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    void databaseMetaDataAndStreamedResultSet() throws Exception {
+        Path dbPath = tempDir.resolve("jdbc_meta_stream.db");
+        try (TinyDBServer server = TinyDBServer.open(dbPath, ServerConfig.onPort(0))) {
+            server.start();
+            String url = "jdbc:tinydb://127.0.0.1:" + server.port();
+
+            try (Connection conn = DriverManager.getConnection(url);
+                 Statement stmt = conn.createStatement()) {
+                stmt.executeUpdate("CREATE TABLE users_meta (id INT PRIMARY KEY, email VARCHAR NOT NULL, age INT)");
+                stmt.executeUpdate("CREATE INDEX idx_users_age ON users_meta (age)");
+
+                java.sql.DatabaseMetaData md = conn.getMetaData();
+                assertEquals("TinyDB", md.getDatabaseProductName());
+                assertEquals(4, md.getJDBCMajorVersion());
+                assertEquals(3, md.getJDBCMinorVersion());
+                assertTrue(md.supportsTransactions());
+                assertTrue(md.supportsSavepoints());
+                assertTrue(md.supportsTransactionIsolationLevel(Connection.TRANSACTION_SERIALIZABLE));
+
+                try (ResultSet rs = md.getCatalogs()) {
+                    assertTrue(rs.next());
+                    assertEquals("default", rs.getString("TABLE_CAT"));
+                }
+                try (ResultSet rs = md.getSchemas()) {
+                    assertTrue(rs.next());
+                    assertEquals("public", rs.getString("TABLE_SCHEM"));
+                }
+                try (ResultSet rs = md.getTableTypes()) {
+                    assertTrue(rs.next());
+                    assertEquals("TABLE", rs.getString("TABLE_TYPE"));
+                }
+                try (ResultSet rs = md.getTables(null, null, "users%", new String[]{"TABLE"})) {
+                    assertTrue(rs.next());
+                    assertEquals("users_meta", rs.getString("TABLE_NAME"));
+                    assertFalse(rs.next());
+                }
+                try (ResultSet rs = md.getTables(null, null, "%", new String[]{"VIEW"})) {
+                    assertFalse(rs.next());
+                }
+                try (ResultSet rs = md.getColumns(null, null, "users_meta", "%")) {
+                    List<String> colNames = new ArrayList<>();
+                    while (rs.next()) {
+                        colNames.add(rs.getString("COLUMN_NAME"));
+                    }
+                    assertEquals(List.of("id", "email", "age"), colNames);
+                }
+                try (ResultSet rs = md.getPrimaryKeys(null, null, "users_meta")) {
+                    assertTrue(rs.next());
+                    assertEquals("id", rs.getString("COLUMN_NAME"));
+                }
+                try (ResultSet rs = md.getIndexInfo(null, null, "users_meta", false, false)) {
+                    int count = 0;
+                    while (rs.next()) {
+                        count++;
+                    }
+                    assertTrue(count >= 2);
+                }
+                try (ResultSet rs = md.getTypeInfo()) {
+                    int typeCount = 0;
+                    while (rs.next()) {
+                        typeCount++;
+                    }
+                    assertEquals(8, typeCount);
+                }
+
+                // Streamed ResultSet with setFetchSize(50) over 500 rows
+                stmt.executeUpdate("CREATE TABLE stream_rows (id INT PRIMARY KEY, v VARCHAR)");
+                conn.setAutoCommit(false);
+                try (java.sql.PreparedStatement ps = conn.prepareStatement("INSERT INTO stream_rows VALUES (?, ?)")) {
+                    for (int i = 1; i <= 500; i++) {
+                        ps.setInt(1, i);
+                        ps.setString(2, "row-" + i);
+                        ps.addBatch();
+                    }
+                    ps.executeBatch();
+                }
+                conn.commit();
+                conn.setAutoCommit(true);
+
+                stmt.setFetchSize(50);
+                assertEquals(50, stmt.getFetchSize());
+                int seen = 0;
+                try (ResultSet rs = stmt.executeQuery("SELECT id, v FROM stream_rows ORDER BY id ASC")) {
+                    while (rs.next()) {
+                        seen++;
+                        assertEquals(seen, rs.getInt(1));
+                        assertEquals(seen, rs.getRow());
+                    }
+                }
+                assertEquals(500, seen);
+
+                // Early close releases server cursor cleanly without breaking subsequent queries.
+                try (ResultSet rs = stmt.executeQuery("SELECT id FROM stream_rows ORDER BY id ASC")) {
+                    assertTrue(rs.next());
+                    assertEquals(1, rs.getInt(1));
+                }
+                try (ResultSet rs = stmt.executeQuery("SELECT COUNT(*) FROM stream_rows")) {
+                    assertTrue(rs.next());
+                    assertEquals(500L, rs.getLong(1));
+                }
+            }
+        }
+    }
+
+    @Test
+    void tls13EndToEndServerAndJdbcConnection() throws Exception {
+        // --require-tls without cert/key must fail closed.
+        assertThrows(IllegalArgumentException.class, () -> new ServerConfig(
+                "127.0.0.1", 0, 16, 5000, 5000L, 0, null, null, true));
+
+        Path p12Path = tempDir.resolve("test_server.p12");
+        Path certPemPath = tempDir.resolve("test_server_cert.pem");
+        Path keyPemPath = tempDir.resolve("test_server_key.pem");
+        String storePass = "changeit";
+        String keytoolBin = Path.of(System.getProperty("java.home"), "bin", "keytool").toString();
+
+        Process genProc = new ProcessBuilder(
+                keytoolBin, "-genkeypair",
+                "-alias", "tinydb",
+                "-keyalg", "EC",
+                "-groupname", "secp256r1",
+                "-sigalg", "SHA256withECDSA",
+                "-validity", "7",
+                "-keystore", p12Path.toString(),
+                "-storetype", "PKCS12",
+                "-storepass", storePass,
+                "-keypass", storePass,
+                "-dname", "CN=127.0.0.1",
+                "-ext", "san=ip:127.0.0.1,dns:localhost"
+        ).redirectErrorStream(true).start();
+        String genOut = new String(genProc.getInputStream().readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
+        assertEquals(0, genProc.waitFor(), "keytool -genkeypair failed: " + genOut);
+
+        Process expProc = new ProcessBuilder(
+                keytoolBin, "-exportcert", "-rfc",
+                "-alias", "tinydb",
+                "-keystore", p12Path.toString(),
+                "-storepass", storePass,
+                "-file", certPemPath.toString()
+        ).redirectErrorStream(true).start();
+        String expOut = new String(expProc.getInputStream().readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
+        assertEquals(0, expProc.waitFor(), "keytool -exportcert failed: " + expOut);
+
+        java.security.KeyStore ks = java.security.KeyStore.getInstance("PKCS12");
+        try (java.io.InputStream is = java.nio.file.Files.newInputStream(p12Path)) {
+            ks.load(is, storePass.toCharArray());
+        }
+        java.security.Key privateKey = ks.getKey("tinydb", storePass.toCharArray());
+        String keyPem = "-----BEGIN PRIVATE KEY-----\n"
+                + java.util.Base64.getMimeEncoder(64, new byte[]{'\n'}).encodeToString(privateKey.getEncoded())
+                + "\n-----END PRIVATE KEY-----\n";
+        java.nio.file.Files.writeString(keyPemPath, keyPem, java.nio.charset.StandardCharsets.UTF_8);
+
+        Path dbPath = tempDir.resolve("jdbc_tls.db");
+        ServerConfig tlsConfig = new ServerConfig(
+                "127.0.0.1", 0, 16, 10_000, 30_000L, 0, certPemPath, keyPemPath, true);
+
+        try (TinyDBServer server = TinyDBServer.open(dbPath, tlsConfig)) {
+            server.start();
+
+            // Plaintext client connecting to TLS 1.3 server must fail cleanly without crashing server.
+            assertThrows(SQLException.class, () -> {
+                try (Connection plain = DriverManager.getConnection(
+                        "jdbc:tinydb://127.0.0.1:" + server.port() + "?socketTimeout=1500");
+                     Statement st = plain.createStatement()) {
+                    st.executeQuery("SELECT 1");
+                }
+            });
+
+            // TLS 1.3 JDBC connection with truststore succeeds.
+            String encodedTs = java.net.URLEncoder.encode(p12Path.toString(), java.nio.charset.StandardCharsets.UTF_8);
+            String tlsUrl = "jdbc:tinydb://127.0.0.1:" + server.port()
+                    + "?ssl=true&sslTrustStore=" + encodedTs
+                    + "&sslTrustStorePassword=" + storePass;
+            try (Connection conn = DriverManager.getConnection(tlsUrl);
+                 Statement stmt = conn.createStatement()) {
+                stmt.executeUpdate("CREATE TABLE secrets (id INT PRIMARY KEY, val VARCHAR)");
+                stmt.executeUpdate("INSERT INTO secrets VALUES (1, 'tls13-ok')");
+                try (ResultSet rs = stmt.executeQuery("SELECT val FROM secrets WHERE id = 1")) {
+                    assertTrue(rs.next());
+                    assertEquals("tls13-ok", rs.getString(1));
+                }
+            }
+
+            // TLS 1.2 client must be rejected (TLSv1.3 only).
+            javax.net.ssl.TrustManagerFactory tmf = javax.net.ssl.TrustManagerFactory.getInstance(
+                    javax.net.ssl.TrustManagerFactory.getDefaultAlgorithm());
+            tmf.init(ks);
+            javax.net.ssl.SSLContext tls12Ctx = javax.net.ssl.SSLContext.getInstance("TLSv1.2");
+            tls12Ctx.init(null, tmf.getTrustManagers(), null);
+            assertThrows(java.io.IOException.class, () -> {
+                try (javax.net.ssl.SSLSocket s = (javax.net.ssl.SSLSocket) tls12Ctx.getSocketFactory()
+                        .createSocket("127.0.0.1", server.port())) {
+                    s.setSoTimeout(2000);
+                    s.setEnabledProtocols(new String[]{"TLSv1.2"});
+                    s.startHandshake();
+                }
+            });
         }
     }
 }

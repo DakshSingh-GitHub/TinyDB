@@ -1,0 +1,49 @@
+# Headless server-only image: TinyDB C++23 core + minimal jlink Java 25 tinydb-server
+
+# Stage 1: Build libtinydb.so (C++23)
+FROM ubuntu:24.04 AS native-builder
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential cmake g++-14 ninja-build && rm -rf /var/lib/apt/lists/*
+WORKDIR /src
+COPY CMakeLists.txt ./
+COPY include/ ./include/
+COPY src/ ./src/
+COPY main.cpp ./
+COPY docs/ ./docs/
+RUN cmake -B build -G Ninja -DCMAKE_CXX_COMPILER=g++-14 \
+    -DBUILD_TESTING=OFF -DTINYDB_BUILD_BENCHMARKS=OFF -DTINYDB_BUILD_EXAMPLES=OFF \
+    && cmake --build build --target tinydb_shared -j
+
+# Stage 2: Build tinydb-server.jar (Java 25) + minimal jlink JRE
+FROM eclipse-temurin:25-jdk AS java-builder
+RUN apt-get update && apt-get install -y --no-install-recommends maven && rm -rf /var/lib/apt/lists/*
+WORKDIR /src/tinydb-net
+COPY tinydb-net/ .
+RUN mvn -B -DskipTests package
+
+RUN jlink \
+    --add-modules java.base,java.logging,java.sql,java.naming,java.security.jgss,jdk.crypto.ec \
+    --strip-debug --no-man-pages --no-header-files --compress=zip-6 \
+    --output /opt/jre-minimal
+
+# Stage 3: Slim runtime (ubuntu:24.04 + jlink JRE + libtinydb.so + tinydb-server.jar)
+FROM ubuntu:24.04
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    libstdc++6 ca-certificates && rm -rf /var/lib/apt/lists/* \
+    && groupadd --system tinydb && useradd --system --gid tinydb --create-home tinydb \
+    && mkdir -p /opt/tinydb/lib /data/.tinydb \
+    && chown -R tinydb:tinydb /opt/tinydb /data
+
+COPY --from=java-builder /opt/jre-minimal /opt/jre-minimal
+COPY --from=native-builder /src/build/libtinydb.so /opt/tinydb/lib/libtinydb.so
+COPY --from=java-builder /src/tinydb-net/tinydb-server/target/tinydb-server-0.1.0-SNAPSHOT.jar /opt/tinydb/tinydb-server.jar
+ENV PATH="/opt/jre-minimal/bin:${PATH}" \
+    TINYDB_LIB_PATH="/opt/tinydb/lib/libtinydb.so" \
+    TINYDB_AUTH_DIR="/data/.tinydb"
+
+WORKDIR /opt/tinydb
+RUN java -version && ldd /opt/tinydb/lib/libtinydb.so
+USER tinydb
+
+EXPOSE 9090
+ENTRYPOINT ["java", "--enable-native-access=ALL-UNNAMED", "-jar", "/opt/tinydb/tinydb-server.jar", "--db", "/data/tinydb.db", "--host", "0.0.0.0", "--port", "9090"]

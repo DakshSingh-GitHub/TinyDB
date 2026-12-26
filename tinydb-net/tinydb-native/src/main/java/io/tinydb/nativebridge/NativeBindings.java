@@ -84,6 +84,7 @@ final class NativeBindings {
 
     private final MethodHandle abiVersionHandle;
     private final MethodHandle openHandle;
+    private final MethodHandle openEncryptedHandle;
     private final MethodHandle execHandle;
     private final MethodHandle checkpointHandle;
     private final MethodHandle inTransactionHandle;
@@ -117,6 +118,11 @@ final class NativeBindings {
         this.openHandle = downcall(linker, lookup, "tinydb_open",
                 FunctionDescriptor.of(ValueLayout.JAVA_INT,
                         ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS));
+        this.openEncryptedHandle = lookup.find("tinydb_open_encrypted")
+                .map(sym -> linker.downcallHandle(sym, FunctionDescriptor.of(
+                        ValueLayout.JAVA_INT,
+                        ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS)))
+                .orElse(null);
         this.execHandle = downcall(linker, lookup, "tinydb_exec",
                 FunctionDescriptor.of(ValueLayout.ADDRESS,
                         ValueLayout.ADDRESS, ValueLayout.ADDRESS));
@@ -309,6 +315,17 @@ final class NativeBindings {
             return (int) openHandle.invokeExact(dbPath, outHandle, outErr);
         } catch (Throwable t) {
             throw new TinyDBNativeException("Failed to invoke tinydb_open", t);
+        }
+    }
+
+    int openEncrypted(MemorySegment dbPath, MemorySegment encKey, MemorySegment outHandle, MemorySegment outErr) {
+        if (openEncryptedHandle == null) {
+            throw new TinyDBNativeException(-1, "Loaded libtinydb does not export tinydb_open_encrypted");
+        }
+        try {
+            return (int) openEncryptedHandle.invokeExact(dbPath, encKey, outHandle, outErr);
+        } catch (Throwable t) {
+            throw new TinyDBNativeException("Failed to invoke tinydb_open_encrypted", t);
         }
     }
 
