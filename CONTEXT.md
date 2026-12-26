@@ -217,13 +217,37 @@ A full codebase audit across the C++23 core (`include/`, `src/`), Java 25 FFM/se
 
 - **GCP Project:** `vlyxir-96a0b`
 - **Cloud Run Service:** `tinydb-studio` (`us-central1`, `--max-instances 1`)
-- **Latest Deployed Revision:** `tinydb-studio-00024-7mm` (`sha256:7eadf92490929422543f30902122089ba4eb90059ca6f81dc08a4bcc5aef2185`, 100% traffic)
+- **Latest Deployed Revision:** `tinydb-studio-00025-6tt` (`sha256:8ed63035a6afd317124e3ac6f2e109360cd50f023b8b9ae6bbecb9d9979d7e79`, 100% traffic)
 - **Service URL:** `https://tinydb-studio-1010324864813.us-central1.run.app`
 - **Firebase Hosting Site:** `tinydb-net` (`https://tinydb-net.web.app`) rewriting `**` → Cloud Run `tinydb-studio`
 - **Container (`Dockerfile`):** Multi-stage build compiling C++23 `libtinydb.so`, Java 25 `tinydb-server.jar` + minimal `jlink` JRE on `ubuntu:24.04`, and Next.js 15 standalone `tdb-net`, launched together via `docker/entrypoint.sh`. Headless server image available in `Dockerfile.server`.
 
 ---
 
-## 10. Status
+## 10. Completed Work — Phase 7 & Phase 8: Storage Hot-Path & Execution Engine Speed
 
-All 6 phases in [`implementation_plan.md`](./implementation_plan.md) are **completed**.
+### Phase 7: Storage & B+Tree Hot-Path Acceleration
+- **7.1 Disk-Boundary Checksums & Slice-by-8 CRC32:** Replaced byte-wise CRC32 with `constexpr` Slice-by-8 IEEE 802.3 CRC32 + zero-copy `compute_page_crc32_masked()`; moved B+Tree page checksum verification/updates to the `BufferPool` disk I/O boundary.
+- **7.2 In-Place Slotted & Packed Fixed-Width B+Tree Pages:** Added `BTREE_FLAG_PACKED_FIXED` (14 B leaf / 18 B internal) and `BTREE_FLAG_SLOTTED` (zero-alloc `string_view` comparisons + in-page compaction) with legacy v1/v2 read fallback, in-place optimistic leaf insert/delete, stack-buffered physiological WAL, and reusable `RangeIterator` buffers.
+- **7.3 Sharded `BufferPool` & `FlatPageTable`:** Partitioned `BufferPool` into up to 16 cache-line-aligned shards with open-addressing `FlatPageTable` (backward-shift deletion), dedicated `reusable_mutex_`, and generation-tagged 8-entry thread-local optimistic read-hit cache.
+- **7.4 Zero-Alloc WAL, Group-Commit Linger & `fdatasync`:** Pre-reserved 256 KiB dual WAL buffers with direct tail encoding, configurable `Config::group_commit_linger_us`, and Linux `::fdatasync`.
+- **7.5 `VACUUM FULL`:** Added `VACUUM [FULL]` compaction rebuilding live tables/indexes (including `__tinydb_users` and `__tinydb_stats`, preserving AES-256-GCM encryption) into a compacted temp DB and atomically replacing the file to shrink OS disk usage.
+
+### Phase 8: Query Execution Throughput & Analytical Speed
+- **8.1 `Executor::next_into(Tuple&)` & Compiled Plan Cache:** Added buffer-reusing `deserialize_tuple_into()` and `next_into()` overrides across the 6 hot OLTP executors, `CompiledSelectPlan` caching on `Session::PreparedEntry` (invalidated by `catalog_epoch_`), and a 64-entry LRU `ad_hoc_parse_cache_` on `Session`.
+- **8.2 Optional `mmap` Read Fast Path:** Added `Config::mmap_size_bytes` with POSIX `mmap` / Win32 `MapViewOfFile` read-only mapping on unencrypted DBs (`memcpy` reads coherent with `pwrite`).
+- **8.3 Vectorized `ColumnBatch` Execution:** Added 1,024-row `ColumnBatch` scan (with projection pushdown), typed conjunctive filters, and ungrouped / single-key `GROUP BY` aggregates (`COUNT`/`SUM`/`AVG`/`MIN`/`MAX` with checked `INT64` overflow).
+- **Release Benchmark (`./build/release/tinydb_bench`, `-O3`, `sync_on_commit = false`):**
+  - Sequential Inserts (10k): **17,310 → 297,713 ops/s (17.2×)**
+  - Indexed Point Lookups (5k): **37,910 → 322,386 ops/s (8.5×)**
+  - Indexed Range Scans (25 rows): **27,053 → 77,768 ops/s (2.9×)**
+  - Transactional Point Updates (2k): **30,884 → 108,211 ops/s (3.5×)**
+  - Prepared Point Lookups (5k): **221,619 ops/s**
+  - 50k Analytical Scan + Filter + `GROUP BY` (Vectorized): **24.16 ms**
+- **Verification:** C++23 **92/92** tests passing, Java 25 **33/33** tests passing, Next.js 15 `tsc --noEmit` **0 errors**.
+
+---
+
+## 11. Status
+
+Phases 1–8 in [`implementation_plan.md`](./implementation_plan.md) are **completed**. Next up: **Phase 9 (Remaining SQL Surface Completeness)** in [`CURRENT_PHASES.md`](./CURRENT_PHASES.md).

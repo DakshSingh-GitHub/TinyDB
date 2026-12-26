@@ -57,8 +57,21 @@ public:
 
     [[nodiscard]] virtual Result<void> init() = 0;
     [[nodiscard]] virtual Result<std::optional<Tuple>> next() = 0;
+    // Populates `out` in-place (reusing its heap capacity). Returns true if a row was produced,
+    // false at EOF. Default delegates to next() so non-hot executors require zero changes.
+    [[nodiscard]] virtual Result<bool> next_into(Tuple& out);
     [[nodiscard]] virtual const std::vector<std::string>& output_columns() const = 0;
     [[nodiscard]] virtual RID last_rid() const noexcept { return RID{}; }
+};
+
+struct CompiledSelectPlan {
+    uint64_t catalog_epoch{0};
+    std::shared_ptr<const TableInfo> table;
+    std::size_t index_pos{0};
+    std::vector<std::size_t> projected_col_indices;
+    std::vector<std::string> output_columns;
+    bool is_simple_pk_or_index_point_lookup{false};
+    int32_t lookup_param_index{-1};
 };
 
 class SeqScanExecutor : public Executor {
@@ -67,6 +80,7 @@ public:
 
     [[nodiscard]] Result<void> init() override;
     [[nodiscard]] Result<std::optional<Tuple>> next() override;
+    [[nodiscard]] Result<bool> next_into(Tuple& out) override;
     [[nodiscard]] const std::vector<std::string>& output_columns() const override
     {
         return columns_;
@@ -90,6 +104,7 @@ public:
 
     [[nodiscard]] Result<void> init() override;
     [[nodiscard]] Result<std::optional<Tuple>> next() override;
+    [[nodiscard]] Result<bool> next_into(Tuple& out) override;
     [[nodiscard]] const std::vector<std::string>& output_columns() const override
     {
         return columns_;
@@ -119,6 +134,7 @@ public:
 
     [[nodiscard]] Result<void> init() override;
     [[nodiscard]] Result<std::optional<Tuple>> next() override;
+    [[nodiscard]] Result<bool> next_into(Tuple& out) override;
     [[nodiscard]] const std::vector<std::string>& output_columns() const override
     {
         return columns_;
@@ -148,6 +164,7 @@ public:
 
     [[nodiscard]] Result<void> init() override;
     [[nodiscard]] Result<std::optional<Tuple>> next() override;
+    [[nodiscard]] Result<bool> next_into(Tuple& out) override;
     [[nodiscard]] const std::vector<std::string>& output_columns() const override
     {
         return child_->output_columns();
@@ -171,6 +188,7 @@ public:
 
     [[nodiscard]] Result<void> init() override;
     [[nodiscard]] Result<std::optional<Tuple>> next() override;
+    [[nodiscard]] Result<bool> next_into(Tuple& out) override;
     [[nodiscard]] const std::vector<std::string>& output_columns() const override
     {
         return columns_;
@@ -183,6 +201,7 @@ private:
     const std::vector<Value>* params_{nullptr};
     const SubqueryEvaluator* subquery_eval_{nullptr};
     std::vector<std::string> columns_;
+    Tuple child_buf_;
 };
 
 class SortExecutor : public Executor {
@@ -227,6 +246,7 @@ public:
 
     [[nodiscard]] Result<void> init() override;
     [[nodiscard]] Result<std::optional<Tuple>> next() override;
+    [[nodiscard]] Result<bool> next_into(Tuple& out) override;
     [[nodiscard]] const std::vector<std::string>& output_columns() const override
     {
         return child_->output_columns();
@@ -486,6 +506,13 @@ public:
         const std::vector<Value>* params = nullptr, const CteMap* outer_ctes = nullptr);
     [[nodiscard]] Result<std::string> explain_statement(const Statement& stmt) const;
     [[nodiscard]] Result<void> load_stats_from_storage();
+    [[nodiscard]] Result<void> bulk_load_rows(std::string_view table_name,
+                                              const std::vector<Tuple>& rows);
+    [[nodiscard]] std::optional<CompiledSelectPlan> try_compile_select_plan(
+        const Statement& stmt, uint64_t catalog_epoch) const;
+    [[nodiscard]] Result<QueryResult> exec_fast_point_lookup(
+        const CompiledSelectPlan& plan, const Value& bound_key,
+        transaction::Transaction* txn) const;
     [[nodiscard]] StatsCatalog* stats_catalog() const noexcept { return stats_catalog_; }
 
 private:

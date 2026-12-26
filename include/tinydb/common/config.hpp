@@ -28,6 +28,8 @@ struct Config {
     std::size_t work_mem_bytes{4 * 1024 * 1024};
     std::filesystem::path temp_dir{};
     std::string encryption_key{};
+    uint32_t group_commit_linger_us{0};
+    std::size_t mmap_size_bytes{0};
 };
 
 } // namespace tinydb

@@ -243,6 +243,11 @@ Result<Statement> Parser::parse_statement()
     case TokenType::KW_VACUUM: {
         advance();
         VacuumStmt stmt{};
+        if (check(TokenType::IDENTIFIER) && pos_ < tokens_.size() &&
+            to_lower_ascii(tokens_[pos_].text) == "full") {
+            advance();
+            stmt.full = true;
+        }
         if (check(TokenType::IDENTIFIER)) {
             auto tbl = parse_identifier("table name");
             if (!tbl) {

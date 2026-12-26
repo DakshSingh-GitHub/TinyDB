@@ -1,7 +1,9 @@
+#include <atomic>
 #include <fcntl.h>
 #include <filesystem>
 #include <string>
 #include <sys/file.h>
+#include <thread>
 #include <unistd.h>
 #include <vector>
 
@@ -145,4 +147,64 @@ TEST(DiskManager, ExclusiveFlockPreventsConcurrentOpenAndReleasesOnClose)
 
     std::filesystem::remove(path);
     std::filesystem::remove(wal_path);
+}
+
+TEST(BufferPool, ShardedConcurrentReadsAndEvictionStress)
+{
+    const auto path = temp_db_path("sharded_stress");
+    auto dm = DiskManager::open(path);
+    ASSERT_TRUE(dm.has_value());
+
+    BufferPool pool(dm->get(), 64);
+    EXPECT_GT(pool.shard_count(), 1U);
+
+    constexpr int kNumPages = 256;
+    std::vector<PageID> pids;
+    pids.reserve(kNumPages);
+    for (int i = 0; i < kNumPages; ++i) {
+        PageID pid = INVALID_PAGE_ID;
+        auto g = pool.new_page(pid);
+        ASSERT_TRUE(g.has_value());
+        SlottedPage sp(g->data());
+        sp.init(pid);
+        std::string payload = "page_" + std::to_string(i);
+        ASSERT_TRUE(sp.insert_tuple(std::span<const std::byte>(
+                                        reinterpret_cast<const std::byte*>(payload.data()),
+                                        payload.size()))
+                        .has_value());
+        pids.push_back(pid);
+    }
+    ASSERT_TRUE(pool.flush_all().has_value());
+
+    std::atomic<int> failures{0};
+    constexpr int kThreads = 8;
+    constexpr int kReadsPerThread = 2000;
+    std::vector<std::thread> threads;
+    threads.reserve(kThreads);
+    for (int t = 0; t < kThreads; ++t) {
+        threads.emplace_back([&, t]() {
+            uint64_t seed = 10007ULL * static_cast<uint64_t>(t + 1);
+            for (int i = 0; i < kReadsPerThread; ++i) {
+                seed = seed * 6364136223846793005ULL + 1442695040888963407ULL;
+                const auto idx = static_cast<std::size_t>((seed >> 33U) % kNumPages);
+                auto g = pool.fetch_page_read(pids[idx]);
+                if (!g) {
+                    failures.fetch_add(1);
+                    continue;
+                }
+                ConstSlottedPage csp(g->data());
+                if (csp.page_id() != pids[idx]) {
+                    failures.fetch_add(1);
+                }
+            }
+        });
+    }
+    for (auto& th : threads) {
+        th.join();
+    }
+    EXPECT_EQ(failures.load(), 0);
+    EXPECT_EQ(pool.pinned_count(), 0U);
+
+    std::filesystem::remove(path);
+    std::filesystem::remove(std::filesystem::path(path.string() + ".wal"));
 }

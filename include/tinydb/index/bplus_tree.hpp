@@ -27,6 +27,15 @@ struct IndexEntry {
 
 class BPlusTree {
 public:
+    static constexpr std::size_t HEADER_SIZE = 32;
+    static constexpr std::size_t MAX_PAYLOAD_BYTES = PAGE_SIZE - HEADER_SIZE;
+    static constexpr uint16_t BTREE_FLAG_SLOTTED = 0x0100U;
+    static constexpr uint16_t BTREE_FLAG_PACKED_FIXED = 0x0200U;
+    static constexpr std::size_t PACKED_LEAF_ENTRY_SIZE = 14;
+    static constexpr std::size_t PACKED_INTERNAL_ENTRY_SIZE = 18;
+    static constexpr std::size_t SLOTTED_HEADER_EXTRA = 4;
+    static constexpr std::size_t SLOTTED_SLOT_SIZE = 4;
+
     using RootChangeCallback = std::function<Result<void>(PageID new_root)>;
 
     // Range scan iterator over doubly-linked B+ Tree leaf pages.
@@ -129,8 +138,7 @@ private:
         std::vector<PageID> children;
     };
 
-    static constexpr std::size_t HEADER_SIZE = 32;
-    static constexpr std::size_t MAX_PAYLOAD_BYTES = PAGE_SIZE - HEADER_SIZE;
+private:
 
     [[nodiscard]] static int compare_composite(const CompositeKey& a,
                                                const CompositeKey& b) noexcept;
@@ -160,6 +168,11 @@ private:
     [[nodiscard]] bool is_safe_for_insert(const Node& node,
                                           std::size_t extra_bytes = 64) const noexcept;
     [[nodiscard]] bool is_safe_for_remove(const Node& node) const noexcept;
+
+    [[nodiscard]] Result<storage::ReadPageGuard> find_leaf_crabbed_read_raw(
+        const CompositeKey& target) const;
+    [[nodiscard]] Result<storage::ReadPageGuard> find_leftmost_leaf_crabbed_raw() const;
+    [[nodiscard]] Result<storage::ReadPageGuard> find_rightmost_leaf_crabbed_raw() const;
 
     [[nodiscard]] Result<std::pair<storage::ReadPageGuard, Node>> find_leaf_crabbed_read(
         const CompositeKey& target) const;

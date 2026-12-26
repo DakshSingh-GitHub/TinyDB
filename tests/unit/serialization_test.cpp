@@ -91,6 +91,50 @@ TEST(Serializer, Crc32DeterministicAndKnownVector)
     EXPECT_EQ(compute_crc32(bytes), 0xCBF43926U);
 }
 
+TEST(SerializerTest, SliceBy8Crc32MatchesKnownVectorsAndMaskedPageCrc)
+{
+    const auto naive_crc32 = [](std::span<const std::byte> data) -> uint32_t {
+        uint32_t crc = 0xFFFFFFFFU;
+        for (std::byte b : data) {
+            crc ^= static_cast<uint8_t>(b);
+            for (int k = 0; k < 8; ++k) {
+                crc = (crc & 1U) ? (0xEDB88320U ^ (crc >> 1U)) : (crc >> 1U);
+            }
+        }
+        return crc ^ 0xFFFFFFFFU;
+    };
+
+    const std::string vec = "123456789";
+    std::vector<std::byte> vec_bytes(vec.size());
+    for (std::size_t i = 0; i < vec.size(); ++i) {
+        vec_bytes[i] = static_cast<std::byte>(vec[i]);
+    }
+    EXPECT_EQ(compute_crc32(vec_bytes), 0xCBF43926U);
+
+    for (std::size_t len = 0; len <= 64; ++len) {
+        std::vector<std::byte> buf(len);
+        for (std::size_t i = 0; i < len; ++i) {
+            buf[i] = static_cast<std::byte>((i * 37U + 13U) & 0xFFU);
+        }
+        EXPECT_EQ(compute_crc32(buf), naive_crc32(buf)) << "len=" << len;
+    }
+
+    std::array<std::byte, PAGE_SIZE> page{};
+    for (std::size_t i = 0; i < PAGE_SIZE; ++i) {
+        page[i] = static_cast<std::byte>((i * 73U + 29U) & 0xFFU);
+    }
+    EXPECT_EQ(compute_crc32(page), naive_crc32(page));
+
+    for (std::size_t offset : {std::size_t{26}, std::size_t{30}}) {
+        std::array<std::byte, PAGE_SIZE> masked = page;
+        for (std::size_t i = 0; i < 8; ++i) masked[i] = std::byte{0};
+        masked[offset] = std::byte{0};
+        masked[offset + 1] = std::byte{0};
+        EXPECT_EQ(compute_page_crc32_masked(page, offset), naive_crc32(masked))
+            << "offset=" << offset;
+    }
+}
+
 TEST(Types, ComparisonsAndCoercion)
 {
     EXPECT_EQ(compare_values(int64_t{5}, double{5.0}), 0);

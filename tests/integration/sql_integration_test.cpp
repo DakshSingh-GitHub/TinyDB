@@ -1,4 +1,5 @@
 #include <atomic>
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstring>
@@ -1207,3 +1208,202 @@ TEST(SqlIntegration, Phase6NativeWireServerServesConcurrentClients)
     std::filesystem::remove(std::filesystem::path(path.string() + ".wal"));
 }
 #endif
+
+TEST(SqlIntegration, Phase7VacuumFullShrinksEncryptedAndPlaintextFileSize)
+{
+    for (const std::string& enc_key : {std::string{""}, std::string{"vacuum-full-secret-key"}}) {
+        const auto path =
+            temp_db_path(enc_key.empty() ? "phase7_vacfull_plain" : "phase7_vacfull_enc");
+        Config cfg{};
+        cfg.sync_on_commit = false;
+        cfg.encryption_key = enc_key;
+        auto db_res = Database::open(path, cfg);
+        ASSERT_TRUE(db_res.has_value()) << db_res.error().message;
+        auto& db = **db_res;
+        auto admin_sess = db.create_session();
+
+        // Create a user so __tinydb_users must survive VACUUM FULL.
+        ASSERT_TRUE(
+            db.upsert_user(*admin_sess, "alice", "s3cr3t", UserRole::Viewer, {}).has_value());
+        ASSERT_TRUE(
+            db.execute("CREATE TABLE items (id INT PRIMARY KEY, body VARCHAR(512));").has_value());
+
+        const std::string payload(200, 'z');
+        ASSERT_TRUE(db.execute("BEGIN;").has_value());
+        for (int i = 1; i <= 2000; ++i) {
+            ASSERT_TRUE(db.execute("INSERT INTO items VALUES (" + std::to_string(i) + ", '" +
+                                   payload + "');")
+                            .has_value());
+        }
+        ASSERT_TRUE(db.execute("COMMIT;").has_value());
+        ASSERT_TRUE(db.checkpoint().has_value());
+
+        const auto size_before = std::filesystem::file_size(path);
+
+        // Delete 1,900 rows and verify VACUUM FULL rejects inside active txn.
+        ASSERT_TRUE(db.execute("DELETE FROM items WHERE id > 100;").has_value());
+        ASSERT_TRUE(db.execute("BEGIN;").has_value());
+        auto inside_txn = db.execute("VACUUM FULL;");
+        ASSERT_FALSE(inside_txn.has_value());
+        EXPECT_EQ(inside_txn.error().code, ErrorCode::TxAborted);
+        ASSERT_TRUE(db.execute("ROLLBACK;").has_value());
+
+        auto vac = db.execute("VACUUM FULL;");
+        ASSERT_TRUE(vac.has_value()) << vac.error().message;
+
+        const auto size_after = std::filesystem::file_size(path);
+        EXPECT_LT(size_after, size_before / 2)
+            << "before=" << size_before << " after=" << size_after << " enc=" << !enc_key.empty();
+
+        auto count_res = db.execute("SELECT COUNT(*) FROM items;");
+        ASSERT_TRUE(count_res.has_value());
+        ASSERT_EQ(count_res->rows.size(), 1U);
+        EXPECT_EQ(std::get<int64_t>(count_res->rows[0][0]), 100);
+
+        auto users = db.list_users(*admin_sess);
+        ASSERT_TRUE(users.has_value());
+        EXPECT_FALSE(users->empty());
+
+        admin_sess.reset();
+        db_res->reset();
+        std::filesystem::remove(path);
+        std::filesystem::remove(std::filesystem::path(path.string() + ".wal"));
+    }
+}
+
+TEST(SqlIntegration, Phase8PreparedPlanCacheInvalidatesOnSchemaChange)
+{
+    const auto path = temp_db_path("phase8_plan_cache_invalidate");
+    Config cfg{};
+    cfg.sync_on_commit = false;
+    auto db_res = Database::open(path, cfg);
+    ASSERT_TRUE(db_res.has_value());
+    auto& db = **db_res;
+    auto sess = db.create_session();
+
+    ASSERT_TRUE(sess->execute("CREATE TABLE t (id INT PRIMARY KEY, v VARCHAR(32));").has_value());
+    ASSERT_TRUE(sess->execute("INSERT INTO t VALUES (1, 'alpha'), (2, 'beta');").has_value());
+
+    auto ps = sess->prepare("SELECT id, v FROM t WHERE id = ?;");
+    ASSERT_TRUE(ps.has_value());
+    const std::array<Value, 1> p1{int64_t{1}};
+    auto r1 = sess->execute_prepared(ps->id, p1);
+    ASSERT_TRUE(r1.has_value());
+    ASSERT_EQ(r1->rows.size(), 1U);
+    EXPECT_TRUE(r1->used_index);
+    EXPECT_EQ(std::get<std::string>(r1->rows[0][1]), "alpha");
+
+    // Alter schema (bumps catalog_epoch_) and re-execute the same prepared statement.
+    ASSERT_TRUE(sess->execute("ALTER TABLE t ADD COLUMN c INT;").has_value());
+    auto r2 = sess->execute_prepared(ps->id, p1);
+    ASSERT_TRUE(r2.has_value()) << r2.error().message;
+    ASSERT_EQ(r2->rows.size(), 1U);
+    EXPECT_TRUE(r2->used_index);
+    EXPECT_EQ(std::get<std::string>(r2->rows[0][1]), "alpha");
+
+    // Also verify SELECT * sees the new column after schema change!
+    auto ps_star = sess->prepare("SELECT * FROM t WHERE id = ?;");
+    ASSERT_TRUE(ps_star.has_value());
+    auto rs1 = sess->execute_prepared(ps_star->id, p1);
+    ASSERT_TRUE(rs1.has_value());
+    EXPECT_EQ(rs1->columns.size(), 3U);
+    ASSERT_TRUE(sess->execute("ALTER TABLE t ADD COLUMN d INT;").has_value());
+    auto rs2 = sess->execute_prepared(ps_star->id, p1);
+    ASSERT_TRUE(rs2.has_value());
+    EXPECT_EQ(rs2->columns.size(), 4U);
+
+    sess.reset();
+    db_res->reset();
+    std::filesystem::remove(path);
+    std::filesystem::remove(std::filesystem::path(path.string() + ".wal"));
+}
+
+TEST(SqlIntegration, Phase8VectorizedScanFilterAndAggregateMatchesVolcano)
+{
+    const auto path = temp_db_path("phase8_vectorized");
+    Config cfg{};
+    cfg.sync_on_commit = false;
+    auto db_res = Database::open(path, cfg);
+    ASSERT_TRUE(db_res.has_value());
+    auto& db = **db_res;
+
+    ASSERT_TRUE(db.execute(
+                      "CREATE TABLE sales (id INT, grp INT, tag VARCHAR(16), amt DOUBLE, qty INT);")
+                    .has_value());
+    ASSERT_TRUE(db.execute("BEGIN;").has_value());
+    for (int i = 1; i <= 2500; ++i) {
+        const std::string grp = (i % 10 == 0) ? "NULL" : std::to_string(i % 5);
+        const std::string tag = (i % 7 == 0) ? "NULL" : ("'t" + std::to_string(i % 4) + "'");
+        const std::string amt = (i % 11 == 0) ? "NULL" : std::to_string((i % 20) * 1.5 - 5.0);
+        const std::string qty = (i % 13 == 0) ? "NULL" : std::to_string((i % 17) - 8);
+        ASSERT_TRUE(db.execute("INSERT INTO sales VALUES (" + std::to_string(i) + ", " + grp +
+                               ", " + tag + ", " + amt + ", " + qty + ");")
+                        .has_value());
+    }
+    ASSERT_TRUE(db.execute("COMMIT;").has_value());
+
+    // 1. Ungrouped aggregates (vectorized) vs ORDER BY / HAVING (forces Volcano fallback).
+    auto vec_agg = db.execute(
+        "SELECT COUNT(*), COUNT(qty), SUM(qty), AVG(qty), MIN(qty), MAX(qty), SUM(amt), AVG(amt) "
+        "FROM sales WHERE qty > -5 AND amt >= 0.0;");
+    auto vol_agg = db.execute(
+        "SELECT COUNT(*), COUNT(qty), SUM(qty), AVG(qty), MIN(qty), MAX(qty), SUM(amt), AVG(amt) "
+        "FROM sales WHERE qty > -5 AND amt >= 0.0 HAVING COUNT(*) >= 0;");
+    ASSERT_TRUE(vec_agg.has_value()) << vec_agg.error().message;
+    ASSERT_TRUE(vol_agg.has_value()) << vol_agg.error().message;
+    ASSERT_EQ(vec_agg->rows.size(), 1U);
+    ASSERT_EQ(vol_agg->rows.size(), 1U);
+    for (std::size_t c = 0; c < vec_agg->rows[0].size(); ++c) {
+        if (std::holds_alternative<double>(vec_agg->rows[0][c])) {
+            EXPECT_NEAR(std::get<double>(vec_agg->rows[0][c]),
+                        std::get<double>(vol_agg->rows[0][c]), 1e-9);
+        } else {
+            EXPECT_EQ(vec_agg->rows[0][c], vol_agg->rows[0][c]) << "col=" << c;
+        }
+    }
+
+    // 2. Integer GROUP BY (vectorized vs Volcano via DISTINCT/HAVING).
+    auto vec_gb = db.execute(
+        "SELECT grp, COUNT(*), SUM(qty), AVG(amt), MIN(tag), MAX(tag) "
+        "FROM sales WHERE qty IS NOT NULL GROUP BY grp;");
+    auto vol_gb = db.execute(
+        "SELECT grp, COUNT(*), SUM(qty), AVG(amt), MIN(tag), MAX(tag) "
+        "FROM sales WHERE qty IS NOT NULL GROUP BY grp ORDER BY grp;");
+    ASSERT_TRUE(vec_gb.has_value()) << vec_gb.error().message;
+    ASSERT_TRUE(vol_gb.has_value()) << vol_gb.error().message;
+    EXPECT_EQ(vec_gb->rows.size(), vol_gb->rows.size());
+
+    auto key_of = [](const Value& v) {
+        return is_null(v) ? int64_t{-999999} : std::get<int64_t>(v);
+    };
+    auto vec_rows = vec_gb->rows;
+    auto vol_rows = vol_gb->rows;
+    std::sort(vec_rows.begin(), vec_rows.end(),
+              [&](const Tuple& a, const Tuple& b) { return key_of(a[0]) < key_of(b[0]); });
+    std::sort(vol_rows.begin(), vol_rows.end(),
+              [&](const Tuple& a, const Tuple& b) { return key_of(a[0]) < key_of(b[0]); });
+    for (std::size_t r = 0; r < vec_rows.size(); ++r) {
+        EXPECT_EQ(vec_rows[r][0], vol_rows[r][0]);
+        EXPECT_EQ(vec_rows[r][1], vol_rows[r][1]);
+        EXPECT_EQ(vec_rows[r][2], vol_rows[r][2]);
+        EXPECT_NEAR(std::get<double>(vec_rows[r][3]), std::get<double>(vol_rows[r][3]), 1e-9);
+        EXPECT_EQ(vec_rows[r][4], vol_rows[r][4]);
+        EXPECT_EQ(vec_rows[r][5], vol_rows[r][5]);
+    }
+
+    // 3. String GROUP BY.
+    auto vec_sgb = db.execute("SELECT tag, COUNT(*), SUM(qty) FROM sales GROUP BY tag;");
+    ASSERT_TRUE(vec_sgb.has_value()) << vec_sgb.error().message;
+    EXPECT_EQ(vec_sgb->rows.size(), 5U); // NULL, t0, t1, t2, t3
+
+    // 4. INT64 overflow check in SUM().
+    ASSERT_TRUE(db.execute("CREATE TABLE ov (x INT);").has_value());
+    ASSERT_TRUE(db.execute("INSERT INTO ov VALUES (9223372036854775800), (100);").has_value());
+    auto ov = db.execute("SELECT SUM(x) FROM ov;");
+    ASSERT_FALSE(ov.has_value());
+    EXPECT_EQ(ov.error().code, ErrorCode::InvalidArgument);
+
+    db_res->reset();
+    std::filesystem::remove(path);
+    std::filesystem::remove(std::filesystem::path(path.string() + ".wal"));
+}

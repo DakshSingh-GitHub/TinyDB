@@ -5,11 +5,11 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <shared_mutex>
 #include <span>
-#include <unordered_map>
 #include <vector>
 
 #include "tinydb/common/config.hpp"
@@ -33,6 +33,34 @@ enum class ReplacementPolicy : uint8_t {
     CLOCK = 1,
 };
 
+// Fixed-capacity open-addressing hash table with backward-shift deletion.
+// Zero heap allocations after construction.
+class FlatPageTable {
+public:
+    explicit FlatPageTable(std::size_t expected_entries = 16);
+
+    [[nodiscard]] std::optional<FrameID> find(PageID key) const noexcept;
+    void insert(PageID key, FrameID value) noexcept;
+    bool erase(PageID key) noexcept;
+    [[nodiscard]] std::size_t size() const noexcept { return size_; }
+
+private:
+    struct Entry {
+        PageID key{INVALID_PAGE_ID};
+        FrameID value{0};
+        uint8_t occupied{0};
+    };
+
+    [[nodiscard]] std::size_t hash_index(PageID key) const noexcept
+    {
+        return static_cast<std::size_t>(((key * 0x9E3779B1U) >> 16U) ^ key) & mask_;
+    }
+
+    std::vector<Entry> entries_;
+    std::size_t mask_{0};
+    std::size_t size_{0};
+};
+
 class BufferPool;
 
 class ReadPageGuard {
@@ -54,9 +82,10 @@ public:
 
 private:
     friend class BufferPool;
-    ReadPageGuard(BufferPool* pool, FrameID frame_id, PageID page_id) noexcept;
+    ReadPageGuard(BufferPool* pool, uint32_t shard_idx, FrameID frame_id, PageID page_id) noexcept;
 
     BufferPool* pool_{nullptr};
+    uint32_t shard_idx_{0};
     FrameID frame_id_{0};
     PageID page_id_{INVALID_PAGE_ID};
 };
@@ -82,9 +111,10 @@ public:
 
 private:
     friend class BufferPool;
-    WritePageGuard(BufferPool* pool, FrameID frame_id, PageID page_id) noexcept;
+    WritePageGuard(BufferPool* pool, uint32_t shard_idx, FrameID frame_id, PageID page_id) noexcept;
 
     BufferPool* pool_{nullptr};
+    uint32_t shard_idx_{0};
     FrameID frame_id_{0};
     PageID page_id_{INVALID_PAGE_ID};
     bool dirty_{true};
@@ -92,6 +122,8 @@ private:
 
 class BufferPool {
 public:
+    static constexpr std::size_t kMaxShards = 16;
+
     BufferPool(DiskManager* disk_manager, std::size_t pool_size = DEFAULT_BUFFER_POOL_SIZE,
                LogFlusher* log_flusher = nullptr,
                ReplacementPolicy policy = ReplacementPolicy::ARC);
@@ -116,7 +148,8 @@ public:
     void set_reusable_pages(std::vector<PageID> pages);
     [[nodiscard]] std::size_t reusable_page_count() const noexcept;
 
-    [[nodiscard]] std::size_t pool_size() const noexcept { return frames_.size(); }
+    [[nodiscard]] std::size_t pool_size() const noexcept { return total_frames_; }
+    [[nodiscard]] std::size_t shard_count() const noexcept { return shards_.size(); }
     [[nodiscard]] std::size_t pinned_count() const noexcept;
     [[nodiscard]] uint32_t pin_count(PageID page_id) const noexcept;
     [[nodiscard]] ReplacementPolicy replacement_policy() const noexcept { return policy_; }
@@ -139,6 +172,8 @@ private:
     struct Frame {
         alignas(64) std::array<std::byte, PAGE_SIZE> data{};
         PageID page_id{INVALID_PAGE_ID};
+        std::atomic<PageID> atomic_page_id{INVALID_PAGE_ID};
+        std::atomic<uint8_t> atomic_state{0};
         std::atomic<uint32_t> pin_count{0};
         std::atomic<bool> is_dirty{false};
         bool ref_bit{false};
@@ -147,28 +182,53 @@ private:
         std::shared_mutex latch;
     };
 
-    [[nodiscard]] Result<FrameID> fetch_frame(PageID page_id);
-    [[nodiscard]] Result<FrameID> acquire_free_or_evict(std::unique_lock<std::mutex>& lock);
-    [[nodiscard]] std::optional<FrameID> select_clock_victim_locked();
-    [[nodiscard]] Result<void> flush_frame_unlocked(Frame& frame);
-    void unpin_frame_locked(FrameID frame_id) noexcept;
+    struct alignas(64) Shard {
+        Shard(std::size_t num_frames)
+            : frames(num_frames), page_table(num_frames), arc_replacer(num_frames)
+        {
+            free_list.reserve(num_frames);
+            for (std::size_t i = num_frames; i > 0; --i) {
+                free_list.push_back(static_cast<FrameID>(i - 1));
+            }
+        }
 
-    void release_read(FrameID frame_id) noexcept;
-    void release_write(FrameID frame_id, bool mark_dirty) noexcept;
+        mutable std::mutex mutex;
+        std::condition_variable io_cv;
+        std::vector<Frame> frames;
+        FlatPageTable page_table;
+        std::vector<FrameID> free_list;
+        ARCReplacer arc_replacer;
+        std::size_t clock_hand{0};
+    };
+
+    [[nodiscard]] uint32_t shard_index(PageID page_id) const noexcept
+    {
+        return static_cast<uint32_t>(
+            (((page_id * 0x9E3779B1U) >> 16U) ^ page_id) & shard_mask_);
+    }
+
+    [[nodiscard]] Result<FrameID> fetch_frame(Shard& shard, PageID page_id);
+    [[nodiscard]] Result<FrameID> acquire_free_or_evict(Shard& shard,
+                                                        std::unique_lock<std::mutex>& lock);
+    [[nodiscard]] std::optional<FrameID> select_clock_victim_locked(Shard& shard);
+    [[nodiscard]] Result<void> flush_frame_unlocked(Frame& frame);
+    void unpin_frame_locked(Shard& shard, FrameID frame_id) noexcept;
+
+    void release_read(uint32_t shard_idx, FrameID frame_id) noexcept;
+    void release_write(uint32_t shard_idx, FrameID frame_id, bool mark_dirty) noexcept;
 
     DiskManager* disk_manager_;
     LogFlusher* log_flusher_{nullptr};
     ReplacementPolicy policy_{ReplacementPolicy::ARC};
+    uint64_t pool_id_{0};
+    std::size_t total_frames_{0};
+    std::size_t shard_mask_{0};
 
-    std::vector<Frame> frames_;
-    std::unordered_map<PageID, FrameID> page_table_;
-    std::vector<FrameID> free_list_;
+    std::vector<std::unique_ptr<Shard>> shards_;
+
+    mutable std::mutex reusable_mutex_;
     std::vector<PageID> reusable_pages_;
-    std::size_t clock_hand_{0};
-    ARCReplacer arc_replacer_;
 
-    mutable std::mutex mutex_;
-    std::condition_variable io_cv_;
     std::atomic<uint64_t> hit_count_{0};
     std::atomic<uint64_t> miss_count_{0};
     std::atomic<uint64_t> eviction_count_{0};

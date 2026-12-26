@@ -289,6 +289,7 @@ struct SetIsolationLevelStmt {
 };
 struct VacuumStmt {
     std::optional<std::string> table_name;
+    bool full{false};
 };
 struct AnalyzeStmt {
     std::optional<std::string> table_name;

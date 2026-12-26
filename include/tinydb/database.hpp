@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <list>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -102,7 +103,13 @@ private:
     struct PreparedEntry {
         std::shared_ptr<query::Statement> stmt;
         uint32_t param_count{0};
+        std::optional<query::CompiledSelectPlan> cached_plan;
     };
+
+    static constexpr std::size_t kAdHocParseCacheCap = 64;
+    using ParseCacheList = std::list<std::pair<std::string, std::shared_ptr<query::Statement>>>;
+    std::shared_ptr<query::Statement> lookup_parse_cache_locked(std::string_view sql);
+    void insert_parse_cache_locked(std::string_view sql, std::shared_ptr<query::Statement> stmt);
 
     struct CursorEntry {
         std::shared_ptr<query::Statement> stmt;
@@ -126,6 +133,8 @@ private:
     std::unordered_map<uint64_t, PreparedEntry> prepared_stmts_;
     uint64_t next_cursor_id_{1};
     std::unordered_map<uint64_t, CursorEntry> open_cursors_;
+    ParseCacheList ad_hoc_parse_lru_;
+    std::unordered_map<std::string, ParseCacheList::iterator> ad_hoc_parse_map_;
 };
 
 struct DatabaseStats {
@@ -198,6 +207,8 @@ private:
     [[nodiscard]] Result<QueryResult> execute_on_session(Session& session, std::string_view sql);
     [[nodiscard]] Result<QueryResult> execute_statement_on_session(
         Session& session, const query::Statement& stmt, const std::vector<Value>* params);
+    [[nodiscard]] Result<QueryResult> exec_fast_point_lookup_on_session(
+        Session& session, const query::CompiledSelectPlan& plan, const Value& bound_key);
     [[nodiscard]] Result<OpenCursorInfo> open_cursor_on_session(
         Session& session, std::shared_ptr<query::Statement> stmt,
         const std::vector<Value>* params, uint32_t batch_size);
@@ -210,6 +221,11 @@ private:
                                                     std::string_view password);
     [[nodiscard]] Result<void> ensure_users_table_locked();
     [[nodiscard]] Result<QueryResult> execute_internal_locked(const query::Statement& stmt);
+    [[nodiscard]] Result<QueryResult> vacuum_full_locked(Session& session,
+                                                         const query::VacuumStmt& stmt);
+
+    std::filesystem::path db_path_;
+    Config config_{};
 
     std::unique_ptr<storage::DiskManager> disk_manager_;
     std::unique_ptr<transaction::WALManager> wal_manager_;

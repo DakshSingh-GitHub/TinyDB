@@ -80,16 +80,74 @@ void write_page_lsn(std::span<std::byte, PAGE_SIZE> page_bytes, LSN lsn) noexcep
 uint16_t compute_page_checksum16(std::span<const std::byte, PAGE_SIZE> page_bytes,
                                  std::size_t checksum_offset) noexcept
 {
-    std::array<std::byte, PAGE_SIZE> tmp{};
-    std::memcpy(tmp.data(), page_bytes.data(), PAGE_SIZE);
-    std::memset(tmp.data(), 0, 8); // Exclude mutable LSN header bytes 0..7
-    if (checksum_offset + 2 <= PAGE_SIZE) {
-        tmp[checksum_offset] = std::byte{0};
-        tmp[checksum_offset + 1] = std::byte{0};
-    }
-    const uint32_t crc = compute_crc32(tmp);
+    const uint32_t crc = compute_page_crc32_masked(page_bytes, checksum_offset);
     const uint16_t folded = static_cast<uint16_t>((crc >> 16U) ^ (crc & 0xFFFFU));
     return folded == 0U ? static_cast<uint16_t>(0xFFFFU) : folded;
+}
+
+namespace {
+
+inline constexpr std::size_t OFF_BTREE_FLAGS_LEAF = 24;
+inline constexpr std::size_t OFF_BTREE_KEY_TYPE = 28;
+inline constexpr std::size_t OFF_BTREE_IS_UNIQUE = 29;
+inline constexpr std::size_t OFF_BTREE_CHECKSUM = 30;
+inline constexpr std::size_t OFF_OVERFLOW_CHUNK_LEN = 12;
+inline constexpr std::size_t OFF_OVERFLOW_FLAGS = 14;
+inline constexpr uint16_t OVERFLOW_MAX_CHUNK_LEN = 4080U;
+
+std::optional<std::size_t> detect_checksum_offset(
+    PageID page_id, std::span<const std::byte, PAGE_SIZE> page_bytes) noexcept
+{
+    if (page_id == CATALOG_PAGE_ID) {
+        return std::nullopt;
+    }
+    const uint16_t heap_flags = load_u16(page_bytes, OFF_FLAGS);
+    if (heap_flags == static_cast<uint16_t>(PAGE_FLAG_HEAP | PAGE_FLAG_CHECKSUM)) {
+        const uint16_t fso = load_u16(page_bytes, OFF_FREE_SPACE_OFF);
+        if (fso >= SlottedPage::HEADER_SIZE && fso <= PAGE_SIZE) {
+            return OFF_CHECKSUM;
+        }
+    }
+    const uint16_t overflow_flags = load_u16(page_bytes, OFF_OVERFLOW_FLAGS);
+    if (overflow_flags == PAGE_FLAG_OVERFLOW &&
+        load_u16(page_bytes, OFF_OVERFLOW_CHUNK_LEN) <= OVERFLOW_MAX_CHUNK_LEN) {
+        return std::nullopt;
+    }
+    const uint32_t stored_pid = load_u32(page_bytes, OFF_PAGE_ID);
+    const uint16_t btree_flags_leaf = load_u16(page_bytes, OFF_BTREE_FLAGS_LEAF);
+    const auto key_type = static_cast<uint8_t>(page_bytes[OFF_BTREE_KEY_TYPE]);
+    const auto is_unique = static_cast<uint8_t>(page_bytes[OFF_BTREE_IS_UNIQUE]);
+    if (stored_pid == page_id && (btree_flags_leaf & 0x00FFU) <= 1U && key_type <= 8U &&
+        is_unique <= 1U) {
+        return OFF_BTREE_CHECKSUM;
+    }
+    return std::nullopt;
+}
+
+} // namespace
+
+void update_page_checksum_for_io(PageID page_id,
+                                 std::span<std::byte, PAGE_SIZE> page_bytes) noexcept
+{
+    const auto off = detect_checksum_offset(page_id, page_bytes);
+    if (!off) {
+        return;
+    }
+    store_u16(page_bytes, *off, compute_page_checksum16(page_bytes, *off));
+}
+
+bool verify_page_checksum_for_io(PageID page_id,
+                                 std::span<const std::byte, PAGE_SIZE> page_bytes) noexcept
+{
+    const auto off = detect_checksum_offset(page_id, page_bytes);
+    if (!off) {
+        return true;
+    }
+    const uint16_t stored = load_u16(page_bytes, *off);
+    if (stored == 0U) {
+        return true; // Legacy v1 page without checksum
+    }
+    return stored == compute_page_checksum16(page_bytes, *off);
 }
 
 void update_heap_page_checksum(std::span<std::byte, PAGE_SIZE> page_bytes) noexcept

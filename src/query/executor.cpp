@@ -24,6 +24,7 @@
 #include "tinydb/common/auth.hpp"
 #include "tinydb/common/serializer.hpp"
 #include "tinydb/query/optimizer.hpp"
+#include "tinydb/query/vectorized.hpp"
 #include "tinydb/query/parser.hpp"
 #include "tinydb/storage/slotted_page.hpp"
 #include "tinydb/transaction/lock_manager.hpp"
@@ -164,6 +165,22 @@ Result<Tuple> decode_mvcc_tuple(ExecutionContext ctx, std::span<const std::byte>
     }
 
     return deserialize_tuple(assembled);
+}
+
+Result<void> decode_mvcc_tuple_into(ExecutionContext ctx, std::span<const std::byte> raw,
+                                    Tuple& out)
+{
+    const auto hdr = transaction::MvccManager::decode_header(raw);
+    const auto inline_payload = transaction::MvccManager::decode_payload(raw);
+    if ((hdr.flags & transaction::MvccHeader::FLAG_OVERFLOW) == 0U) {
+        return deserialize_tuple_into(inline_payload, out);
+    }
+    auto t = decode_mvcc_tuple(ctx, raw);
+    if (!t) {
+        return std::unexpected(t.error());
+    }
+    out = std::move(*t);
+    return {};
 }
 
 void collect_overflow_pages(ExecutionContext ctx, std::span<const std::byte> raw,
@@ -1801,7 +1818,29 @@ Result<void> SeqScanExecutor::init()
     return {};
 }
 
+Result<bool> Executor::next_into(Tuple& out)
+{
+    auto row = next();
+    if (!row) {
+        return std::unexpected(row.error());
+    }
+    if (!row->has_value()) {
+        return false;
+    }
+    out = std::move(**row);
+    return true;
+}
+
 Result<std::optional<Tuple>> SeqScanExecutor::next()
+{
+    Tuple row;
+    auto ok = next_into(row);
+    if (!ok) return std::unexpected(ok.error());
+    if (!*ok) return std::nullopt;
+    return row;
+}
+
+Result<bool> SeqScanExecutor::next_into(Tuple& out)
 {
     while (current_page_id_ != INVALID_PAGE_ID) {
         auto guard = ctx_.buffer_pool->fetch_page_read(current_page_id_);
@@ -1841,19 +1880,18 @@ Result<std::optional<Tuple>> SeqScanExecutor::next()
                 ctx_.txn->isolation_level == transaction::IsolationLevel::SERIALIZABLE) {
                 ctx_.txn_manager->mvcc_manager().record_siread_tuple(ctx_.txn->txn_id, rid);
             }
-            auto tuple = decode_mvcc_tuple(ctx_, *raw);
-            if (!tuple) {
-                return std::unexpected(tuple.error());
+            if (auto dec = decode_mvcc_tuple_into(ctx_, *raw, out); !dec) {
+                return std::unexpected(dec.error());
             }
-            pad_tuple_to_schema(*tuple, *table_);
+            pad_tuple_to_schema(out, *table_);
             last_rid_ = rid;
-            return std::move(*tuple);
+            return true;
         }
 
         current_page_id_ = sp.next_page_id();
         current_slot_ = 0;
     }
-    return std::nullopt;
+    return false;
 }
 
 // ---- IndexScanExecutor ----
@@ -1911,13 +1949,22 @@ Result<void> IndexScanExecutor::init()
 
 Result<std::optional<Tuple>> IndexScanExecutor::next()
 {
+    Tuple row;
+    auto ok = next_into(row);
+    if (!ok) return std::unexpected(ok.error());
+    if (!*ok) return std::nullopt;
+    return row;
+}
+
+Result<bool> IndexScanExecutor::next_into(Tuple& out)
+{
     while (true) {
         auto entry = iter_.next();
         if (!entry) {
             return std::unexpected(entry.error());
         }
         if (!entry->has_value()) {
-            return std::nullopt;
+            return false;
         }
         auto resolved = resolve_forwarded_rid(ctx_, (*entry)->rid);
         if (!resolved) {
@@ -1950,14 +1997,13 @@ Result<std::optional<Tuple>> IndexScanExecutor::next()
                     ctx_.txn_manager->mvcc_manager().record_siread_tuple(ctx_.txn->txn_id,
                                                                          head_rid);
                 }
-                auto tuple = decode_mvcc_tuple(ctx_, *raw);
-                if (!tuple) {
-                    return std::unexpected(tuple.error());
+                if (auto dec = decode_mvcc_tuple_into(ctx_, *raw, out); !dec) {
+                    return std::unexpected(dec.error());
                 }
-                pad_tuple_to_schema(*tuple, *table_);
+                pad_tuple_to_schema(out, *table_);
                 // Always report the head RID so parent DML executors update/delete the head slot.
                 last_rid_ = head_rid;
-                return std::move(*tuple);
+                return true;
             }
             if (ctx_.txn_manager != nullptr && ctx_.txn != nullptr &&
                 ctx_.txn->isolation_level == transaction::IsolationLevel::SERIALIZABLE) {
@@ -2031,13 +2077,22 @@ Result<void> IndexOnlyScanExecutor::init()
 
 Result<std::optional<Tuple>> IndexOnlyScanExecutor::next()
 {
+    Tuple row;
+    auto ok = next_into(row);
+    if (!ok) return std::unexpected(ok.error());
+    if (!*ok) return std::nullopt;
+    return row;
+}
+
+Result<bool> IndexOnlyScanExecutor::next_into(Tuple& out)
+{
     while (true) {
         auto entry = iter_.next();
         if (!entry) {
             return std::unexpected(entry.error());
         }
         if (!entry->has_value()) {
-            return std::nullopt;
+            return false;
         }
         auto resolved = resolve_forwarded_rid(ctx_, (*entry)->rid);
         if (!resolved) {
@@ -2071,12 +2126,12 @@ Result<std::optional<Tuple>> IndexOnlyScanExecutor::next()
                     ctx_.txn_manager->mvcc_manager().record_siread_tuple(ctx_.txn->txn_id,
                                                                          head_rid);
                 }
-                Tuple tuple(table_->columns.size(), Value{std::monostate{}});
-                if (index_info_.column_index < tuple.size()) {
-                    tuple[index_info_.column_index] = (*entry)->key;
+                out.assign(table_->columns.size(), Value{std::monostate{}});
+                if (index_info_.column_index < out.size()) {
+                    out[index_info_.column_index] = (*entry)->key;
                 }
                 last_rid_ = head_rid;
-                return tuple;
+                return true;
             }
             if (ctx_.txn_manager != nullptr && ctx_.txn != nullptr &&
                 ctx_.txn->isolation_level == transaction::IsolationLevel::SERIALIZABLE) {
@@ -2111,20 +2166,29 @@ Result<void> FilterExecutor::init() { return child_->init(); }
 
 Result<std::optional<Tuple>> FilterExecutor::next()
 {
+    Tuple row;
+    auto ok = next_into(row);
+    if (!ok) return std::unexpected(ok.error());
+    if (!*ok) return std::nullopt;
+    return row;
+}
+
+Result<bool> FilterExecutor::next_into(Tuple& out)
+{
     while (true) {
-        auto row = child_->next();
-        if (!row || !row->has_value()) {
-            return row;
+        auto ok = child_->next_into(out);
+        if (!ok || !*ok) {
+            return ok;
         }
         if (predicate_ == nullptr) {
-            return row;
+            return true;
         }
-        auto val = evaluate_expr(*predicate_, schema_.get(), &**row, params_, subquery_eval_);
+        auto val = evaluate_expr(*predicate_, schema_.get(), &out, params_, subquery_eval_);
         if (!val) {
             return std::unexpected(val.error());
         }
         if (const auto* b = std::get_if<bool>(&*val); b != nullptr && *b) {
-            return row;
+            return true;
         }
         if (!is_null(*val) && !std::holds_alternative<bool>(*val)) {
             return make_error(ErrorCode::SemanticError,
@@ -2172,17 +2236,28 @@ Result<void> ProjectExecutor::init() { return child_->init(); }
 
 Result<std::optional<Tuple>> ProjectExecutor::next()
 {
-    auto row = child_->next();
-    if (!row || !row->has_value()) {
-        return row;
+    Tuple projected;
+    auto ok = next_into(projected);
+    if (!ok) return std::unexpected(ok.error());
+    if (!*ok) return std::nullopt;
+    return projected;
+}
+
+Result<bool> ProjectExecutor::next_into(Tuple& out)
+{
+    auto ok = child_->next_into(child_buf_);
+    if (!ok || !*ok) {
+        return ok;
     }
 
-    Tuple projected;
-    projected.reserve(columns_.size());
+    out.clear();
+    if (out.capacity() < columns_.size()) {
+        out.reserve(columns_.size());
+    }
     for (const auto& item : select_list_) {
         if (item.is_star) {
             const std::string filter_tbl = to_lower_ascii(item.star_table);
-            for (std::size_t i = 0; i < schema_->columns.size() && i < (*row)->size(); ++i) {
+            for (std::size_t i = 0; i < schema_->columns.size() && i < child_buf_.size(); ++i) {
                 if (!filter_tbl.empty()) {
                     const auto& col = schema_->columns[i];
                     const std::string q = col.table_qualifier.empty()
@@ -2192,17 +2267,17 @@ Result<std::optional<Tuple>> ProjectExecutor::next()
                         continue;
                     }
                 }
-                projected.push_back((**row)[i]);
+                out.push_back(child_buf_[i]);
             }
         } else {
-            auto val = evaluate_expr(*item.expr, schema_.get(), &**row, params_, subquery_eval_);
+            auto val = evaluate_expr(*item.expr, schema_.get(), &child_buf_, params_, subquery_eval_);
             if (!val) {
                 return std::unexpected(val.error());
             }
-            projected.push_back(std::move(*val));
+            out.push_back(std::move(*val));
         }
     }
-    return projected;
+    return true;
 }
 
 // ---- SortExecutor ----
@@ -2599,22 +2674,31 @@ Result<void> LimitExecutor::init()
 
 Result<std::optional<Tuple>> LimitExecutor::next()
 {
+    Tuple row;
+    auto ok = next_into(row);
+    if (!ok) return std::unexpected(ok.error());
+    if (!*ok) return std::nullopt;
+    return row;
+}
+
+Result<bool> LimitExecutor::next_into(Tuple& out)
+{
     if (limit_.has_value() && emitted_ >= *limit_) {
-        return std::nullopt;
+        return false;
     }
     while (skipped_ < offset_) {
-        auto row = child_->next();
-        if (!row || !row->has_value()) {
-            return row;
+        auto ok = child_->next_into(out);
+        if (!ok || !*ok) {
+            return ok;
         }
         ++skipped_;
     }
-    auto row = child_->next();
-    if (!row || !row->has_value()) {
-        return row;
+    auto ok = child_->next_into(out);
+    if (!ok || !*ok) {
+        return ok;
     }
     ++emitted_;
-    return row;
+    return true;
 }
 
 // ---- MaterializedScanExecutor ----
@@ -3079,7 +3163,16 @@ Result<void> HashAggregateExecutor::init()
                 ++st.count;
             } else if (fn->name == "sum" || fn->name == "avg") {
                 if (const auto* iv = std::get_if<int64_t>(&*val)) {
-                    st.sum_int += *iv;
+                    if (fn->name == "sum") {
+                        int64_t next_sum = 0;
+                        if (checked_add(st.sum_int, *iv, next_sum)) {
+                            return make_error(ErrorCode::InvalidArgument,
+                                              "Integer overflow in SUM()");
+                        }
+                        st.sum_int = next_sum;
+                    } else {
+                        st.sum_int += *iv;
+                    }
                     st.sum_double += static_cast<double>(*iv);
                 } else if (const auto* dv = std::get_if<double>(&*val)) {
                     st.has_double = true;
@@ -5136,6 +5229,27 @@ Result<QueryResult> QueryEngine::exec_select_with_ctes(const SelectStmt& stmt,
                                                        const std::vector<Value>* params,
                                                        const CteMap* outer_ctes)
 {
+    // Fast-path: vectorized ColumnBatch execution for eligible single-table sequential scans.
+    if (outer_ctes == nullptr && stmt.ctes.empty() && !stmt.table_name.empty() &&
+        stmt.joins.empty() && !stmt.from_table.has_value() && !stmt.distinct &&
+        stmt.having_clause == nullptr && stmt.order_by.empty()) {
+        auto table = catalog_->get_table(stmt.table_name);
+        if (table != nullptr) {
+            ExecutionContext vctx = make_exec_ctx(buffer_pool_, catalog_, txn_manager_, txn, params,
+                                                  nullptr, work_mem_bytes_, temp_dir_);
+            // Only dispatch when optimizer chooses SEQ_SCAN (don't bypass index scans!).
+            Optimizer optimizer(stats_catalog_);
+            const auto plan_choice = optimizer.choose_scan(
+                *table, stmt.where_clause.get(), &stmt.select_list, &stmt.order_by, stmt.limit,
+                !stmt.group_by.empty(), params, stmt.distinct);
+            if (plan_choice.strategy == ScanStrategy::SEQ_SCAN) {
+                if (auto vres = try_execute_vectorized(stmt, vctx, table, params); vres.has_value()) {
+                    return std::move(*vres);
+                }
+            }
+        }
+    }
+
     auto built = build_select_executor(stmt, txn, params, outer_ctes);
     if (!built) {
         return std::unexpected(built.error());
@@ -5145,15 +5259,16 @@ Result<QueryResult> QueryEngine::exec_select_with_ctes(const SelectStmt& stmt,
     res.columns = built->plan->output_columns();
     res.used_index = built->used_index;
 
+    Tuple scratch;
     while (true) {
-        auto row = built->plan->next();
-        if (!row) {
-            return std::unexpected(row.error());
+        auto ok = built->plan->next_into(scratch);
+        if (!ok) {
+            return std::unexpected(ok.error());
         }
-        if (!row->has_value()) {
+        if (!*ok) {
             break;
         }
-        res.rows.push_back(std::move(**row));
+        res.rows.push_back(scratch);
     }
     res.affected_rows = res.rows.size();
     return res;
@@ -5750,6 +5865,281 @@ bool checked_mul(int64_t a, int64_t b, int64_t& out) noexcept
     out = a * b;
     return false;
 #endif
+}
+
+Result<void> QueryEngine::bulk_load_rows(std::string_view table_name,
+                                         const std::vector<Tuple>& rows)
+{
+    auto table = catalog_->get_table(table_name);
+    if (table == nullptr) {
+        return make_error(ErrorCode::SemanticError, "Table does not exist: " + std::string(table_name));
+    }
+    if (rows.empty()) {
+        return {};
+    }
+
+    auto txn_res = txn_manager_->begin();
+    if (!txn_res) {
+        return std::unexpected(txn_res.error());
+    }
+    transaction::Transaction* txn = *txn_res;
+    ExecutionContext ctx =
+        make_exec_ctx(buffer_pool_, catalog_, txn_manager_, txn, nullptr, nullptr,
+                      work_mem_bytes_, temp_dir_);
+
+    // Open all indexes once for the bulk load.
+    std::vector<std::unique_ptr<index::BPlusTree>> trees;
+    trees.reserve(table->indexes.size());
+    for (std::size_t idx_pos = 0; idx_pos < table->indexes.size(); ++idx_pos) {
+        const auto& idx = table->indexes[idx_pos];
+        auto on_root = [cat = catalog_, tbl = table, idx_pos, txn](PageID new_root) {
+            return cat->update_index_root(*tbl, idx_pos, new_root, txn);
+        };
+        trees.push_back(std::make_unique<index::BPlusTree>(
+            buffer_pool_, idx.root_page_id, idx.key_type, idx.is_unique, txn_manager_, on_root, 0,
+            idx.tree_latch));
+    }
+
+    transaction::MvccHeader hdr{};
+    hdr.xmin = txn->txn_id;
+    hdr.xmax = INVALID_TXN_ID;
+    hdr.flags = 0;
+
+    for (const auto& row : rows) {
+        auto payload = serialize_tuple(row);
+        if (!payload) {
+            (void)txn_manager_->abort(*txn);
+            return std::unexpected(payload.error());
+        }
+        auto encoded = encode_mvcc_tuple(ctx, hdr, *payload);
+        if (!encoded) {
+            (void)txn_manager_->abort(*txn);
+            return std::unexpected(encoded.error());
+        }
+        auto rid = heap_insert_tuple(ctx, table.get(), *encoded);
+        if (!rid) {
+            (void)txn_manager_->abort(*txn);
+            return std::unexpected(rid.error());
+        }
+        for (std::size_t idx_pos = 0; idx_pos < table->indexes.size(); ++idx_pos) {
+            auto key = extract_index_key(table->indexes[idx_pos], row);
+            if (!key.has_value()) {
+                continue;
+            }
+            if (auto ir = trees[idx_pos]->insert(*key, *rid, txn); !ir) {
+                (void)txn_manager_->abort(*txn);
+                return std::unexpected(ir.error());
+            }
+        }
+    }
+
+    if (auto cr = txn_manager_->commit(*txn); !cr) {
+        return std::unexpected(cr.error());
+    }
+    return {};
+}
+
+std::optional<CompiledSelectPlan> QueryEngine::try_compile_select_plan(
+    const Statement& stmt, uint64_t catalog_epoch) const
+{
+    const auto* sel = std::get_if<SelectStmt>(&stmt);
+    if (sel == nullptr) {
+        return std::nullopt;
+    }
+    if (!sel->ctes.empty() || sel->distinct || sel->table_name.empty() || sel->from_table.has_value() ||
+        !sel->joins.empty() || !sel->group_by.empty() || sel->having_clause != nullptr ||
+        !sel->order_by.empty() || sel->offset.has_value() || sel->where_clause == nullptr) {
+        return std::nullopt;
+    }
+    auto table = catalog_->get_table(sel->table_name);
+    if (table == nullptr) {
+        return std::nullopt;
+    }
+
+    // Match simple WHERE col = $param
+    const auto* bin = std::get_if<BinaryExpr>(&sel->where_clause->node);
+    if (bin == nullptr || bin->op != BinaryOp::EQ || bin->left == nullptr || bin->right == nullptr) {
+        return std::nullopt;
+    }
+    const ColumnRefExpr* col_ref = std::get_if<ColumnRefExpr>(&bin->left->node);
+    const ParamExpr* param_expr = std::get_if<ParamExpr>(&bin->right->node);
+    if (col_ref == nullptr || param_expr == nullptr) {
+        col_ref = std::get_if<ColumnRefExpr>(&bin->right->node);
+        param_expr = std::get_if<ParamExpr>(&bin->left->node);
+    }
+    if (col_ref == nullptr || param_expr == nullptr) {
+        return std::nullopt;
+    }
+    auto col_idx_res = table->resolve_column(col_ref->table_name, col_ref->column_name);
+    if (!col_idx_res) {
+        return std::nullopt;
+    }
+    std::optional<std::size_t> matched_idx_pos;
+    for (std::size_t i = 0; i < table->indexes.size(); ++i) {
+        const auto& idx = table->indexes[i];
+        if (!idx.is_composite() && idx.is_unique && idx.column_index == *col_idx_res) {
+            matched_idx_pos = i;
+            break;
+        }
+    }
+    if (!matched_idx_pos.has_value()) {
+        return std::nullopt;
+    }
+
+    // Match simple projection list (* or column refs only).
+    CompiledSelectPlan plan{};
+    plan.catalog_epoch = catalog_epoch;
+    plan.table = table;
+    plan.index_pos = *matched_idx_pos;
+    plan.is_simple_pk_or_index_point_lookup = true;
+    plan.lookup_param_index = static_cast<int32_t>(param_expr->index);
+
+    for (const auto& item : sel->select_list) {
+        if (item.is_star) {
+            if (!item.star_table.empty() &&
+                to_lower_ascii(item.star_table) != to_lower_ascii(table->name)) {
+                return std::nullopt;
+            }
+            for (std::size_t i = 0; i < table->columns.size(); ++i) {
+                plan.projected_col_indices.push_back(i);
+                plan.output_columns.push_back(table->columns[i].name);
+            }
+        } else if (item.expr != nullptr) {
+            const auto* cr = std::get_if<ColumnRefExpr>(&item.expr->node);
+            if (cr == nullptr) {
+                return std::nullopt;
+            }
+            auto pi = table->resolve_column(cr->table_name, cr->column_name);
+            if (!pi) {
+                return std::nullopt;
+            }
+            plan.projected_col_indices.push_back(*pi);
+            plan.output_columns.push_back(item.alias.has_value() ? *item.alias
+                                                                 : table->columns[*pi].name);
+        } else {
+            return std::nullopt;
+        }
+    }
+    return plan;
+}
+
+Result<QueryResult> QueryEngine::exec_fast_point_lookup(
+    const CompiledSelectPlan& plan, const Value& bound_key, transaction::Transaction* txn) const
+{
+    QueryResult res{};
+    res.columns = plan.output_columns;
+    res.used_index = true;
+
+    if (plan.table == nullptr || plan.index_pos >= plan.table->indexes.size()) {
+        return make_error(ErrorCode::TxAborted, "Compiled plan invalidated by schema change");
+    }
+    if (is_null(bound_key)) {
+        return res;
+    }
+
+    const auto& idx = plan.table->indexes[plan.index_pos];
+    auto coerced = coerce_value(bound_key, idx.key_type);
+    if (!coerced.has_value()) {
+        return make_error(ErrorCode::SemanticError,
+                          "Cannot coerce lookup parameter to index key type");
+    }
+
+    ExecutionContext ctx =
+        make_exec_ctx(buffer_pool_, catalog_, txn_manager_, txn, nullptr, nullptr,
+                      work_mem_bytes_, temp_dir_);
+    if (txn_manager_ != nullptr && txn != nullptr) {
+        const uint64_t oid = table_oid(plan.table.get());
+        if (auto lk = txn_manager_->lock_manager().lock(
+                txn->txn_id, transaction::LockResource::table(oid), transaction::LockMode::IS);
+            !lk) {
+            return std::unexpected(lk.error());
+        }
+        if (txn->isolation_level == transaction::IsolationLevel::SERIALIZABLE) {
+            txn_manager_->mvcc_manager().record_siread_table(txn->txn_id, oid);
+        }
+    }
+
+    const PageID root_pid = catalog_->get_index_root_page(plan.table->name, plan.index_pos);
+    index::BPlusTree tree(buffer_pool_, root_pid, idx.key_type, idx.is_unique, txn_manager_,
+                          index::BPlusTree::RootChangeCallback{}, 0, idx.tree_latch);
+    auto found = tree.find(*coerced);
+    if (!found) {
+        return std::unexpected(found.error());
+    }
+    if (!found->has_value()) {
+        return res;
+    }
+
+    auto resolved = resolve_forwarded_rid(ctx, **found);
+    if (!resolved) {
+        return std::unexpected(resolved.error());
+    }
+    if (!resolved->has_value()) {
+        return res;
+    }
+
+    const RID head_rid = **resolved;
+    RID cur_rid = head_rid;
+    std::array<RID, 16> small_visited{};
+    std::size_t visited_count = 0;
+    while (cur_rid.is_valid()) {
+        bool seen = false;
+        for (std::size_t i = 0; i < visited_count; ++i) {
+            if (small_visited[i] == cur_rid) {
+                seen = true;
+                break;
+            }
+        }
+        if (seen) break;
+        if (visited_count < small_visited.size()) {
+            small_visited[visited_count++] = cur_rid;
+        }
+
+        auto guard = buffer_pool_->fetch_page_read(cur_rid.page_id);
+        if (!guard) {
+            return std::unexpected(guard.error());
+        }
+        storage::ConstSlottedPage sp(guard->data());
+        if (sp.is_slot_deleted(cur_rid.slot_id) || sp.is_slot_forwarded(cur_rid.slot_id)) {
+            break;
+        }
+        auto raw = sp.get_tuple(cur_rid.slot_id);
+        if (!raw) {
+            return std::unexpected(raw.error());
+        }
+        const auto hdr = transaction::MvccManager::decode_header(*raw);
+        if (txn_manager_ == nullptr ||
+            txn_manager_->mvcc_manager().is_visible(hdr, ctx.snapshot)) {
+            if (txn_manager_ != nullptr && txn != nullptr &&
+                txn->isolation_level == transaction::IsolationLevel::SERIALIZABLE) {
+                txn_manager_->mvcc_manager().record_siread_tuple(txn->txn_id, head_rid);
+            }
+            Tuple full_row;
+            if (auto dec = decode_mvcc_tuple_into(ctx, *raw, full_row); !dec) {
+                return std::unexpected(dec.error());
+            }
+            pad_tuple_to_schema(full_row, *plan.table);
+            Tuple projected;
+            projected.reserve(plan.projected_col_indices.size());
+            for (std::size_t ci : plan.projected_col_indices) {
+                projected.push_back(ci < full_row.size() ? full_row[ci] : Value{std::monostate{}});
+            }
+            res.rows.push_back(std::move(projected));
+            res.affected_rows = 1;
+            return res;
+        }
+        if (txn_manager_ != nullptr && txn != nullptr &&
+            txn->isolation_level == transaction::IsolationLevel::SERIALIZABLE) {
+            if (hdr.xmin != 0 && hdr.xmin != txn->txn_id) {
+                txn_manager_->mvcc_manager().on_read_newer_version(txn->txn_id, hdr.xmin);
+            }
+            if (hdr.xmax != INVALID_TXN_ID && hdr.xmax != txn->txn_id) {
+                txn_manager_->mvcc_manager().on_read_newer_version(txn->txn_id, hdr.xmax);
+            }
+        }
+        cur_rid = hdr.prev_version_rid;
+    }
+    return res;
 }
 
 } // namespace tinydb::query

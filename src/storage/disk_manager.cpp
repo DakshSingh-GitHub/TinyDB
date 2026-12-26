@@ -13,6 +13,7 @@
 #else
 #include <fcntl.h>
 #include <sys/file.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
@@ -383,17 +384,39 @@ Result<void> decrypt_page_slot(const crypto::Aes256Key& key, PageID page_id,
 DiskManager::DiskManager(std::filesystem::path db_path, std::filesystem::path wal_path,
                          NativeHandle db_fd, NativeHandle wal_fd, PageID num_pages,
                          uint64_t wal_size, bool read_only, bool encrypted,
-                         crypto::Aes256Key enc_key)
+                         crypto::Aes256Key enc_key, const std::byte* mmap_base,
+                         std::size_t mapped_bytes, NativeHandle mmap_handle)
     : db_path_(std::move(db_path))
     , wal_path_(std::move(wal_path))
     , db_fd_(db_fd)
     , wal_fd_(wal_fd)
+    , mmap_handle_(mmap_handle)
+    , mmap_base_(mmap_base)
+    , mapped_bytes_(mapped_bytes)
     , read_only_(read_only)
     , encrypted_(encrypted)
     , enc_key_(enc_key)
     , num_pages_(num_pages)
     , wal_size_(wal_size)
 {}
+
+void DiskManager::unmap_locked() noexcept
+{
+    if (mmap_base_ != nullptr) {
+#if defined(_WIN32)
+        ::UnmapViewOfFile(mmap_base_);
+        if (is_handle_valid(mmap_handle_)) {
+            ::CloseHandle(mmap_handle_);
+            mmap_handle_ = kInvalidHandle;
+        }
+#else
+        ::munmap(const_cast<std::byte*>(mmap_base_), mapped_bytes_);
+        (void)mmap_handle_;
+#endif
+        mmap_base_ = nullptr;
+        mapped_bytes_ = 0;
+    }
+}
 
 DiskManager::~DiskManager()
 {
@@ -403,6 +426,7 @@ DiskManager::~DiskManager()
 void DiskManager::close() noexcept
 {
     std::scoped_lock lock(db_mutex_, wal_mutex_);
+    unmap_locked();
     close_locked_handle(db_fd_);
     db_fd_ = kInvalidNativeHandle;
     close_locked_handle(wal_fd_);
@@ -412,7 +436,8 @@ void DiskManager::close() noexcept
 
 Result<std::unique_ptr<DiskManager>> DiskManager::open(const std::filesystem::path& db_path,
                                                        bool read_only,
-                                                       std::string_view encryption_key)
+                                                       std::string_view encryption_key,
+                                                       std::size_t mmap_size_bytes)
 {
     if (!read_only && db_path.has_parent_path()) {
         std::error_code ec;
@@ -667,9 +692,41 @@ Result<std::unique_ptr<DiskManager>> DiskManager::open(const std::filesystem::pa
         }
     }
 
+    const std::byte* mmap_base = nullptr;
+    std::size_t mapped_bytes = 0;
+    NativeHandle mmap_handle = kInvalidHandle;
+    if (!encrypted && mmap_size_bytes > 0 && num_pages > 0) {
+        const uint64_t db_total_bytes = static_cast<uint64_t>(num_pages) * PAGE_SIZE;
+        const std::size_t map_len =
+            static_cast<std::size_t>(std::min<uint64_t>(db_total_bytes, mmap_size_bytes));
+        if (map_len >= PAGE_SIZE) {
+#if defined(_WIN32)
+            const DWORD hi = static_cast<DWORD>((static_cast<uint64_t>(map_len) >> 32U) & 0xFFFFFFFFU);
+            const DWORD lo = static_cast<DWORD>(static_cast<uint64_t>(map_len) & 0xFFFFFFFFU);
+            HANDLE mapping = ::CreateFileMappingW(db_fd, nullptr, PAGE_READONLY, hi, lo, nullptr);
+            if (mapping != nullptr) {
+                void* view = ::MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, map_len);
+                if (view != nullptr) {
+                    mmap_handle = mapping;
+                    mmap_base = static_cast<const std::byte*>(view);
+                    mapped_bytes = map_len;
+                } else {
+                    ::CloseHandle(mapping);
+                }
+            }
+#else
+            void* view = ::mmap(nullptr, map_len, PROT_READ, MAP_SHARED, db_fd, 0);
+            if (view != MAP_FAILED) {
+                mmap_base = static_cast<const std::byte*>(view);
+                mapped_bytes = map_len;
+            }
+#endif
+        }
+    }
+
     return std::unique_ptr<DiskManager>(new DiskManager(
         db_path, std::move(wal_path), db_fd, wal_fd, num_pages, wal_bytes, read_only,
-        encrypted, derived_key));
+        encrypted, derived_key, mmap_base, mapped_bytes, mmap_handle));
 }
 
 Result<void> DiskManager::read_page(PageID page_id, std::span<std::byte, PAGE_SIZE> out)
@@ -696,7 +753,9 @@ Result<void> DiskManager::read_page(PageID page_id, std::span<std::byte, PAGE_SI
         }
     } else {
         const uint64_t offset = static_cast<uint64_t>(page_id) * static_cast<uint64_t>(PAGE_SIZE);
-        if (auto res = pread_all(db_fd_, out.data(), PAGE_SIZE, offset); !res) {
+        if (mmap_base_ != nullptr && offset + PAGE_SIZE <= mapped_bytes_) {
+            std::memcpy(out.data(), mmap_base_ + offset, PAGE_SIZE);
+        } else if (auto res = pread_all(db_fd_, out.data(), PAGE_SIZE, offset); !res) {
             return res;
         }
     }
@@ -931,7 +990,14 @@ Result<void> DiskManager::sync_wal()
     if (!is_handle_valid(wal_fd_)) {
         return make_error(ErrorCode::IOError, "WAL file is closed");
     }
+#if defined(__linux__)
+    if (::fdatasync(wal_fd_) != 0) {
+        return make_error(ErrorCode::IOError, errno_message("fdatasync failed on wal file"));
+    }
+    return {};
+#else
     return sync_handle(wal_fd_, "wal file");
+#endif
 }
 
 Result<void> DiskManager::truncate_wal(uint64_t size)

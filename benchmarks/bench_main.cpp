@@ -6,6 +6,7 @@
 #include <iostream>
 #include <random>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "tinydb/database.hpp"
@@ -195,6 +196,199 @@ int main()
     }
 
     print_metrics(all_metrics);
+
+    // 5. Concurrent 8-thread read benchmark (measures BufferPool sharding)
+    {
+        constexpr std::size_t kThreads = 8;
+        constexpr std::size_t kOpsPerThread = 2000;
+        std::vector<std::thread> threads;
+        std::vector<double> thread_ms(kThreads, 0.0);
+        threads.reserve(kThreads);
+        const auto t_start = std::chrono::steady_clock::now();
+        for (std::size_t t = 0; t < kThreads; ++t) {
+            threads.emplace_back([&, t]() {
+                auto sess = db.create_session();
+                std::mt19937_64 rng(9001 + t);
+                std::uniform_int_distribution<std::size_t> dist(1, kRowCount);
+                const auto s0 = std::chrono::steady_clock::now();
+                for (std::size_t i = 0; i < kOpsPerThread; ++i) {
+                    const std::size_t id = dist(rng);
+                    auto r = sess->execute("SELECT id, score FROM bench WHERE id = " +
+                                          std::to_string(id) + ";");
+                    if (!r || r->rows.size() != 1) {
+                        std::cerr << "Concurrent read failed\n";
+                        return;
+                    }
+                }
+                const auto s1 = std::chrono::steady_clock::now();
+                thread_ms[t] = std::chrono::duration<double, std::milli>(s1 - s0).count();
+            });
+        }
+        for (auto& th : threads) th.join();
+        const auto t_end = std::chrono::steady_clock::now();
+        const double total_ms = std::chrono::duration<double, std::milli>(t_end - t_start).count();
+        const double total_ops = static_cast<double>(kThreads * kOpsPerThread);
+        std::cout << "Concurrent Reads (8 threads, " << (kThreads * kOpsPerThread) << " ops): "
+                  << std::fixed << std::setprecision(0)
+                  << (total_ops / (total_ms / 1000.0)) << " ops/s ("
+                  << std::setprecision(1) << total_ms << " ms)\n";
+    }
+
+    // 6. PreparedStatement Benchmarks
+    {
+        auto sess = db.create_session();
+        std::vector<BenchMetrics> prep_metrics;
+        if (!sess->execute("CREATE TABLE bench_prep (id INT PRIMARY KEY, score INT NOT NULL, payload VARCHAR(64));")) {
+            std::cerr << "Prepared bench table setup failed\n";
+            return 1;
+        }
+        auto p_ins = sess->prepare("INSERT INTO bench_prep VALUES (?, ?, ?);");
+        auto p_sel = sess->prepare("SELECT id, score FROM bench_prep WHERE id = ?;");
+        auto p_rng = sess->prepare("SELECT id, score FROM bench_prep WHERE id >= ? AND id <= ?;");
+        auto p_upd = sess->prepare("UPDATE bench_prep SET score = score + 1 WHERE id = ?;");
+        if (!p_ins || !p_sel || !p_rng || !p_upd) {
+            std::cerr << "Failed to prepare benchmark statements\n";
+            return 1;
+        }
+
+        // 6a. Prepared inserts (10k batched)
+        {
+            std::vector<double> lats;
+            lats.reserve(kRowCount);
+            const auto t_start = std::chrono::steady_clock::now();
+            constexpr std::size_t kBatch = 100;
+            for (std::size_t base = 0; base < kRowCount; base += kBatch) {
+                (void)sess->execute("BEGIN;");
+                for (std::size_t j = 0; j < kBatch && base + j < kRowCount; ++j) {
+                    const int64_t id = static_cast<int64_t>(base + j + 1);
+                    const std::array<Value, 3> params{
+                        id, static_cast<int64_t>((id * 37) % 10000),
+                        std::string("row_payload_") + std::to_string(id)};
+                    const auto op0 = std::chrono::steady_clock::now();
+                    auto r = sess->execute_prepared(p_ins->id, params);
+                    const auto op1 = std::chrono::steady_clock::now();
+                    if (!r) {
+                        std::cerr << "Prepared insert failed: " << r.error().message << "\n";
+                        return 1;
+                    }
+                    lats.push_back(std::chrono::duration<double, std::micro>(op1 - op0).count());
+                }
+                (void)sess->execute("COMMIT;");
+            }
+            const auto t_end = std::chrono::steady_clock::now();
+            const double total_ms = std::chrono::duration<double, std::milli>(t_end - t_start).count();
+            prep_metrics.push_back(compute_metrics("Prepared Inserts (10k rows)", lats, total_ms));
+        }
+
+        // 6b. Prepared PK point lookups (5k)
+        {
+            std::mt19937_64 rng(12345);
+            std::uniform_int_distribution<int64_t> dist(1, static_cast<int64_t>(kRowCount));
+            std::vector<double> lats;
+            lats.reserve(kLookupCount);
+            const auto t_start = std::chrono::steady_clock::now();
+            for (std::size_t i = 0; i < kLookupCount; ++i) {
+                const std::array<Value, 1> params{dist(rng)};
+                const auto op0 = std::chrono::steady_clock::now();
+                auto r = sess->execute_prepared(p_sel->id, params);
+                const auto op1 = std::chrono::steady_clock::now();
+                if (!r || r->rows.size() != 1 || !r->used_index) {
+                    std::cerr << "Prepared point lookup failed\n";
+                    return 1;
+                }
+                lats.push_back(std::chrono::duration<double, std::micro>(op1 - op0).count());
+            }
+            const auto t_end = std::chrono::steady_clock::now();
+            const double total_ms = std::chrono::duration<double, std::milli>(t_end - t_start).count();
+            prep_metrics.push_back(compute_metrics("Prepared Point Lookups (5k)", lats, total_ms));
+        }
+
+        // 6c. Prepared range scans (1k x 25 rows)
+        {
+            std::mt19937_64 rng(67890);
+            std::uniform_int_distribution<int64_t> dist(1, static_cast<int64_t>(kRowCount - 25));
+            std::vector<double> lats;
+            lats.reserve(kRangeScanCount);
+            const auto t_start = std::chrono::steady_clock::now();
+            for (std::size_t i = 0; i < kRangeScanCount; ++i) {
+                const int64_t lo = dist(rng);
+                const std::array<Value, 2> params{lo, lo + 24};
+                const auto op0 = std::chrono::steady_clock::now();
+                auto r = sess->execute_prepared(p_rng->id, params);
+                const auto op1 = std::chrono::steady_clock::now();
+                if (!r || r->rows.size() != 25 || !r->used_index) {
+                    std::cerr << "Prepared range scan failed\n";
+                    return 1;
+                }
+                lats.push_back(std::chrono::duration<double, std::micro>(op1 - op0).count());
+            }
+            const auto t_end = std::chrono::steady_clock::now();
+            const double total_ms = std::chrono::duration<double, std::milli>(t_end - t_start).count();
+            prep_metrics.push_back(compute_metrics("Prepared Range Scans (25 rows)", lats, total_ms));
+        }
+
+        // 6d. Prepared point updates (2k)
+        {
+            std::mt19937_64 rng(54321);
+            std::uniform_int_distribution<int64_t> dist(1, static_cast<int64_t>(kRowCount));
+            std::vector<double> lats;
+            lats.reserve(kUpdateCount);
+            const auto t_start = std::chrono::steady_clock::now();
+            for (std::size_t i = 0; i < kUpdateCount; ++i) {
+                const std::array<Value, 1> params{dist(rng)};
+                const auto op0 = std::chrono::steady_clock::now();
+                auto r = sess->execute_prepared(p_upd->id, params);
+                const auto op1 = std::chrono::steady_clock::now();
+                if (!r || r->affected_rows != 1) {
+                    std::cerr << "Prepared update failed\n";
+                    return 1;
+                }
+                lats.push_back(std::chrono::duration<double, std::micro>(op1 - op0).count());
+            }
+            const auto t_end = std::chrono::steady_clock::now();
+            const double total_ms = std::chrono::duration<double, std::milli>(t_end - t_start).count();
+            prep_metrics.push_back(compute_metrics("Prepared Point Updates (2k)", lats, total_ms));
+        }
+
+        std::cout << "\nPreparedStatement Benchmarks:";
+        print_metrics(prep_metrics);
+    }
+
+    // 7. 50,000-row Analytical Scan + Filter + GROUP BY Aggregate Benchmark (Vectorized ColumnBatch)
+    {
+        auto sess = db.create_session();
+        if (!sess->execute("CREATE TABLE bench_agg (id INT, bucket INT, val INT, amt DOUBLE);")) {
+            std::cerr << "Analytical bench table setup failed\n";
+            return 1;
+        }
+        constexpr std::size_t kAggRows = 50000;
+        constexpr std::size_t kBatch = 500;
+        for (std::size_t base = 0; base < kAggRows; base += kBatch) {
+            (void)sess->execute("BEGIN;");
+            auto p_ins = sess->prepare("INSERT INTO bench_agg VALUES (?, ?, ?, ?);");
+            for (std::size_t j = 0; j < kBatch && base + j < kAggRows; ++j) {
+                const int64_t id = static_cast<int64_t>(base + j + 1);
+                const std::array<Value, 4> params{
+                    id, id % 16, (id * 17) % 1000, static_cast<double>((id * 31) % 5000) * 0.25};
+                (void)sess->execute_prepared(p_ins->id, params);
+            }
+            (void)sess->close_prepared(p_ins->id);
+            (void)sess->execute("COMMIT;");
+        }
+
+        const auto t0 = std::chrono::steady_clock::now();
+        auto agg_res = sess->execute(
+            "SELECT bucket, COUNT(*), SUM(val), AVG(amt), MIN(val), MAX(val) "
+            "FROM bench_agg WHERE val >= 200 AND amt < 1000.0 GROUP BY bucket;");
+        const auto t1 = std::chrono::steady_clock::now();
+        if (!agg_res || agg_res->rows.size() != 16) {
+            std::cerr << "Analytical benchmark query failed\n";
+            return 1;
+        }
+        const double agg_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        std::cout << "50k Analytical Scan+Filter+GROUP BY (Vectorized): "
+                  << std::fixed << std::setprecision(2) << agg_ms << " ms\n";
+    }
 
     db_res->reset();
     std::filesystem::remove(db_path);

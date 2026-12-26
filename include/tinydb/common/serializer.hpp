@@ -7,6 +7,7 @@
 #include <string_view>
 #include <vector>
 
+#include "tinydb/common/config.hpp"
 #include "tinydb/common/status.hpp"
 #include "tinydb/common/types.hpp"
 
@@ -56,7 +57,9 @@ public:
     [[nodiscard]] Result<std::string> read_string();
     [[nodiscard]] Result<RID> read_rid() noexcept;
     [[nodiscard]] Result<Value> read_value();
+    [[nodiscard]] Result<void> read_value_into(Value& out);
     [[nodiscard]] Result<Tuple> read_tuple();
+    [[nodiscard]] Result<void> read_tuple_into(Tuple& out);
 
     [[nodiscard]] std::size_t position() const noexcept { return offset_; }
     [[nodiscard]] std::size_t remaining() const noexcept { return buffer_.size() - offset_; }
@@ -70,8 +73,14 @@ private:
 [[nodiscard]] std::size_t serialized_tuple_size(const Tuple& tuple) noexcept;
 [[nodiscard]] Result<std::vector<std::byte>> serialize_tuple(const Tuple& tuple);
 [[nodiscard]] Result<Tuple> deserialize_tuple(std::span<const std::byte> data);
+[[nodiscard]] Result<void> deserialize_tuple_into(std::span<const std::byte> data, Tuple& out);
 
-// Standard IEEE 802.3 CRC32 checksum.
+// Standard IEEE 802.3 CRC32 checksum (Slice-by-8 accelerated).
 [[nodiscard]] uint32_t compute_crc32(std::span<const std::byte> data) noexcept;
+
+// Zero-copy IEEE 802.3 CRC32 over a PAGE_SIZE page treating bytes [0..8) (LSN)
+// and [checksum_offset..checksum_offset+2) as zero bytes without copying the page.
+[[nodiscard]] uint32_t compute_page_crc32_masked(
+    std::span<const std::byte, PAGE_SIZE> page, std::size_t checksum_offset) noexcept;
 
 } // namespace tinydb

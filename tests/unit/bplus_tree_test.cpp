@@ -8,6 +8,7 @@
 
 #include <gtest/gtest.h>
 
+#include "tinydb/common/serializer.hpp"
 #include "tinydb/index/bplus_tree.hpp"
 #include "tinydb/storage/buffer_pool.hpp"
 #include "tinydb/storage/disk_manager.hpp"
@@ -276,8 +277,13 @@ TEST(BPlusTree, DetectsCyclicLeafAndChildLinks)
         {
             auto g = pool.fetch_page_write(root_pid);
             ASSERT_TRUE(g.has_value());
-            // Header (32) + 1 INT64 key (1+8) + RID (6) = offset 47 for children[0].
-            std::memcpy(g->data().data() + 47, &root_pid, sizeof(root_pid));
+            uint16_t flags_leaf = 0;
+            std::memcpy(&flags_leaf, g->data().data() + 24, sizeof(flags_leaf));
+            const std::size_t child0_off =
+                (flags_leaf & BPlusTree::BTREE_FLAG_PACKED_FIXED) ? 32U
+                : (flags_leaf & BPlusTree::BTREE_FLAG_SLOTTED)    ? 36U
+                                                                   : 47U;
+            std::memcpy(g->data().data() + child0_off, &root_pid, sizeof(root_pid));
             // Clear page checksum so this test specifically exercises cycle detection.
             g->data()[30] = std::byte{0};
             g->data()[31] = std::byte{0};
@@ -293,6 +299,152 @@ TEST(BPlusTree, DetectsCyclicLeafAndChildLinks)
         auto next_res = it.next();
         ASSERT_FALSE(next_res.has_value());
         EXPECT_EQ(next_res.error().code, ErrorCode::CorruptPage);
+    }
+
+    std::filesystem::remove(path);
+    std::filesystem::remove(std::filesystem::path(path.string() + ".wal"));
+}
+
+TEST(BPlusTree, Phase7InPlacePackedFixedKeysInsertLookupDeleteSplitMerge)
+{
+    const auto path = temp_db_path("phase7_packed_fixed");
+    {
+        auto dm = DiskManager::open(path);
+        ASSERT_TRUE(dm.has_value());
+        BufferPool pool(dm->get(), 64);
+
+        // 1. INT64 unique tree: 10,000 keys with splits, lookups, descending scan, deletes & merges.
+        auto int_tree_res = BPlusTree::create(&pool, DataType::INT64, /*unique=*/true);
+        ASSERT_TRUE(int_tree_res.has_value());
+        BPlusTree& int_tree = *int_tree_res;
+
+        constexpr int64_t kCount = 10000;
+        for (int64_t k = 0; k < kCount; ++k) {
+            const int64_t key = (k * 2654435761LL) % kCount;
+            ASSERT_TRUE(int_tree.insert(Value{key}, RID{static_cast<PageID>(key / 100 + 1),
+                                                        static_cast<SlotID>(key % 100)})
+                            .has_value());
+        }
+        // Verify packed fixed-width flag is active on root/internal/leaf pages.
+        {
+            auto g = pool.fetch_page_read(int_tree.root_page_id());
+            ASSERT_TRUE(g.has_value());
+            uint16_t flags_leaf = 0;
+            std::memcpy(&flags_leaf, g->data().data() + 24, sizeof(flags_leaf));
+            EXPECT_NE(flags_leaf & BPlusTree::BTREE_FLAG_PACKED_FIXED, 0U);
+        }
+
+        EXPECT_EQ(*int_tree.count_entries(), static_cast<std::size_t>(kCount));
+        for (int64_t k = 0; k < kCount; k += 17) {
+            auto f = int_tree.find(Value{k});
+            ASSERT_TRUE(f.has_value());
+            ASSERT_TRUE(f->has_value());
+            EXPECT_EQ((*f)->page_id, static_cast<PageID>(k / 100 + 1));
+            EXPECT_EQ((*f)->slot_id, static_cast<SlotID>(k % 100));
+        }
+
+        // Descending range scan.
+        auto desc = int_tree.range_scan(Value{int64_t{500}}, Value{int64_t{520}}, true, true, true);
+        int64_t expected = 520;
+        while (true) {
+            auto item = desc.next();
+            ASSERT_TRUE(item.has_value());
+            if (!item->has_value()) break;
+            EXPECT_EQ(std::get<int64_t>((*item)->key), expected--);
+        }
+        EXPECT_EQ(expected, 499);
+
+        // Delete 8,000 keys to trigger merges/redistribution.
+        for (int64_t k = 0; k < 8000; ++k) {
+            auto rem = int_tree.remove(Value{k});
+            ASSERT_TRUE(rem.has_value());
+            EXPECT_TRUE(*rem);
+        }
+        EXPECT_EQ(*int_tree.count_entries(), 2000U);
+        EXPECT_FALSE(int_tree.find(Value{int64_t{42}})->has_value());
+        EXPECT_TRUE(int_tree.find(Value{int64_t{9500}})->has_value());
+
+        // 2. DOUBLE non-unique tree with duplicate keys.
+        auto dbl_tree_res = BPlusTree::create(&pool, DataType::DOUBLE, /*unique=*/false);
+        ASSERT_TRUE(dbl_tree_res.has_value());
+        BPlusTree& dbl_tree = *dbl_tree_res;
+        for (int i = 0; i < 400; ++i) {
+            ASSERT_TRUE(dbl_tree.insert(Value{static_cast<double>(i % 20) * 0.5},
+                                        RID{2, static_cast<SlotID>(i)})
+                            .has_value());
+        }
+        EXPECT_EQ(dbl_tree.find_all(Value{2.5})->size(), 20U);
+        EXPECT_TRUE(pool.flush_all().has_value());
+    }
+
+    std::filesystem::remove(path);
+    std::filesystem::remove(std::filesystem::path(path.string() + ".wal"));
+}
+
+TEST(BPlusTree, Phase7InPlaceSlottedVarcharCompactionAndRecovery)
+{
+    const auto path = temp_db_path("phase7_slotted_varchar");
+    {
+        auto dm = DiskManager::open(path);
+        ASSERT_TRUE(dm.has_value());
+        BufferPool pool(dm->get(), 32);
+
+        auto tree_res = BPlusTree::create(&pool, DataType::VARCHAR, /*unique=*/true);
+        ASSERT_TRUE(tree_res.has_value());
+        BPlusTree& tree = *tree_res;
+
+        // Verify slotted flag is active on VARCHAR leaf.
+        {
+            auto g = pool.fetch_page_read(tree.root_page_id());
+            ASSERT_TRUE(g.has_value());
+            uint16_t flags_leaf = 0;
+            std::memcpy(&flags_leaf, g->data().data() + 24, sizeof(flags_leaf));
+            EXPECT_NE(flags_leaf & BPlusTree::BTREE_FLAG_SLOTTED, 0U);
+        }
+
+        // Insert/delete cycles with 40-byte VARCHAR keys to force fragmentation & in-page compaction.
+        const std::string pad(32, 'x');
+        for (int i = 0; i < 40; ++i) {
+            const std::string key = "k_" + std::to_string(1000 + i) + "_" + pad;
+            ASSERT_TRUE(tree.insert(Value{key}, RID{1, static_cast<SlotID>(i)}).has_value());
+        }
+        for (int round = 0; round < 10; ++round) {
+            for (int i = 0; i < 30; ++i) {
+                const std::string key = "k_" + std::to_string(1000 + i) + "_" + pad;
+                ASSERT_TRUE(tree.remove(Value{key}).has_value());
+            }
+            for (int i = 0; i < 30; ++i) {
+                const std::string key = "k_" + std::to_string(1000 + i) + "_" + pad;
+                ASSERT_TRUE(tree.insert(Value{key}, RID{static_cast<PageID>(round + 2),
+                                                         static_cast<SlotID>(i)})
+                                .has_value());
+            }
+        }
+        EXPECT_EQ(*tree.count_entries(), 40U);
+
+        // Verify physiological apply_leaf_insert / apply_leaf_delete directly on slotted page bytes.
+        std::array<std::byte, PAGE_SIZE> page_copy{};
+        {
+            auto g = pool.fetch_page_read(tree.root_page_id());
+            ASSERT_TRUE(g.has_value());
+            std::memcpy(page_copy.data(), g->data().data(), PAGE_SIZE);
+        }
+        const Value rec_key{std::string{"zzz_recovery_key_"} + pad};
+        const RID rec_rid{99, 7};
+        std::vector<std::byte> entry(serialized_value_size(rec_key) + 6);
+        BinaryWriter ew(entry);
+        ASSERT_TRUE(ew.write_value(rec_key).has_value());
+        ASSERT_TRUE(ew.write_rid(rec_rid).has_value());
+
+        ASSERT_TRUE(BPlusTree::apply_leaf_insert(page_copy, entry).has_value());
+        ASSERT_TRUE(BPlusTree::apply_leaf_delete(page_copy, entry).has_value());
+        {
+            auto g = pool.fetch_page_write(tree.root_page_id());
+            ASSERT_TRUE(g.has_value());
+            std::memcpy(g->data().data(), page_copy.data(), PAGE_SIZE);
+        }
+        EXPECT_EQ(*tree.count_entries(), 40U);
+        EXPECT_FALSE(tree.find(rec_key)->has_value());
     }
 
     std::filesystem::remove(path);

@@ -28,7 +28,7 @@ public:
 
     [[nodiscard]] static Result<std::unique_ptr<DiskManager>> open(
         const std::filesystem::path& db_path, bool read_only = false,
-        std::string_view encryption_key = {});
+        std::string_view encryption_key = {}, std::size_t mmap_size_bytes = 0);
 
     [[nodiscard]] Result<void> read_page(PageID page_id, std::span<std::byte, PAGE_SIZE> out);
     [[nodiscard]] Result<void> write_page(PageID page_id,
@@ -51,6 +51,7 @@ public:
     [[nodiscard]] const std::filesystem::path& wal_path() const noexcept { return wal_path_; }
     [[nodiscard]] bool is_read_only() const noexcept { return read_only_; }
     [[nodiscard]] bool is_encrypted() const noexcept { return encrypted_; }
+    [[nodiscard]] std::size_t mapped_bytes() const noexcept { return mapped_bytes_; }
 
     void close() noexcept;
 
@@ -65,12 +66,18 @@ private:
 
     DiskManager(std::filesystem::path db_path, std::filesystem::path wal_path, NativeHandle db_fd,
                 NativeHandle wal_fd, PageID num_pages, uint64_t wal_size, bool read_only,
-                bool encrypted, crypto::Aes256Key enc_key);
+                bool encrypted, crypto::Aes256Key enc_key, const std::byte* mmap_base,
+                std::size_t mapped_bytes, NativeHandle mmap_handle = kInvalidHandle);
+
+    void unmap_locked() noexcept;
 
     std::filesystem::path db_path_;
     std::filesystem::path wal_path_;
     NativeHandle db_fd_{kInvalidHandle};
     NativeHandle wal_fd_{kInvalidHandle};
+    NativeHandle mmap_handle_{kInvalidHandle};
+    const std::byte* mmap_base_{nullptr};
+    std::size_t mapped_bytes_{0};
     bool read_only_{false};
     bool encrypted_{false};
     crypto::Aes256Key enc_key_{};

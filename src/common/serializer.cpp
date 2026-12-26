@@ -9,9 +9,9 @@ namespace tinydb {
 
 namespace {
 
-constexpr std::array<uint32_t, 256> make_crc32_table() noexcept
+constexpr std::array<std::array<uint32_t, 256>, 8> make_crc32_tables() noexcept
 {
-    std::array<uint32_t, 256> table{};
+    std::array<std::array<uint32_t, 256>, 8> tables{};
     for (uint32_t i = 0; i < 256; ++i) {
         uint32_t c = i;
         for (int k = 0; k < 8; ++k) {
@@ -21,21 +21,70 @@ constexpr std::array<uint32_t, 256> make_crc32_table() noexcept
                 c >>= 1U;
             }
         }
-        table[i] = c;
+        tables[0][i] = c;
     }
-    return table;
+    for (std::size_t t = 1; t < 8; ++t) {
+        for (uint32_t i = 0; i < 256; ++i) {
+            const uint32_t prev = tables[t - 1][i];
+            tables[t][i] = (prev >> 8U) ^ tables[0][prev & 0xFFU];
+        }
+    }
+    return tables;
 }
 
-inline constexpr auto kCrc32Table = make_crc32_table();
+inline constexpr auto kCrc32Tables = make_crc32_tables();
+
+inline uint32_t crc32_update(uint32_t crc, const std::byte* ptr, std::size_t len) noexcept
+{
+    while (len >= 8) {
+        uint32_t lo = 0;
+        uint32_t hi = 0;
+        std::memcpy(&lo, ptr, sizeof(uint32_t));
+        std::memcpy(&hi, ptr + 4, sizeof(uint32_t));
+        if constexpr (std::endian::native == std::endian::big) {
+            lo = std::byteswap(lo);
+            hi = std::byteswap(hi);
+        }
+        crc ^= lo;
+        crc = kCrc32Tables[7][crc & 0xFFU] ^
+              kCrc32Tables[6][(crc >> 8U) & 0xFFU] ^
+              kCrc32Tables[5][(crc >> 16U) & 0xFFU] ^
+              kCrc32Tables[4][(crc >> 24U) & 0xFFU] ^
+              kCrc32Tables[3][hi & 0xFFU] ^
+              kCrc32Tables[2][(hi >> 8U) & 0xFFU] ^
+              kCrc32Tables[1][(hi >> 16U) & 0xFFU] ^
+              kCrc32Tables[0][(hi >> 24U) & 0xFFU];
+        ptr += 8;
+        len -= 8;
+    }
+    while (len > 0) {
+        const auto byte_val = static_cast<uint8_t>(*ptr++);
+        crc = kCrc32Tables[0][(crc ^ byte_val) & 0xFFU] ^ (crc >> 8U);
+        --len;
+    }
+    return crc;
+}
 
 } // namespace
 
 uint32_t compute_crc32(std::span<const std::byte> data) noexcept
 {
+    return crc32_update(0xFFFFFFFFU, data.data(), data.size()) ^ 0xFFFFFFFFU;
+}
+
+uint32_t compute_page_crc32_masked(std::span<const std::byte, PAGE_SIZE> page,
+                                   std::size_t checksum_offset) noexcept
+{
+    static constexpr std::array<std::byte, 8> kZero8{};
     uint32_t crc = 0xFFFFFFFFU;
-    for (std::byte b : data) {
-        const auto byte_val = static_cast<uint8_t>(b);
-        crc = kCrc32Table[(crc ^ byte_val) & 0xFFU] ^ (crc >> 8U);
+    crc = crc32_update(crc, kZero8.data(), 8);
+    if (checksum_offset >= 8 && checksum_offset + 2 <= PAGE_SIZE) {
+        crc = crc32_update(crc, page.data() + 8, checksum_offset - 8);
+        crc = crc32_update(crc, kZero8.data(), 2);
+        crc = crc32_update(crc, page.data() + checksum_offset + 2,
+                           PAGE_SIZE - (checksum_offset + 2));
+    } else {
+        crc = crc32_update(crc, page.data() + 8, PAGE_SIZE - 8);
     }
     return crc ^ 0xFFFFFFFFU;
 }
@@ -444,10 +493,139 @@ Result<std::vector<std::byte>> serialize_tuple(const Tuple& tuple)
     return out;
 }
 
+Result<void> BinaryReader::read_value_into(Value& out)
+{
+    auto tag = read_u8();
+    if (!tag) {
+        return std::unexpected(tag.error());
+    }
+    switch (static_cast<DataType>(*tag)) {
+    case DataType::NULL_TYPE:
+        out = std::monostate{};
+        return {};
+    case DataType::INT64: {
+        auto v = read_i64();
+        if (!v) return std::unexpected(v.error());
+        out = *v;
+        return {};
+    }
+    case DataType::DOUBLE: {
+        auto v = read_f64();
+        if (!v) return std::unexpected(v.error());
+        out = *v;
+        return {};
+    }
+    case DataType::VARCHAR: {
+        auto len = read_u32();
+        if (!len) return std::unexpected(len.error());
+        if (remaining() < *len) {
+            return make_error(ErrorCode::CorruptPage, "BinaryReader unexpected EOF reading string");
+        }
+        if (auto* existing = std::get_if<std::string>(&out)) {
+            existing->resize(*len);
+            if (*len > 0) {
+                std::memcpy(existing->data(), buffer_.data() + offset_, *len);
+                offset_ += *len;
+            }
+        } else {
+            std::string s(*len, '\0');
+            if (*len > 0) {
+                std::memcpy(s.data(), buffer_.data() + offset_, *len);
+                offset_ += *len;
+            }
+            out = std::move(s);
+        }
+        return {};
+    }
+    case DataType::BOOL: {
+        auto v = read_bool();
+        if (!v) return std::unexpected(v.error());
+        out = *v;
+        return {};
+    }
+    case DataType::BLOB: {
+        auto len = read_u32();
+        if (!len) return std::unexpected(len.error());
+        auto bytes = read_bytes(*len);
+        if (!bytes) return std::unexpected(bytes.error());
+        if (auto* existing = std::get_if<BlobValue>(&out)) {
+            existing->data.resize(*len);
+            if (*len > 0) {
+                std::memcpy(existing->data.data(), bytes->data(), *len);
+            }
+        } else {
+            BlobValue blob;
+            if (*len > 0) {
+                blob.data.resize(*len);
+                std::memcpy(blob.data.data(), bytes->data(), *len);
+            }
+            out = std::move(blob);
+        }
+        return {};
+    }
+    case DataType::TIMESTAMP: {
+        auto v = read_i64();
+        if (!v) return std::unexpected(v.error());
+        out = TimestampValue{*v};
+        return {};
+    }
+    case DataType::DATE: {
+        auto v = read_u32();
+        if (!v) return std::unexpected(v.error());
+        out = DateValue{static_cast<int32_t>(*v)};
+        return {};
+    }
+    case DataType::JSON: {
+        auto len = read_u32();
+        if (!len) return std::unexpected(len.error());
+        if (remaining() < *len) {
+            return make_error(ErrorCode::CorruptPage, "BinaryReader unexpected EOF reading string");
+        }
+        if (auto* existing = std::get_if<JsonValue>(&out)) {
+            existing->json.resize(*len);
+            if (*len > 0) {
+                std::memcpy(existing->json.data(), buffer_.data() + offset_, *len);
+                offset_ += *len;
+            }
+        } else {
+            std::string s(*len, '\0');
+            if (*len > 0) {
+                std::memcpy(s.data(), buffer_.data() + offset_, *len);
+                offset_ += *len;
+            }
+            out = JsonValue{std::move(s)};
+        }
+        return {};
+    }
+    }
+    return make_error(ErrorCode::CorruptPage, "Unknown Value type tag in stream");
+}
+
+Result<void> BinaryReader::read_tuple_into(Tuple& out)
+{
+    auto count = read_u16();
+    if (!count) {
+        return std::unexpected(count.error());
+    }
+    out.resize(*count);
+    for (uint16_t i = 0; i < *count; ++i) {
+        if (auto r = read_value_into(out[i]); !r) {
+            return r;
+        }
+    }
+    return {};
+}
+
 Result<Tuple> deserialize_tuple(std::span<const std::byte> data)
 {
     BinaryReader reader(data);
     return reader.read_tuple();
+}
+
+Result<void> deserialize_tuple_into(std::span<const std::byte> data, Tuple& out)
+{
+    BinaryReader reader(data);
+    return reader.read_tuple_into(out);
 }
 
 } // namespace tinydb

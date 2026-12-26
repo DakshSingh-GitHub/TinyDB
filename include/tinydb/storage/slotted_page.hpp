@@ -135,4 +135,15 @@ void update_heap_page_checksum(std::span<std::byte, PAGE_SIZE> page_bytes) noexc
 [[nodiscard]] bool verify_heap_page_checksum(
     std::span<const std::byte, PAGE_SIZE> page_bytes) noexcept;
 
+// Updates checksum for either a Heap page (offset 26) OR a B+Tree page (offset 30)
+// right before DiskManager::write_page().
+void update_page_checksum_for_io(PageID page_id,
+                                 std::span<std::byte, PAGE_SIZE> page_bytes) noexcept;
+
+// Verifies checksum for either a Heap page (offset 26) OR a B+Tree page (offset 30)
+// right after DiskManager::read_page(). Returns true for legacy v1 pages (stored == 0)
+// and overflow/catalog pages.
+[[nodiscard]] bool verify_page_checksum_for_io(
+    PageID page_id, std::span<const std::byte, PAGE_SIZE> page_bytes) noexcept;
+
 } // namespace tinydb::storage
