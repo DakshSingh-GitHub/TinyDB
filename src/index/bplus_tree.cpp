@@ -585,6 +585,61 @@ Result<PageID> BPlusTree::find_leftmost_leaf() const
     return res->second.page_id;
 }
 
+Result<std::pair<storage::ReadPageGuard, BPlusTree::Node>>
+BPlusTree::find_rightmost_leaf_crabbed() const
+{
+    constexpr std::size_t kMaxTreeDepth = 64;
+    std::unordered_set<PageID> visited;
+    std::shared_lock<std::shared_mutex> tree_lk(*tree_latch_);
+    PageID cur_id = root_page_id_;
+    if (cur_id == INVALID_PAGE_ID) {
+        return make_error(ErrorCode::CorruptPage, "B+ Tree has INVALID_PAGE_ID root");
+    }
+
+    auto cur_guard = buffer_pool_->fetch_page_read(cur_id);
+    if (!cur_guard) {
+        return std::unexpected(cur_guard.error());
+    }
+    visited.insert(cur_id);
+
+    while (true) {
+        auto node = parse_node(cur_id, cur_guard->data());
+        if (!node) {
+            return std::unexpected(node.error());
+        }
+        if (node->is_leaf) {
+            return std::make_pair(std::move(*cur_guard), std::move(*node));
+        }
+        if (node->children.empty()) {
+            return make_error(ErrorCode::CorruptPage, "Internal B+ Tree node has no children");
+        }
+        const PageID child_id = node->children.back();
+        if (!visited.insert(child_id).second || visited.size() > kMaxTreeDepth) {
+            return make_error(ErrorCode::CorruptPage,
+                              "Cycle or excessive depth in B+ Tree traversal");
+        }
+
+        auto child_guard = buffer_pool_->fetch_page_read(child_id);
+        if (!child_guard) {
+            return std::unexpected(child_guard.error());
+        }
+        cur_guard = std::move(child_guard);
+        cur_id = child_id;
+        if (tree_lk.owns_lock()) {
+            tree_lk.unlock();
+        }
+    }
+}
+
+Result<PageID> BPlusTree::find_rightmost_leaf() const
+{
+    auto res = find_rightmost_leaf_crabbed();
+    if (!res) {
+        return std::unexpected(res.error());
+    }
+    return res->second.page_id;
+}
+
 // ---- Lookup ----
 
 Result<std::optional<RID>> BPlusTree::find(const Value& key) const
@@ -1396,13 +1451,14 @@ Result<void> BPlusTree::handle_underflow(
 BPlusTree::RangeIterator::RangeIterator(const BPlusTree* tree, PageID start_leaf,
                                         std::optional<Value> low, std::optional<Value> high,
                                         bool low_inclusive, bool high_inclusive,
-                                        std::optional<Error> init_error)
+                                        std::optional<Error> init_error, bool descending)
     : tree_(tree)
     , current_leaf_(start_leaf)
     , low_(std::move(low))
     , high_(std::move(high))
     , low_inclusive_(low_inclusive)
     , high_inclusive_(high_inclusive)
+    , descending_(descending)
     , done_(start_leaf == INVALID_PAGE_ID && !init_error.has_value())
     , init_error_(std::move(init_error))
 {}
@@ -1431,8 +1487,9 @@ Result<void> BPlusTree::RangeIterator::load_leaf(PageID page_id)
     }
     current_leaf_ = page_id;
     next_leaf_ = leaf->next_page_id;
+    prev_leaf_ = leaf->prev_page_id;
     current_entries_ = std::move(leaf->leaf_entries);
-    current_index_ = 0;
+    current_index_ = descending_ ? current_entries_.size() : 0;
     return {};
 }
 
@@ -1453,7 +1510,19 @@ Result<std::optional<IndexEntry>> BPlusTree::RangeIterator::next()
         if (auto res = load_leaf(current_leaf_); !res) {
             return std::unexpected(res.error());
         }
-        if (low_.has_value()) {
+        if (descending_) {
+            if (high_.has_value()) {
+                auto it = std::upper_bound(
+                    current_entries_.begin(), current_entries_.end(), *high_,
+                    [](const Value& bound, const IndexEntry& e) {
+                        return compare_keys(bound, e.key) < 0;
+                    });
+                current_index_ =
+                    static_cast<std::size_t>(std::distance(current_entries_.begin(), it));
+            } else {
+                current_index_ = current_entries_.size();
+            }
+        } else if (low_.has_value()) {
             // Fast-forward within the starting leaf via binary search.
             auto it = std::lower_bound(
                 current_entries_.begin(), current_entries_.end(), *low_,
@@ -1466,40 +1535,86 @@ Result<std::optional<IndexEntry>> BPlusTree::RangeIterator::next()
     }
 
     while (!done_) {
-        while (current_index_ < current_entries_.size()) {
-            const IndexEntry& entry = current_entries_[current_index_++];
-            if (low_.has_value()) {
-                const int cmp_low = compare_keys(entry.key, *low_);
-                if (cmp_low < 0 || (!low_inclusive_ && cmp_low == 0)) {
-                    continue;
+        if (descending_) {
+            while (current_index_ > 0) {
+                const IndexEntry& entry = current_entries_[--current_index_];
+                if (high_.has_value()) {
+                    const int cmp_high = compare_keys(entry.key, *high_);
+                    if (cmp_high > 0 || (!high_inclusive_ && cmp_high == 0)) {
+                        continue;
+                    }
                 }
-            }
-            if (high_.has_value()) {
-                const int cmp_high = compare_keys(entry.key, *high_);
-                if (cmp_high > 0 || (!high_inclusive_ && cmp_high == 0)) {
-                    done_ = true;
-                    return std::nullopt;
+                if (low_.has_value()) {
+                    const int cmp_low = compare_keys(entry.key, *low_);
+                    if (cmp_low < 0 || (!low_inclusive_ && cmp_low == 0)) {
+                        done_ = true;
+                        return std::nullopt;
+                    }
                 }
+                return entry;
             }
-            return entry;
-        }
-        if (next_leaf_ == INVALID_PAGE_ID) {
-            done_ = true;
-            return std::nullopt;
-        }
-        if (auto res = load_leaf(next_leaf_); !res) {
-            return std::unexpected(res.error());
+            if (prev_leaf_ == INVALID_PAGE_ID) {
+                done_ = true;
+                return std::nullopt;
+            }
+            if (auto res = load_leaf(prev_leaf_); !res) {
+                return std::unexpected(res.error());
+            }
+        } else {
+            while (current_index_ < current_entries_.size()) {
+                const IndexEntry& entry = current_entries_[current_index_++];
+                if (low_.has_value()) {
+                    const int cmp_low = compare_keys(entry.key, *low_);
+                    if (cmp_low < 0 || (!low_inclusive_ && cmp_low == 0)) {
+                        continue;
+                    }
+                }
+                if (high_.has_value()) {
+                    const int cmp_high = compare_keys(entry.key, *high_);
+                    if (cmp_high > 0 || (!high_inclusive_ && cmp_high == 0)) {
+                        done_ = true;
+                        return std::nullopt;
+                    }
+                }
+                return entry;
+            }
+            if (next_leaf_ == INVALID_PAGE_ID) {
+                done_ = true;
+                return std::nullopt;
+            }
+            if (auto res = load_leaf(next_leaf_); !res) {
+                return std::unexpected(res.error());
+            }
         }
     }
     return std::nullopt;
 }
 
 BPlusTree::RangeIterator BPlusTree::range_scan(std::optional<Value> low, std::optional<Value> high,
-                                               bool low_inclusive, bool high_inclusive) const
+                                               bool low_inclusive, bool high_inclusive,
+                                               bool descending) const
 {
     PageID start_leaf = INVALID_PAGE_ID;
     std::optional<Error> init_error;
-    if (low.has_value()) {
+    if (descending) {
+        if (high.has_value()) {
+            auto res = find_leaf_page(
+                CompositeKey{*high, RID{std::numeric_limits<PageID>::max(),
+                                        std::numeric_limits<SlotID>::max()}});
+            if (res) {
+                start_leaf = *res;
+            } else {
+                init_error = res.error();
+            }
+        } else {
+            auto res = find_rightmost_leaf();
+            if (res) {
+                start_leaf = *res;
+            } else {
+                init_error = res.error();
+            }
+        }
+    } else if (low.has_value()) {
         auto res = find_leaf_page(CompositeKey{*low, RID{0, 0}});
         if (res) {
             start_leaf = *res;
@@ -1515,7 +1630,7 @@ BPlusTree::RangeIterator BPlusTree::range_scan(std::optional<Value> low, std::op
         }
     }
     return RangeIterator(this, start_leaf, std::move(low), std::move(high), low_inclusive,
-                         high_inclusive, std::move(init_error));
+                         high_inclusive, std::move(init_error), descending);
 }
 
 Result<std::size_t> BPlusTree::count_entries() const

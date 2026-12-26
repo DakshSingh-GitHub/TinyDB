@@ -32,6 +32,9 @@ export const OpCode = {
   PREPARE_STMT: 0x0e,
   EXEC_PREPARED: 0x0f,
   CLOSE_STMT: 0x10,
+  QUERY_STREAM: 0x11,
+  FETCH_BATCH: 0x12,
+  CLOSE_CURSOR: 0x13,
 
   // Responses
   PONG: 0x81,
@@ -44,6 +47,9 @@ export const OpCode = {
   DB_USERS_RESPONSE: 0x88,
   STMT_PREPARED: 0x89,
   STMT_CLOSED: 0x8a,
+  STREAM_OPENED: 0x8b,
+  BATCH_DATA: 0x8c,
+  CURSOR_CLOSED: 0x8d,
   ERROR: 0xff,
 } as const;
 
@@ -88,6 +94,23 @@ export type WireResponse =
     }
   | {
       type: "STMT_CLOSED";
+    }
+  | {
+      type: "STREAM_OPENED";
+      cursorId: number;
+      usedIndex: boolean;
+      elapsedMs: number;
+      hasMore: boolean;
+      columns: string[];
+      rows: WireCell[][];
+    }
+  | {
+      type: "BATCH_DATA";
+      hasMore: boolean;
+      rows: WireCell[][];
+    }
+  | {
+      type: "CURSOR_CLOSED";
     }
   | {
       type: "ERROR";
@@ -222,6 +245,26 @@ export function buildCloseStmtFrame(stmtId: bigint | number): Buffer {
   const buf = Buffer.allocUnsafe(8);
   buf.writeBigInt64BE(BigInt(stmtId), 0);
   return encodeFrame(OpCode.CLOSE_STMT, buf);
+}
+
+export function buildQueryStreamFrame(sql: string, batchSize = 1000): Buffer {
+  const sqlBuf = encodeString(sql);
+  const sizeBuf = Buffer.allocUnsafe(4);
+  sizeBuf.writeInt32BE(batchSize, 0);
+  return encodeFrame(OpCode.QUERY_STREAM, Buffer.concat([sqlBuf, sizeBuf]));
+}
+
+export function buildFetchBatchFrame(cursorId: bigint | number, batchSize = 1000): Buffer {
+  const buf = Buffer.allocUnsafe(12);
+  buf.writeBigInt64BE(BigInt(cursorId), 0);
+  buf.writeInt32BE(batchSize, 8);
+  return encodeFrame(OpCode.FETCH_BATCH, buf);
+}
+
+export function buildCloseCursorFrame(cursorId: bigint | number): Buffer {
+  const buf = Buffer.allocUnsafe(8);
+  buf.writeBigInt64BE(BigInt(cursorId), 0);
+  return encodeFrame(OpCode.CLOSE_CURSOR, buf);
 }
 
 class PayloadReader {
@@ -506,6 +549,35 @@ export function decodeResponseFrame(opCode: number, payload: Buffer): WireRespon
       reader.ensureConsumed("STMT_CLOSED");
       return { type: "STMT_CLOSED" };
     }
+    case OpCode.STREAM_OPENED: {
+      const cursorId = reader.readInt64Number();
+      const usedIndex = reader.readByte() !== 0;
+      const elapsedMs = reader.readDouble();
+      const hasMore = reader.readByte() !== 0;
+      const colCount = reader.readNonNegativeInt32("numCols");
+      const columns: string[] = [];
+      for (let c = 0; c < colCount; c++) {
+        columns.push(reader.readString());
+      }
+      const rowCount = reader.readNonNegativeInt32("numRows");
+      const rows: WireCell[][] = [];
+      for (let r = 0; r < rowCount; r++) {
+        const row: WireCell[] = [];
+        for (let c = 0; c < colCount; c++) {
+          row.push(readWireCell(reader));
+        }
+        rows.push(row);
+      }
+      reader.ensureConsumed("STREAM_OPENED");
+      return { type: "STREAM_OPENED", cursorId, usedIndex, elapsedMs, hasMore, columns, rows };
+    }
+    case OpCode.BATCH_DATA: {
+      throw new WireProtocolError("Use decodeBatchDataFrame(payload, numCols) for BATCH_DATA");
+    }
+    case OpCode.CURSOR_CLOSED: {
+      reader.ensureConsumed("CURSOR_CLOSED");
+      return { type: "CURSOR_CLOSED" };
+    }
     case OpCode.ERROR: {
       const errorCode = reader.readInt32();
       const message = reader.readString();
@@ -515,4 +587,23 @@ export function decodeResponseFrame(opCode: number, payload: Buffer): WireRespon
     default:
       throw new WireProtocolError(`Unexpected response OpCode: 0x${opCode.toString(16)}`);
   }
+}
+
+export function decodeBatchDataFrame(
+  payload: Buffer,
+  numCols: number
+): { type: "BATCH_DATA"; hasMore: boolean; rows: WireCell[][] } {
+  const reader = new PayloadReader(payload);
+  const hasMore = reader.readByte() !== 0;
+  const rowCount = reader.readNonNegativeInt32("numRows");
+  const rows: WireCell[][] = [];
+  for (let r = 0; r < rowCount; r++) {
+    const row: WireCell[] = [];
+    for (let c = 0; c < numCols; c++) {
+      row.push(readWireCell(reader));
+    }
+    rows.push(row);
+  }
+  reader.ensureConsumed("BATCH_DATA");
+  return { type: "BATCH_DATA", hasMore, rows };
 }

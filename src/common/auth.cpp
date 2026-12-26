@@ -453,6 +453,17 @@ Result<void> authorize_statement(const AuthPrincipal& principal, const query::St
                                       "VACUUM requires admin privileges");
                 }
                 return {};
+            } else if constexpr (std::is_same_v<T, query::AnalyzeStmt>) {
+                if (s.table_name.has_value()) {
+                    if (auto r = check_internal(*s.table_name); !r) {
+                        return r;
+                    }
+                }
+                if (!principal.is_privileged()) {
+                    return make_error(ErrorCode::PermissionDenied,
+                                      "ANALYZE requires admin privileges");
+                }
+                return {};
             } else if constexpr (std::is_same_v<T, query::PrepareTransactionStmt> ||
                                  std::is_same_v<T, query::CommitPreparedStmt> ||
                                  std::is_same_v<T, query::RollbackPreparedStmt>) {

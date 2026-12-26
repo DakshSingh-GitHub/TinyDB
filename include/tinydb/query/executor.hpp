@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -14,6 +15,7 @@
 #include "tinydb/index/bplus_tree.hpp"
 #include "tinydb/query/ast.hpp"
 #include "tinydb/query/catalog.hpp"
+#include "tinydb/query/statistics.hpp"
 #include "tinydb/storage/buffer_pool.hpp"
 #include "tinydb/transaction/mvcc.hpp"
 #include "tinydb/transaction/transaction_manager.hpp"
@@ -39,6 +41,8 @@ struct ExecutionContext {
     transaction::Snapshot snapshot{};
     const std::vector<Value>* params{nullptr};
     const SubqueryEvaluator* subquery_eval{nullptr};
+    std::size_t work_mem_bytes{4 * 1024 * 1024};
+    std::filesystem::path temp_dir{};
 };
 
 [[nodiscard]] Result<Value> evaluate_expr(const Expr& expr, const TableInfo* schema,
@@ -82,7 +86,7 @@ class IndexScanExecutor : public Executor {
 public:
     IndexScanExecutor(ExecutionContext ctx, std::shared_ptr<const TableInfo> table,
                       IndexInfo index_info, std::optional<Value> low, std::optional<Value> high,
-                      bool low_inclusive, bool high_inclusive);
+                      bool low_inclusive, bool high_inclusive, bool descending = false);
 
     [[nodiscard]] Result<void> init() override;
     [[nodiscard]] Result<std::optional<Tuple>> next() override;
@@ -100,6 +104,36 @@ private:
     std::optional<Value> high_;
     bool low_inclusive_{true};
     bool high_inclusive_{true};
+    bool descending_{false};
+    std::vector<std::string> columns_;
+    std::unique_ptr<index::BPlusTree> tree_;
+    index::BPlusTree::RangeIterator iter_;
+    RID last_rid_{};
+};
+
+class IndexOnlyScanExecutor : public Executor {
+public:
+    IndexOnlyScanExecutor(ExecutionContext ctx, std::shared_ptr<const TableInfo> table,
+                          IndexInfo index_info, std::optional<Value> low, std::optional<Value> high,
+                          bool low_inclusive, bool high_inclusive, bool descending = false);
+
+    [[nodiscard]] Result<void> init() override;
+    [[nodiscard]] Result<std::optional<Tuple>> next() override;
+    [[nodiscard]] const std::vector<std::string>& output_columns() const override
+    {
+        return columns_;
+    }
+    [[nodiscard]] RID last_rid() const noexcept override { return last_rid_; }
+
+private:
+    ExecutionContext ctx_;
+    std::shared_ptr<const TableInfo> table_;
+    IndexInfo index_info_;
+    std::optional<Value> low_;
+    std::optional<Value> high_;
+    bool low_inclusive_{true};
+    bool high_inclusive_{true};
+    bool descending_{false};
     std::vector<std::string> columns_;
     std::unique_ptr<index::BPlusTree> tree_;
     index::BPlusTree::RangeIterator iter_;
@@ -157,7 +191,10 @@ public:
                  const std::vector<OrderByItem>* order_by,
                  const std::vector<Value>* params = nullptr,
                  const SubqueryEvaluator* subquery_eval = nullptr,
-                 const std::vector<SelectItem>* select_aliases = nullptr);
+                 const std::vector<SelectItem>* select_aliases = nullptr,
+                 std::size_t work_mem_bytes = 4 * 1024 * 1024,
+                 std::filesystem::path temp_dir = {});
+    ~SortExecutor() override;
 
     [[nodiscard]] Result<void> init() override;
     [[nodiscard]] Result<std::optional<Tuple>> next() override;
@@ -167,14 +204,20 @@ public:
     }
 
 private:
+    struct ExternalMergeState;
+    void cleanup_runs() noexcept;
+
     std::unique_ptr<Executor> child_;
     std::shared_ptr<const TableInfo> schema_;
     const std::vector<OrderByItem>* order_by_{nullptr};
     const std::vector<Value>* params_{nullptr};
     const SubqueryEvaluator* subquery_eval_{nullptr};
     const std::vector<SelectItem>* select_aliases_{nullptr};
+    std::size_t work_mem_bytes_{4 * 1024 * 1024};
+    std::filesystem::path temp_dir_{};
     std::vector<Tuple> sorted_rows_;
     std::size_t cursor_{0};
+    std::unique_ptr<ExternalMergeState> merge_state_;
 };
 
 class LimitExecutor : public Executor {
@@ -269,7 +312,8 @@ public:
                      std::shared_ptr<const TableInfo> combined_schema, const Expr* left_key_expr,
                      const Expr* right_key_expr, const Expr* residual_on,
                      const std::vector<Value>* params = nullptr,
-                     const SubqueryEvaluator* subquery_eval = nullptr);
+                     const SubqueryEvaluator* subquery_eval = nullptr,
+                     bool swap_build_probe = false);
 
     [[nodiscard]] Result<void> init() override;
     [[nodiscard]] Result<std::optional<Tuple>> next() override;
@@ -290,6 +334,7 @@ private:
     const Expr* residual_on_{nullptr};
     const std::vector<Value>* params_{nullptr};
     const SubqueryEvaluator* subquery_eval_{nullptr};
+    bool swap_build_probe_{false};
     std::vector<std::string> columns_;
     std::vector<Tuple> output_rows_;
     std::size_t cursor_{0};
@@ -412,12 +457,36 @@ private:
 class QueryEngine {
 public:
     QueryEngine(storage::BufferPool* buffer_pool, Catalog* catalog,
-                transaction::TransactionManager* txn_manager);
+                transaction::TransactionManager* txn_manager,
+                StatsCatalog* stats_catalog = nullptr,
+                std::size_t work_mem_bytes = 4 * 1024 * 1024,
+                std::filesystem::path temp_dir = {});
+
+    struct CteEntry {
+        std::shared_ptr<const TableInfo> schema;
+        std::vector<Tuple> rows;
+    };
+    using CteMap = std::unordered_map<std::string, CteEntry>;
+
+    struct BuiltSelectPlan {
+        std::unique_ptr<Executor> plan;
+        bool used_index{false};
+        // Holds CTEs & subquery evaluator lifetime when streaming across cursor fetches.
+        std::shared_ptr<CteMap> ctes;
+        std::shared_ptr<SubqueryEvaluator> subquery_eval;
+        std::shared_ptr<std::vector<Value>> owned_params;
+        std::shared_ptr<SelectStmt> owned_stmt_keepalive;
+    };
 
     [[nodiscard]] Result<QueryResult> execute_statement(
         const Statement& stmt, transaction::Transaction* txn,
         const std::vector<Value>* params = nullptr);
+    [[nodiscard]] Result<BuiltSelectPlan> build_select_executor(
+        const SelectStmt& stmt, transaction::Transaction* txn,
+        const std::vector<Value>* params = nullptr, const CteMap* outer_ctes = nullptr);
     [[nodiscard]] Result<std::string> explain_statement(const Statement& stmt) const;
+    [[nodiscard]] Result<void> load_stats_from_storage();
+    [[nodiscard]] StatsCatalog* stats_catalog() const noexcept { return stats_catalog_; }
 
 private:
     [[nodiscard]] Result<QueryResult> exec_create_table(const CreateTableStmt& stmt,
@@ -443,25 +512,27 @@ private:
                                                   transaction::Transaction* txn,
                                                   const std::vector<Value>* params);
     [[nodiscard]] Result<QueryResult> exec_vacuum(const VacuumStmt& stmt);
-
-    struct CteEntry {
-        std::shared_ptr<const TableInfo> schema;
-        std::vector<Tuple> rows;
-    };
-    using CteMap = std::unordered_map<std::string, CteEntry>;
+    [[nodiscard]] Result<QueryResult> exec_analyze(const AnalyzeStmt& stmt,
+                                                   transaction::Transaction* txn);
 
     [[nodiscard]] Result<QueryResult> exec_select_with_ctes(const SelectStmt& stmt,
                                                             transaction::Transaction* txn,
                                                             const std::vector<Value>* params,
                                                             const CteMap* outer_ctes);
 
-    std::unique_ptr<Executor> build_scan_executor(ExecutionContext ctx,
-                                                  std::shared_ptr<const TableInfo> table,
-                                                  const Expr* where_clause, bool& used_index);
+    std::unique_ptr<Executor> build_scan_executor(
+        ExecutionContext ctx, std::shared_ptr<const TableInfo> table, const Expr* where_clause,
+        bool& used_index, const std::vector<SelectItem>* select_list = nullptr,
+        const std::vector<OrderByItem>* order_by = nullptr,
+        std::optional<uint64_t> limit = std::nullopt, bool has_group_by = false,
+        bool has_distinct = false, bool* out_order_by_satisfied = nullptr);
 
     storage::BufferPool* buffer_pool_;
     Catalog* catalog_;
     transaction::TransactionManager* txn_manager_;
+    StatsCatalog* stats_catalog_{nullptr};
+    std::size_t work_mem_bytes_{4 * 1024 * 1024};
+    std::filesystem::path temp_dir_{};
 };
 
 } // namespace tinydb::query

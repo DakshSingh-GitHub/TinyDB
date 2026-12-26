@@ -13,6 +13,7 @@ namespace tinydb {
 Session::~Session()
 {
     std::lock_guard<std::mutex> s_lock(session_mutex_);
+    open_cursors_.clear();
     if (active_txn_ != nullptr && db_ != nullptr &&
         (db_alive_ == nullptr || db_alive_->load(std::memory_order_acquire)) &&
         !db_->crashed_ && db_->txn_manager_ != nullptr) {
@@ -22,12 +23,21 @@ Session::~Session()
             if (db_->catalog_ != nullptr) {
                 (void)db_->catalog_->reload();
             }
+            if (db_->query_engine_ != nullptr) {
+                (void)db_->query_engine_->load_stats_from_storage();
+            }
         } else {
             std::shared_lock<std::shared_mutex> schema_lk(db_->schema_latch_);
             (void)db_->txn_manager_->abort(*active_txn_);
         }
         active_txn_ = nullptr;
     }
+}
+
+void Session::close_txn_cursors_locked()
+{
+    std::erase_if(open_cursors_,
+                  [](const auto& kv) { return kv.second.bound_to_explicit_txn; });
 }
 
 void Session::set_principal(AuthPrincipal principal)
@@ -68,7 +78,8 @@ Result<PreparedStatementInfo> Session::prepare(std::string_view sql)
     }
     const uint64_t id = next_prepared_id_++;
     const uint32_t param_count = parsed->second;
-    prepared_stmts_.emplace(id, PreparedEntry{std::move(parsed->first), param_count});
+    auto stmt_ptr = std::make_shared<query::Statement>(std::move(parsed->first));
+    prepared_stmts_.emplace(id, PreparedEntry{std::move(stmt_ptr), param_count});
     return PreparedStatementInfo{id, param_count};
 }
 
@@ -87,11 +98,11 @@ Result<QueryResult> Session::execute_prepared(uint64_t stmt_id, std::span<const 
                               std::to_string(params.size()));
     }
     const auto start = std::chrono::steady_clock::now();
-    if (auto auth_res = auth::authorize_statement(principal_, it->second.stmt); !auth_res) {
+    if (auto auth_res = auth::authorize_statement(principal_, *it->second.stmt); !auth_res) {
         return std::unexpected(auth_res.error());
     }
     std::vector<Value> param_vec(params.begin(), params.end());
-    auto res = db_->execute_statement_on_session(*this, it->second.stmt, &param_vec);
+    auto res = db_->execute_statement_on_session(*this, *it->second.stmt, &param_vec);
     if (!res) {
         return res;
     }
@@ -108,6 +119,55 @@ Result<void> Session::close_prepared(uint64_t stmt_id)
                           "Unknown prepared statement id: " + std::to_string(stmt_id));
     }
     return {};
+}
+
+Result<OpenCursorInfo> Session::open_cursor(std::string_view sql, uint32_t batch_size)
+{
+    std::lock_guard<std::mutex> lock(session_mutex_);
+    auto parsed = query::Parser::parse_single(sql);
+    if (!parsed) {
+        return std::unexpected(parsed.error());
+    }
+    if (auto auth_res = auth::authorize_statement(principal_, *parsed); !auth_res) {
+        return std::unexpected(auth_res.error());
+    }
+    auto stmt_ptr = std::make_shared<query::Statement>(std::move(*parsed));
+    return db_->open_cursor_on_session(*this, std::move(stmt_ptr), nullptr, batch_size);
+}
+
+Result<OpenCursorInfo> Session::open_cursor_prepared(uint64_t stmt_id,
+                                                     std::span<const Value> params,
+                                                     uint32_t batch_size)
+{
+    std::lock_guard<std::mutex> lock(session_mutex_);
+    auto it = prepared_stmts_.find(stmt_id);
+    if (it == prepared_stmts_.end()) {
+        return make_error(ErrorCode::InvalidArgument,
+                          "Unknown prepared statement id: " + std::to_string(stmt_id));
+    }
+    if (params.size() < it->second.param_count) {
+        return make_error(ErrorCode::InvalidArgument,
+                          "Prepared statement expects at least " +
+                              std::to_string(it->second.param_count) + " parameter(s), got " +
+                              std::to_string(params.size()));
+    }
+    if (auto auth_res = auth::authorize_statement(principal_, *it->second.stmt); !auth_res) {
+        return std::unexpected(auth_res.error());
+    }
+    std::vector<Value> param_vec(params.begin(), params.end());
+    return db_->open_cursor_on_session(*this, it->second.stmt, &param_vec, batch_size);
+}
+
+Result<CursorBatch> Session::fetch_cursor(uint64_t cursor_id, uint32_t batch_size)
+{
+    std::lock_guard<std::mutex> lock(session_mutex_);
+    return db_->fetch_cursor_on_session(*this, cursor_id, batch_size);
+}
+
+Result<void> Session::close_cursor(uint64_t cursor_id)
+{
+    std::lock_guard<std::mutex> lock(session_mutex_);
+    return db_->close_cursor_on_session(*this, cursor_id);
 }
 
 Result<std::string> Session::explain(std::string_view sql) const
@@ -159,6 +219,7 @@ Database::~Database()
         }
     }
     query_engine_.reset();
+    stats_catalog_.reset();
     catalog_.reset();
     txn_manager_.reset();
     buffer_pool_.reset();
@@ -207,8 +268,14 @@ Result<std::unique_ptr<Database>> Database::open(const std::filesystem::path& db
             });
     }
 
+    db->stats_catalog_ = std::make_unique<query::StatsCatalog>();
+    const std::filesystem::path temp_dir =
+        cfg.temp_dir.empty() ? db_path.parent_path() : cfg.temp_dir;
     db->query_engine_ = std::make_unique<query::QueryEngine>(
-        db->buffer_pool_.get(), db->catalog_.get(), db->txn_manager_.get());
+        db->buffer_pool_.get(), db->catalog_.get(), db->txn_manager_.get(),
+        db->stats_catalog_.get(), cfg.work_mem_bytes, temp_dir);
+    // Load persisted __tinydb_stats into memory (read-only safe; ignores missing table).
+    (void)db->query_engine_->load_stats_from_storage();
 
     return db;
 }
@@ -280,13 +347,16 @@ Result<QueryResult> Database::execute_statement_on_session(Session& session,
                                                            const query::Statement& stmt,
                                                            const std::vector<Value>* params)
 {
-    const bool is_ddl_or_vacuum =
+    const bool is_ddl_stmt =
         std::holds_alternative<query::CreateTableStmt>(stmt) ||
         std::holds_alternative<query::DropTableStmt>(stmt) ||
         std::holds_alternative<query::DropIndexStmt>(stmt) ||
         std::holds_alternative<query::AlterTableStmt>(stmt) ||
-        std::holds_alternative<query::CreateIndexStmt>(stmt) ||
+        std::holds_alternative<query::CreateIndexStmt>(stmt);
+    const bool is_ddl_or_vacuum =
+        is_ddl_stmt ||
         std::holds_alternative<query::VacuumStmt>(stmt) ||
+        std::holds_alternative<query::AnalyzeStmt>(stmt) ||
         std::holds_alternative<query::RollbackPreparedStmt>(stmt);
     const bool is_catalog_tcl =
         session.active_txn_ != nullptr && session.active_txn_->touched_catalog &&
@@ -334,12 +404,14 @@ Result<QueryResult> Database::execute_statement_on_session(Session& session,
         if (session.active_txn_ == nullptr) {
             return make_error(ErrorCode::InvalidArgument, "No active transaction to COMMIT");
         }
+        session.close_txn_cursors_locked();
         const bool need_reload_on_abort = session.active_txn_->touched_catalog;
         auto res = txn_manager_->commit(*session.active_txn_);
         session.active_txn_ = nullptr;
         if (!res) {
             if (need_reload_on_abort) {
                 (void)catalog_->reload();
+                (void)query_engine_->load_stats_from_storage();
             }
             return std::unexpected(res.error());
         }
@@ -352,6 +424,7 @@ Result<QueryResult> Database::execute_statement_on_session(Session& session,
         if (session.active_txn_ == nullptr) {
             return make_error(ErrorCode::InvalidArgument, "No active transaction to ROLLBACK");
         }
+        session.close_txn_cursors_locked();
         const bool need_reload = session.active_txn_->touched_catalog;
         auto res = txn_manager_->abort(*session.active_txn_);
         session.active_txn_ = nullptr;
@@ -362,6 +435,7 @@ Result<QueryResult> Database::execute_statement_on_session(Session& session,
             if (auto reload_res = catalog_->reload(); !reload_res) {
                 return std::unexpected(reload_res.error());
             }
+            (void)query_engine_->load_stats_from_storage();
         }
         QueryResult r{};
         r.message = "Transaction rolled back";
@@ -457,7 +531,15 @@ Result<QueryResult> Database::execute_statement_on_session(Session& session,
     // Read-only SELECT: if in an explicit txn, run inside it; otherwise take a snapshot.
     const bool is_read_only = std::holds_alternative<query::SelectStmt>(stmt);
     if (session.active_txn_ != nullptr || is_read_only) {
-        return query_engine_->execute_statement(stmt, session.active_txn_, params);
+        auto res = query_engine_->execute_statement(stmt, session.active_txn_, params);
+        if (res && is_ddl_stmt) {
+            catalog_epoch_.fetch_add(1, std::memory_order_acq_rel);
+        }
+        if (res && std::holds_alternative<query::AnalyzeStmt>(stmt) &&
+            session.active_txn_ != nullptr) {
+            session.active_txn_->touched_catalog = true;
+        }
+        return res;
     }
 
     // Auto-commit implicit transaction for standalone DDL/DML statements.
@@ -465,19 +547,183 @@ Result<QueryResult> Database::execute_statement_on_session(Session& session,
     if (!implicit_txn) {
         return std::unexpected(implicit_txn.error());
     }
+    if (std::holds_alternative<query::AnalyzeStmt>(stmt)) {
+        (*implicit_txn)->touched_catalog = true;
+    }
     auto res = query_engine_->execute_statement(stmt, *implicit_txn, params);
     if (!res) {
         const bool need_reload = (*implicit_txn)->touched_catalog;
         (void)txn_manager_->abort(**implicit_txn);
         if (need_reload) {
             (void)catalog_->reload();
+            (void)query_engine_->load_stats_from_storage();
         }
         return std::unexpected(res.error());
     }
     if (auto c = txn_manager_->commit(**implicit_txn); !c) {
+        if (std::holds_alternative<query::AnalyzeStmt>(stmt)) {
+            (void)query_engine_->load_stats_from_storage();
+        }
         return std::unexpected(c.error());
     }
+    if (is_ddl_stmt) {
+        catalog_epoch_.fetch_add(1, std::memory_order_acq_rel);
+    }
     return res;
+}
+
+Result<OpenCursorInfo> Database::open_cursor_on_session(
+    Session& session, std::shared_ptr<query::Statement> stmt, const std::vector<Value>* params,
+    uint32_t batch_size)
+{
+    const auto start = std::chrono::steady_clock::now();
+    const uint32_t eff_batch = (batch_size == 0) ? 1000u : batch_size;
+
+    const auto* select_stmt = std::get_if<query::SelectStmt>(stmt.get());
+    if (select_stmt == nullptr) {
+        return make_error(ErrorCode::InvalidArgument,
+                          "Streaming cursors only support SELECT statements");
+    }
+    if (session.open_cursors_.size() >= Session::MAX_OPEN_CURSORS) {
+        return make_error(ErrorCode::InvalidArgument,
+                          "Maximum open cursors limit (" +
+                              std::to_string(Session::MAX_OPEN_CURSORS) + ") exceeded");
+    }
+
+    std::shared_lock<std::shared_mutex> shared_lk(schema_latch_);
+    const uint64_t epoch = catalog_epoch_.load(std::memory_order_acquire);
+
+    auto built = query_engine_->build_select_executor(*select_stmt, session.active_txn_, params);
+    if (!built) {
+        return std::unexpected(built.error());
+    }
+
+    Session::CursorEntry entry{};
+    entry.stmt = std::move(stmt);
+    entry.columns = built->plan->output_columns();
+    entry.built = std::move(*built);
+    entry.catalog_epoch = epoch;
+    entry.bound_to_explicit_txn = (session.active_txn_ != nullptr);
+
+    CursorBatch batch{};
+    batch.columns = entry.columns;
+    batch.used_index = entry.built.used_index;
+    batch.rows.reserve(std::min<std::size_t>(eff_batch, 1024));
+
+    while (batch.rows.size() < eff_batch) {
+        auto row = entry.built.plan->next();
+        if (!row) {
+            return std::unexpected(row.error());
+        }
+        if (!row->has_value()) {
+            entry.exhausted = true;
+            break;
+        }
+        batch.rows.push_back(std::move(**row));
+    }
+
+    if (!entry.exhausted) {
+        auto peek_row = entry.built.plan->next();
+        if (!peek_row) {
+            return std::unexpected(peek_row.error());
+        }
+        if (peek_row->has_value()) {
+            entry.prefetched_row = std::move(**peek_row);
+            batch.has_more = true;
+        } else {
+            entry.exhausted = true;
+            batch.has_more = false;
+        }
+    }
+
+    const auto end = std::chrono::steady_clock::now();
+    batch.elapsed_ms = std::chrono::duration<double, std::milli>(end - start).count();
+
+    OpenCursorInfo info{};
+    if (batch.has_more) {
+        info.cursor_id = session.next_cursor_id_++;
+        session.open_cursors_.emplace(info.cursor_id, std::move(entry));
+    } else {
+        info.cursor_id = 0; // auto-closed on EOF
+    }
+    info.initial_batch = std::move(batch);
+    return info;
+}
+
+Result<CursorBatch> Database::fetch_cursor_on_session(Session& session, uint64_t cursor_id,
+                                                      uint32_t batch_size)
+{
+    const auto start = std::chrono::steady_clock::now();
+    const uint32_t eff_batch = (batch_size == 0) ? 1000u : batch_size;
+
+    auto it = session.open_cursors_.find(cursor_id);
+    if (it == session.open_cursors_.end()) {
+        return make_error(ErrorCode::InvalidArgument,
+                          "Unknown or closed cursor id: " + std::to_string(cursor_id));
+    }
+
+    std::shared_lock<std::shared_mutex> shared_lk(schema_latch_);
+    const uint64_t cur_epoch = catalog_epoch_.load(std::memory_order_acquire);
+    if (it->second.catalog_epoch != cur_epoch) {
+        session.open_cursors_.erase(it);
+        return make_error(ErrorCode::TxAborted,
+                          "Cursor invalidated by concurrent schema change");
+    }
+
+    CursorBatch batch{};
+    batch.columns = it->second.columns;
+    batch.used_index = it->second.built.used_index;
+    batch.rows.reserve(std::min<std::size_t>(eff_batch, 1024));
+
+    if (it->second.prefetched_row.has_value() && batch.rows.size() < eff_batch) {
+        batch.rows.push_back(std::move(*it->second.prefetched_row));
+        it->second.prefetched_row.reset();
+    }
+
+    while (batch.rows.size() < eff_batch && !it->second.exhausted) {
+        auto row = it->second.built.plan->next();
+        if (!row) {
+            session.open_cursors_.erase(it);
+            return std::unexpected(row.error());
+        }
+        if (!row->has_value()) {
+            it->second.exhausted = true;
+            break;
+        }
+        batch.rows.push_back(std::move(**row));
+    }
+
+    if (!it->second.exhausted) {
+        auto peek_row = it->second.built.plan->next();
+        if (!peek_row) {
+            session.open_cursors_.erase(it);
+            return std::unexpected(peek_row.error());
+        }
+        if (peek_row->has_value()) {
+            it->second.prefetched_row = std::move(**peek_row);
+            batch.has_more = true;
+        } else {
+            it->second.exhausted = true;
+            batch.has_more = false;
+        }
+    }
+
+    if (!batch.has_more) {
+        session.open_cursors_.erase(it);
+    }
+
+    const auto end = std::chrono::steady_clock::now();
+    batch.elapsed_ms = std::chrono::duration<double, std::milli>(end - start).count();
+    return batch;
+}
+
+Result<void> Database::close_cursor_on_session(Session& session, uint64_t cursor_id)
+{
+    if (cursor_id == 0) {
+        return {};
+    }
+    session.open_cursors_.erase(cursor_id);
+    return {};
 }
 
 Result<QueryResult> Database::execute(std::string_view sql)

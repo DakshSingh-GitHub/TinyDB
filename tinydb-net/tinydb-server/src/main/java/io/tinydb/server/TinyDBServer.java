@@ -2,6 +2,7 @@ package io.tinydb.server;
 
 import io.tinydb.nativebridge.CellValue;
 import io.tinydb.nativebridge.QueryResponse;
+import io.tinydb.nativebridge.TinyDBCursor;
 import io.tinydb.nativebridge.TinyDBEngine;
 import io.tinydb.nativebridge.TinyDBNativeException;
 import io.tinydb.nativebridge.TinyDBSession;
@@ -29,6 +30,7 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -209,16 +211,45 @@ public final class TinyDBServer implements AutoCloseable {
     private static final class ClientSessionHolder implements AutoCloseable {
         ManagedEngine boundManaged;
         TinyDBSession session;
+        final Map<Long, OpenCursorState> openCursors = new ConcurrentHashMap<>();
+        long nextCursorId = 1L;
         boolean authenticated;
         String parentUsername;
         String parentRole;
         boolean downgradedToDbUser;
 
+        static final class OpenCursorState {
+            final TinyDBCursor cursor;
+            final List<List<WireValue>> pendingRows = new ArrayList<>();
+            int pendingPos = 0;
+            boolean backendHasMore = true;
+            final List<String> columns;
+            final boolean usedIndex;
+
+            OpenCursorState(TinyDBCursor cursor, List<String> columns, boolean usedIndex) {
+                this.cursor = cursor;
+                this.columns = columns;
+                this.usedIndex = usedIndex;
+            }
+        }
+
         boolean isPrivilegedParent() {
             return authenticated && ("parent_superuser".equals(parentRole) || "admin".equals(parentRole));
         }
 
+        void closeAllCursors() {
+            for (OpenCursorState st : openCursors.values()) {
+                try {
+                    st.cursor.close();
+                } catch (RuntimeException ignored) {
+                    // Best-effort close.
+                }
+            }
+            openCursors.clear();
+        }
+
         void detachSession() {
+            closeAllCursors();
             if (session != null) {
                 if (boundManaged != null) {
                     boundManaged.sessions.remove(session);
@@ -309,6 +340,9 @@ public final class TinyDBServer implements AutoCloseable {
                             case ProtocolMessage.PrepareStmtRequest prep -> handlePrepareStmt(holder, prep.sql());
                             case ProtocolMessage.ExecPreparedRequest execP -> handleExecPrepared(holder, execP);
                             case ProtocolMessage.CloseStmtRequest closeP -> handleCloseStmt(holder, closeP.stmtId());
+                            case ProtocolMessage.QueryStreamRequest qs -> handleQueryStream(holder, qs);
+                            case ProtocolMessage.FetchBatchRequest fb -> handleFetchBatch(holder, fb);
+                            case ProtocolMessage.CloseCursorRequest cc -> handleCloseCursor(holder, cc.cursorId());
                             case ProtocolMessage.CloseRequest _ ->
                                     new ProtocolMessage.UpdateOkResponse(0L, "Session closed", 0.0);
                         };
@@ -448,6 +482,197 @@ public final class TinyDBServer implements AutoCloseable {
         } finally {
             managed.rwLock.readLock().unlock();
         }
+    }
+
+    private static final int STREAM_BATCH_BYTE_LIMIT = 4 * 1024 * 1024; // 4 MiB (< 16 MiB frame max)
+
+    private static int estimateRowBytes(List<WireValue> row) {
+        int bytes = 8;
+        for (WireValue v : row) {
+            if (v instanceof WireValue.NullValue) {
+                bytes += 1;
+            } else if (v instanceof WireValue.BoolValue) {
+                bytes += 2;
+            } else if (v instanceof WireValue.DateValue) {
+                bytes += 5;
+            } else if (v instanceof WireValue.IntValue
+                    || v instanceof WireValue.DoubleValue
+                    || v instanceof WireValue.TimestampValue) {
+                bytes += 9;
+            } else if (v instanceof WireValue.StringValue sv) {
+                bytes += 5 + sv.value().length() * 3;
+            } else if (v instanceof WireValue.JsonValue jv) {
+                bytes += 5 + jv.value().length() * 3;
+            } else if (v instanceof WireValue.BlobValue bl) {
+                bytes += 5 + bl.value().length;
+            }
+        }
+        return bytes;
+    }
+
+    private static List<WireValue> toWireRow(List<CellValue> cellRow) {
+        List<WireValue> wireRow = new ArrayList<>(cellRow.size());
+        for (CellValue cell : cellRow) {
+            wireRow.add(toWireValue(cell));
+        }
+        return wireRow;
+    }
+
+    private ProtocolMessage.Response handleQueryStream(
+            ClientSessionHolder holder, ProtocolMessage.QueryStreamRequest req) {
+        ManagedEngine managed = resolveBoundEngine(holder);
+        if (managed == null) {
+            return new ProtocolMessage.ErrorResponse(ErrorCodes.IO_ERROR, "No active database engine");
+        }
+        int effBatch = req.batchSize() <= 0 ? 1000 : req.batchSize();
+        managed.rwLock.readLock().lock();
+        try {
+            if (managed.engine.isClosed()) {
+                return new ProtocolMessage.ErrorResponse(ErrorCodes.IO_ERROR, "Database engine is closed");
+            }
+            managed.lastUsedMs = System.currentTimeMillis();
+            TinyDBSession session = ensureHolderSessionLocked(holder, managed);
+            TinyDBCursor cursor = session.openCursor(req.sql());
+            try {
+                TinyDBCursor.CursorBatch first = cursor.fetch(effBatch);
+                QueryResponse qr = first.response();
+                if (!qr.ok()) {
+                    cursor.close();
+                    return new ProtocolMessage.ErrorResponse(
+                            qr.errorCode() >= 0 ? qr.errorCode() : ErrorCodes.IO_ERROR,
+                            qr.message());
+                }
+
+                List<List<WireValue>> emitRows = new ArrayList<>();
+                int accBytes = 0;
+                List<List<WireValue>> overflow = new ArrayList<>();
+                for (List<CellValue> cr : qr.rows()) {
+                    List<WireValue> wr = toWireRow(cr);
+                    int rBytes = estimateRowBytes(wr);
+                    if (!emitRows.isEmpty() && accBytes + rBytes > STREAM_BATCH_BYTE_LIMIT) {
+                        overflow.add(wr);
+                    } else {
+                        emitRows.add(wr);
+                        accBytes += rBytes;
+                    }
+                }
+                boolean hasMore = first.hasMore() || !overflow.isEmpty();
+                long cursorId = 0L;
+                if (hasMore) {
+                    cursorId = holder.nextCursorId++;
+                    ClientSessionHolder.OpenCursorState st =
+                            new ClientSessionHolder.OpenCursorState(cursor, qr.columns(), qr.usedIndex());
+                    st.pendingRows.addAll(overflow);
+                    st.backendHasMore = first.hasMore();
+                    holder.openCursors.put(cursorId, st);
+                } else {
+                    cursor.close();
+                }
+                return new ProtocolMessage.StreamOpenedResponse(
+                        cursorId, qr.usedIndex(), qr.elapsedMs(), hasMore, qr.columns(), emitRows);
+            } catch (RuntimeException e) {
+                cursor.close();
+                throw e;
+            }
+        } catch (TinyDBNativeException e) {
+            return new ProtocolMessage.ErrorResponse(
+                    e.errorCode() >= 0 ? e.errorCode() : ErrorCodes.IO_ERROR,
+                    e.getMessage());
+        } catch (IllegalStateException | IllegalArgumentException e) {
+            return new ProtocolMessage.ErrorResponse(ErrorCodes.INVALID_ARGUMENT, e.getMessage());
+        } finally {
+            managed.rwLock.readLock().unlock();
+        }
+    }
+
+    private ProtocolMessage.Response handleFetchBatch(
+            ClientSessionHolder holder, ProtocolMessage.FetchBatchRequest req) {
+        ClientSessionHolder.OpenCursorState st = holder.openCursors.get(req.cursorId());
+        if (st == null) {
+            return new ProtocolMessage.ErrorResponse(
+                    ErrorCodes.INVALID_ARGUMENT, "Unknown or closed cursor id: " + req.cursorId());
+        }
+        ManagedEngine managed = resolveBoundEngine(holder);
+        if (managed == null) {
+            return new ProtocolMessage.ErrorResponse(ErrorCodes.IO_ERROR, "No active database engine");
+        }
+        int effBatch = req.batchSize() <= 0 ? 1000 : req.batchSize();
+        managed.rwLock.readLock().lock();
+        try {
+            if (managed.engine.isClosed()) {
+                return new ProtocolMessage.ErrorResponse(ErrorCodes.IO_ERROR, "Database engine is closed");
+            }
+            managed.lastUsedMs = System.currentTimeMillis();
+
+            List<List<WireValue>> emitRows = new ArrayList<>();
+            int accBytes = 0;
+
+            while (st.pendingPos < st.pendingRows.size() && emitRows.size() < effBatch) {
+                List<WireValue> wr = st.pendingRows.get(st.pendingPos);
+                int rBytes = estimateRowBytes(wr);
+                if (!emitRows.isEmpty() && accBytes + rBytes > STREAM_BATCH_BYTE_LIMIT) {
+                    break;
+                }
+                emitRows.add(wr);
+                accBytes += rBytes;
+                st.pendingPos++;
+            }
+            if (st.pendingPos >= st.pendingRows.size()) {
+                st.pendingRows.clear();
+                st.pendingPos = 0;
+            }
+
+            if (emitRows.size() < effBatch && accBytes < STREAM_BATCH_BYTE_LIMIT && st.backendHasMore) {
+                int need = effBatch - emitRows.size();
+                TinyDBCursor.CursorBatch fetched = st.cursor.fetch(need);
+                QueryResponse qr = fetched.response();
+                if (!qr.ok()) {
+                    holder.openCursors.remove(req.cursorId());
+                    st.cursor.close();
+                    return new ProtocolMessage.ErrorResponse(
+                            qr.errorCode() >= 0 ? qr.errorCode() : ErrorCodes.IO_ERROR,
+                            qr.message());
+                }
+                st.backendHasMore = fetched.hasMore();
+                for (List<CellValue> cr : qr.rows()) {
+                    List<WireValue> wr = toWireRow(cr);
+                    int rBytes = estimateRowBytes(wr);
+                    if (!emitRows.isEmpty() && accBytes + rBytes > STREAM_BATCH_BYTE_LIMIT) {
+                        st.pendingRows.add(wr);
+                    } else {
+                        emitRows.add(wr);
+                        accBytes += rBytes;
+                    }
+                }
+            }
+
+            boolean hasMore = (st.pendingPos < st.pendingRows.size()) || st.backendHasMore;
+            if (!hasMore) {
+                holder.openCursors.remove(req.cursorId());
+                st.cursor.close();
+            }
+            return new ProtocolMessage.BatchDataResponse(hasMore, emitRows);
+        } catch (TinyDBNativeException e) {
+            holder.openCursors.remove(req.cursorId());
+            st.cursor.close();
+            return new ProtocolMessage.ErrorResponse(
+                    e.errorCode() >= 0 ? e.errorCode() : ErrorCodes.IO_ERROR,
+                    e.getMessage());
+        } finally {
+            managed.rwLock.readLock().unlock();
+        }
+    }
+
+    private ProtocolMessage.Response handleCloseCursor(ClientSessionHolder holder, long cursorId) {
+        ClientSessionHolder.OpenCursorState st = holder.openCursors.remove(cursorId);
+        if (st != null) {
+            try {
+                st.cursor.close();
+            } catch (RuntimeException ignored) {
+                // Best-effort close.
+            }
+        }
+        return ProtocolMessage.CursorClosedResponse.INSTANCE;
     }
 
     private static CellValue toCellValue(WireValue val) {

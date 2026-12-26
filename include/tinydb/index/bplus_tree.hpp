@@ -42,13 +42,14 @@ public:
 
         RangeIterator(const BPlusTree* tree, PageID start_leaf, std::optional<Value> low,
                       std::optional<Value> high, bool low_inclusive, bool high_inclusive,
-                      std::optional<Error> init_error = std::nullopt);
+                      std::optional<Error> init_error = std::nullopt, bool descending = false);
 
         [[nodiscard]] Result<void> load_leaf(PageID page_id);
 
         const BPlusTree* tree_{nullptr};
         PageID current_leaf_{INVALID_PAGE_ID};
         PageID next_leaf_{INVALID_PAGE_ID};
+        PageID prev_leaf_{INVALID_PAGE_ID};
         std::vector<IndexEntry> current_entries_;
         std::size_t current_index_{0};
         std::unordered_set<PageID> visited_leaves_;
@@ -56,6 +57,7 @@ public:
         std::optional<Value> high_;
         bool low_inclusive_{true};
         bool high_inclusive_{true};
+        bool descending_{false};
         bool initialized_{false};
         bool done_{false};
         std::optional<Error> init_error_;
@@ -89,7 +91,8 @@ public:
     [[nodiscard]] RangeIterator range_scan(std::optional<Value> low = std::nullopt,
                                            std::optional<Value> high = std::nullopt,
                                            bool low_inclusive = true,
-                                           bool high_inclusive = true) const;
+                                           bool high_inclusive = true,
+                                           bool descending = false) const;
 
     // Diagnostic/test helper: verifies tree height and returns total entry count.
     [[nodiscard]] Result<std::size_t> count_entries() const;
@@ -161,9 +164,11 @@ private:
     [[nodiscard]] Result<std::pair<storage::ReadPageGuard, Node>> find_leaf_crabbed_read(
         const CompositeKey& target) const;
     [[nodiscard]] Result<std::pair<storage::ReadPageGuard, Node>> find_leftmost_leaf_crabbed() const;
+    [[nodiscard]] Result<std::pair<storage::ReadPageGuard, Node>> find_rightmost_leaf_crabbed() const;
 
     [[nodiscard]] Result<PageID> find_leaf_page(const CompositeKey& target) const;
     [[nodiscard]] Result<PageID> find_leftmost_leaf() const;
+    [[nodiscard]] Result<PageID> find_rightmost_leaf() const;
 
     [[nodiscard]] Result<void> insert_into_parent(
         PageID left_id, const CompositeKey& sep_key, PageID right_id,

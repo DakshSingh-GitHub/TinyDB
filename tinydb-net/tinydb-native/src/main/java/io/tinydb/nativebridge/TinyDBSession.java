@@ -158,6 +158,81 @@ public final class TinyDBSession implements AutoCloseable {
         }
     }
 
+    public TinyDBCursor openCursor(String sql) {
+        Objects.requireNonNull(sql, "sql must not be null");
+        requireNoNul(sql, "sql");
+        ensureOpenFastPath();
+
+        lock.lock();
+        try {
+            ensureOpenLocked();
+            try (Arena callArena = Arena.ofConfined()) {
+                MemorySegment sqlSeg = callArena.allocateFrom(sql, StandardCharsets.UTF_8);
+                MemorySegment outCursor = callArena.allocate(ValueLayout.ADDRESS);
+                MemorySegment outErr = callArena.allocate(ValueLayout.ADDRESS);
+                outCursor.set(ValueLayout.ADDRESS, 0, MemorySegment.NULL);
+                outErr.set(ValueLayout.ADDRESS, 0, MemorySegment.NULL);
+                int rc = bindings.cursorOpen(sessionHandle, sqlSeg, outCursor, outErr);
+                MemorySegment errPtr = outErr.get(ValueLayout.ADDRESS, 0);
+                try {
+                    if (rc != 0) {
+                        String errMsg = errPtr.equals(MemorySegment.NULL)
+                                ? "Failed to open cursor (status=" + rc + ")"
+                                : NativeBindings.readCString(errPtr);
+                        throw new TinyDBNativeException(rc - 1, errMsg);
+                    }
+                    MemorySegment cursorPtr = outCursor.get(ValueLayout.ADDRESS, 0);
+                    return new TinyDBCursor(bindings, cursorPtr);
+                } finally {
+                    bindings.freeString(errPtr);
+                }
+            }
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    public TinyDBCursor openCursorPrepared(long stmtId, List<CellValue> params) {
+        Objects.requireNonNull(params, "params must not be null");
+        ensureOpenFastPath();
+
+        lock.lock();
+        try {
+            ensureOpenLocked();
+            try (Arena callArena = Arena.ofConfined()) {
+                MemorySegment paramsSeg = MemorySegment.NULL;
+                if (!params.isEmpty()) {
+                    long cellSize = NativeBindings.CELL_LAYOUT.byteSize();
+                    paramsSeg = callArena.allocate(Math.multiplyExact(cellSize, params.size()), 8);
+                    for (int i = 0; i < params.size(); i++) {
+                        writeCell(callArena, paramsSeg, Math.multiplyExact((long) i, cellSize), params.get(i));
+                    }
+                }
+                MemorySegment outCursor = callArena.allocate(ValueLayout.ADDRESS);
+                MemorySegment outErr = callArena.allocate(ValueLayout.ADDRESS);
+                outCursor.set(ValueLayout.ADDRESS, 0, MemorySegment.NULL);
+                outErr.set(ValueLayout.ADDRESS, 0, MemorySegment.NULL);
+                int rc = bindings.cursorOpenPrepared(
+                        sessionHandle, stmtId, paramsSeg, params.size(), outCursor, outErr);
+                MemorySegment errPtr = outErr.get(ValueLayout.ADDRESS, 0);
+                try {
+                    if (rc != 0) {
+                        String errMsg = errPtr.equals(MemorySegment.NULL)
+                                ? "Failed to open prepared cursor (status=" + rc + ")"
+                                : NativeBindings.readCString(errPtr);
+                        throw new TinyDBNativeException(rc - 1, errMsg);
+                    }
+                    MemorySegment cursorPtr = outCursor.get(ValueLayout.ADDRESS, 0);
+                    return new TinyDBCursor(bindings, cursorPtr);
+                } finally {
+                    bindings.freeString(errPtr);
+                }
+            }
+        } finally {
+            lock.unlock();
+        }
+    }
+
     private static void writeCell(Arena arena, MemorySegment cellsSeg, long offset, CellValue val) {
         switch (val) {
             case CellValue.NullVal _ -> NativeBindings.CELL_TYPE.set(cellsSeg, offset, (byte) CellValue.TYPE_NULL);

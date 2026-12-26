@@ -20,7 +20,7 @@ extern "C" {
 #define TINYDB_API
 #endif
 
-#define TINYDB_ABI_VERSION 3u
+#define TINYDB_ABI_VERSION 4u
 
 enum tinydb_data_type {
     TINYDB_TYPE_NULL = 0,
@@ -52,6 +52,7 @@ enum tinydb_error_code {
 
 typedef struct tinydb_handle tinydb_handle_t;
 typedef struct tinydb_session tinydb_session_t;
+typedef struct tinydb_cursor tinydb_cursor_t;
 
 typedef struct tinydb_cell {
     int64_t int_val;
@@ -169,6 +170,39 @@ TINYDB_API tinydb_result_t* tinydb_session_exec_prepared(tinydb_session_t* sessi
 TINYDB_API int32_t tinydb_session_close_prepared(tinydb_session_t* session,
                                                  uint64_t stmt_id,
                                                  char** out_err);
+
+/*
+ * Opens a pull-based streaming cursor for a SELECT statement on session.
+ * Returns 0 on success and populates *out_cursor.
+ */
+TINYDB_API int32_t tinydb_cursor_open(tinydb_session_t* session,
+                                      const char* sql,
+                                      tinydb_cursor_t** out_cursor,
+                                      char** out_err);
+
+/*
+ * Opens a pull-based streaming cursor for a prepared SELECT statement on session.
+ * Returns 0 on success and populates *out_cursor.
+ */
+TINYDB_API int32_t tinydb_cursor_open_prepared(tinydb_session_t* session,
+                                               uint64_t stmt_id,
+                                               const tinydb_cell_t* params,
+                                               size_t num_params,
+                                               tinydb_cursor_t** out_cursor,
+                                               char** out_err);
+
+/*
+ * Fetches up to max_rows rows into a newly allocated tinydb_result_t (caller frees with
+ * tinydb_free_result). Sets *out_has_more = 1 if more rows remain, 0 at EOF.
+ */
+TINYDB_API tinydb_result_t* tinydb_cursor_fetch(tinydb_cursor_t* cursor,
+                                                uint32_t max_rows,
+                                                uint8_t* out_has_more);
+
+/*
+ * Closes and frees a tinydb_cursor_t. Safe to call with NULL.
+ */
+TINYDB_API void tinydb_cursor_close(tinydb_cursor_t* cursor);
 
 /*
  * Closes and frees a tinydb_session_t returned by tinydb_session_open.

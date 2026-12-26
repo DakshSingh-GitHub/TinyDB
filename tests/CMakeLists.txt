@@ -6,6 +6,7 @@ add_executable(tinydb_unit_tests
     unit/buffer_pool_test.cpp
     unit/concurrency_mvcc_test.cpp
     unit/executor_test.cpp
+    unit/optimizer_test.cpp
     unit/parser_test.cpp
     unit/serialization_test.cpp
     unit/slotted_page_test.cpp

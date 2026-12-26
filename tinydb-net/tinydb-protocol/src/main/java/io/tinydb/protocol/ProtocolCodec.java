@@ -42,6 +42,9 @@ public final class ProtocolCodec {
             case ProtocolMessage.PrepareStmtRequest req -> encodeSingleString(OpCode.PREPARE_STMT, req.sql());
             case ProtocolMessage.ExecPreparedRequest req -> encodeExecPrepared(req);
             case ProtocolMessage.CloseStmtRequest req -> encodeLongPayload(OpCode.CLOSE_STMT, req.stmtId());
+            case ProtocolMessage.QueryStreamRequest req -> encodeQueryStream(req);
+            case ProtocolMessage.FetchBatchRequest req -> encodeFetchBatch(req);
+            case ProtocolMessage.CloseCursorRequest req -> encodeLongPayload(OpCode.CLOSE_CURSOR, req.cursorId());
             case ProtocolMessage.PongResponse _ -> new Frame(OpCode.PONG, EMPTY);
             case ProtocolMessage.ResultSetResponse rs -> encodeResultSet(rs);
             case ProtocolMessage.UpdateOkResponse upd -> encodeUpdateOk(upd);
@@ -52,6 +55,9 @@ public final class ProtocolCodec {
             case ProtocolMessage.DbUsersResponse users -> encodeSingleString(OpCode.DB_USERS_RESPONSE, users.usersJson());
             case ProtocolMessage.StmtPreparedResponse prep -> encodeStmtPrepared(prep);
             case ProtocolMessage.StmtClosedResponse _ -> new Frame(OpCode.STMT_CLOSED, EMPTY);
+            case ProtocolMessage.StreamOpenedResponse so -> encodeStreamOpened(so);
+            case ProtocolMessage.BatchDataResponse bd -> encodeBatchData(bd);
+            case ProtocolMessage.CursorClosedResponse _ -> new Frame(OpCode.CURSOR_CLOSED, EMPTY);
             case ProtocolMessage.ErrorResponse err -> encodeError(err);
         };
     }
@@ -91,6 +97,9 @@ public final class ProtocolCodec {
             case OpCode.PREPARE_STMT -> new ProtocolMessage.PrepareStmtRequest(decodeSingleString(payload, "PREPARE_STMT"));
             case OpCode.EXEC_PREPARED -> decodeExecPrepared(payload);
             case OpCode.CLOSE_STMT -> new ProtocolMessage.CloseStmtRequest(decodeLongPayload(payload, "CLOSE_STMT"));
+            case OpCode.QUERY_STREAM -> decodeQueryStream(payload);
+            case OpCode.FETCH_BATCH -> decodeFetchBatch(payload);
+            case OpCode.CLOSE_CURSOR -> new ProtocolMessage.CloseCursorRequest(decodeLongPayload(payload, "CLOSE_CURSOR"));
             default -> throw new ProtocolException(
                     "Unexpected request OpCode: 0x" + Integer.toHexString(Byte.toUnsignedInt(frame.opCode())));
         };
@@ -115,6 +124,12 @@ public final class ProtocolCodec {
             case OpCode.STMT_CLOSED -> {
                 requireEmptyPayload(payload, "STMT_CLOSED");
                 yield ProtocolMessage.StmtClosedResponse.INSTANCE;
+            }
+            case OpCode.STREAM_OPENED -> decodeStreamOpened(payload);
+            case OpCode.BATCH_DATA -> decodeBatchData(payload);
+            case OpCode.CURSOR_CLOSED -> {
+                requireEmptyPayload(payload, "CURSOR_CLOSED");
+                yield ProtocolMessage.CursorClosedResponse.INSTANCE;
             }
             case OpCode.ERROR -> decodeError(payload);
             default -> throw new ProtocolException(
@@ -769,5 +784,156 @@ public final class ProtocolCodec {
         }
         ensureFullyConsumed(buf, "EXEC_PREPARED");
         return new ProtocolMessage.ExecPreparedRequest(stmtId, params);
+    }
+
+    private static Frame encodeQueryStream(ProtocolMessage.QueryStreamRequest req) throws ProtocolException {
+        try {
+            ByteArrayOutputStream baos = new ByteArrayOutputStream(64);
+            DataOutputStream dos = new DataOutputStream(baos);
+            writeString(dos, req.sql());
+            dos.writeInt(req.batchSize());
+            dos.flush();
+            byte[] bytes = baos.toByteArray();
+            checkPayloadSize(bytes.length);
+            return new Frame(OpCode.QUERY_STREAM, bytes);
+        } catch (ProtocolException e) {
+            throw e;
+        } catch (IOException e) {
+            throw new ProtocolException("Failed to encode QUERY_STREAM", e);
+        }
+    }
+
+    private static ProtocolMessage.QueryStreamRequest decodeQueryStream(byte[] payload) throws ProtocolException {
+        ByteBuffer buf = ByteBuffer.wrap(payload);
+        String sql = readString(buf);
+        int batchSize = readInt(buf);
+        ensureFullyConsumed(buf, "QUERY_STREAM");
+        return new ProtocolMessage.QueryStreamRequest(sql, batchSize);
+    }
+
+    private static Frame encodeFetchBatch(ProtocolMessage.FetchBatchRequest req) {
+        ByteBuffer buf = ByteBuffer.allocate(12);
+        buf.putLong(req.cursorId());
+        buf.putInt(req.batchSize());
+        return new Frame(OpCode.FETCH_BATCH, buf.array());
+    }
+
+    private static ProtocolMessage.FetchBatchRequest decodeFetchBatch(byte[] payload) throws ProtocolException {
+        ByteBuffer buf = ByteBuffer.wrap(payload);
+        long cursorId = readLong(buf);
+        int batchSize = readInt(buf);
+        ensureFullyConsumed(buf, "FETCH_BATCH");
+        return new ProtocolMessage.FetchBatchRequest(cursorId, batchSize);
+    }
+
+    private static Frame encodeStreamOpened(ProtocolMessage.StreamOpenedResponse resp) throws ProtocolException {
+        try {
+            ByteArrayOutputStream baos = new ByteArrayOutputStream(256);
+            DataOutputStream dos = new DataOutputStream(baos);
+            dos.writeLong(resp.cursorId());
+            dos.writeByte(resp.usedIndex() ? 1 : 0);
+            dos.writeDouble(resp.elapsedMs());
+            dos.writeByte(resp.hasMore() ? 1 : 0);
+            dos.writeInt(resp.columns().size());
+            for (String col : resp.columns()) {
+                writeString(dos, col);
+            }
+            dos.writeInt(resp.rows().size());
+            for (List<WireValue> row : resp.rows()) {
+                for (WireValue val : row) {
+                    writeValue(dos, val);
+                }
+            }
+            dos.flush();
+            byte[] bytes = baos.toByteArray();
+            checkPayloadSize(bytes.length);
+            return new Frame(OpCode.STREAM_OPENED, bytes);
+        } catch (ProtocolException e) {
+            throw e;
+        } catch (IOException e) {
+            throw new ProtocolException("Failed to encode STREAM_OPENED", e);
+        }
+    }
+
+    private static ProtocolMessage.StreamOpenedResponse decodeStreamOpened(byte[] payload) throws ProtocolException {
+        ByteBuffer buf = ByteBuffer.wrap(payload);
+        long cursorId = readLong(buf);
+        boolean usedIndex = readByte(buf) != 0;
+        double elapsedMs = readDouble(buf);
+        boolean hasMore = readByte(buf) != 0;
+        int colCount = readNonNegativeInt(buf, "numCols");
+        List<String> columns = new ArrayList<>(colCount);
+        for (int c = 0; c < colCount; c++) {
+            columns.add(readString(buf));
+        }
+        int rowCount = readNonNegativeInt(buf, "numRows");
+        List<List<WireValue>> rows = new ArrayList<>(rowCount);
+        for (int r = 0; r < rowCount; r++) {
+            List<WireValue> row = new ArrayList<>(colCount);
+            for (int c = 0; c < colCount; c++) {
+                row.add(readValue(buf));
+            }
+            rows.add(row);
+        }
+        ensureFullyConsumed(buf, "STREAM_OPENED");
+        return new ProtocolMessage.StreamOpenedResponse(cursorId, usedIndex, elapsedMs, hasMore, columns, rows);
+    }
+
+    private static Frame encodeBatchData(ProtocolMessage.BatchDataResponse resp) throws ProtocolException {
+        try {
+            ByteArrayOutputStream baos = new ByteArrayOutputStream(256);
+            DataOutputStream dos = new DataOutputStream(baos);
+            dos.writeByte(resp.hasMore() ? 1 : 0);
+            dos.writeInt(resp.rows().size());
+            for (List<WireValue> row : resp.rows()) {
+                for (WireValue val : row) {
+                    writeValue(dos, val);
+                }
+            }
+            dos.flush();
+            byte[] bytes = baos.toByteArray();
+            checkPayloadSize(bytes.length);
+            return new Frame(OpCode.BATCH_DATA, bytes);
+        } catch (ProtocolException e) {
+            throw e;
+        } catch (IOException e) {
+            throw new ProtocolException("Failed to encode BATCH_DATA", e);
+        }
+    }
+
+    private static ProtocolMessage.BatchDataResponse decodeBatchData(byte[] payload) throws ProtocolException {
+        ByteBuffer buf = ByteBuffer.wrap(payload);
+        boolean hasMore = readByte(buf) != 0;
+        int rowCount = readNonNegativeInt(buf, "numRows");
+        List<List<WireValue>> rows = new ArrayList<>(rowCount);
+        for (int r = 0; r < rowCount; r++) {
+            List<WireValue> row = new ArrayList<>();
+            // Note: callers know numCols from STREAM_OPENED; readValue per cell only works if
+            // batch decoding knows numCols. Provide helper decodeBatchData(payload, numCols).
+            rows.add(row);
+        }
+        throw new ProtocolException("Use ProtocolCodec.decodeBatchData(Frame, int numCols) to decode BATCH_DATA");
+    }
+
+    public static ProtocolMessage.BatchDataResponse decodeBatchData(Frame frame, int numCols) throws ProtocolException {
+        if (frame.opCode() != OpCode.BATCH_DATA) {
+            throw new ProtocolException("Expected BATCH_DATA frame");
+        }
+        if (numCols < 0) {
+            throw new ProtocolException("numCols must be non-negative");
+        }
+        ByteBuffer buf = ByteBuffer.wrap(frame.payloadUnsafe());
+        boolean hasMore = readByte(buf) != 0;
+        int rowCount = readNonNegativeInt(buf, "numRows");
+        List<List<WireValue>> rows = new ArrayList<>(rowCount);
+        for (int r = 0; r < rowCount; r++) {
+            List<WireValue> row = new ArrayList<>(numCols);
+            for (int c = 0; c < numCols; c++) {
+                row.add(readValue(buf));
+            }
+            rows.add(row);
+        }
+        ensureFullyConsumed(buf, "BATCH_DATA");
+        return new ProtocolMessage.BatchDataResponse(hasMore, rows);
     }
 }

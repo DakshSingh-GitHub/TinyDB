@@ -41,9 +41,24 @@ struct PreparedStatementInfo {
     uint32_t param_count{0};
 };
 
+struct CursorBatch {
+    std::vector<std::string> columns; // populated on open
+    std::vector<Tuple> rows;
+    bool has_more{false};
+    bool used_index{false};
+    double elapsed_ms{0.0};
+};
+
+struct OpenCursorInfo {
+    uint64_t cursor_id{0};
+    CursorBatch initial_batch;
+};
+
 // Independent client session supporting concurrent transactions and MVCC snapshots.
 class Session {
 public:
+    static constexpr std::size_t MAX_OPEN_CURSORS = 32;
+
     ~Session();
 
     Session(const Session&) = delete;
@@ -55,6 +70,13 @@ public:
     [[nodiscard]] Result<QueryResult> execute_prepared(uint64_t stmt_id,
                                                        std::span<const Value> params);
     [[nodiscard]] Result<void> close_prepared(uint64_t stmt_id);
+    [[nodiscard]] Result<OpenCursorInfo> open_cursor(std::string_view sql,
+                                                     uint32_t batch_size = 1000);
+    [[nodiscard]] Result<OpenCursorInfo> open_cursor_prepared(uint64_t stmt_id,
+                                                              std::span<const Value> params,
+                                                              uint32_t batch_size = 1000);
+    [[nodiscard]] Result<CursorBatch> fetch_cursor(uint64_t cursor_id, uint32_t batch_size = 1000);
+    [[nodiscard]] Result<void> close_cursor(uint64_t cursor_id);
     [[nodiscard]] Result<std::string> explain(std::string_view sql) const;
     [[nodiscard]] Result<void> checkpoint();
     [[nodiscard]] const AuthPrincipal& principal() const noexcept { return principal_; }
@@ -78,9 +100,21 @@ private:
     {}
 
     struct PreparedEntry {
-        query::Statement stmt;
+        std::shared_ptr<query::Statement> stmt;
         uint32_t param_count{0};
     };
+
+    struct CursorEntry {
+        std::shared_ptr<query::Statement> stmt;
+        query::QueryEngine::BuiltSelectPlan built;
+        std::vector<std::string> columns;
+        std::optional<Tuple> prefetched_row;
+        uint64_t catalog_epoch{0};
+        bool bound_to_explicit_txn{false};
+        bool exhausted{false};
+    };
+
+    void close_txn_cursors_locked();
 
     Database* db_{nullptr};
     std::shared_ptr<std::atomic<bool>> db_alive_;
@@ -90,6 +124,8 @@ private:
     AuthPrincipal principal_{};
     uint64_t next_prepared_id_{1};
     std::unordered_map<uint64_t, PreparedEntry> prepared_stmts_;
+    uint64_t next_cursor_id_{1};
+    std::unordered_map<uint64_t, CursorEntry> open_cursors_;
 };
 
 struct DatabaseStats {
@@ -162,6 +198,12 @@ private:
     [[nodiscard]] Result<QueryResult> execute_on_session(Session& session, std::string_view sql);
     [[nodiscard]] Result<QueryResult> execute_statement_on_session(
         Session& session, const query::Statement& stmt, const std::vector<Value>* params);
+    [[nodiscard]] Result<OpenCursorInfo> open_cursor_on_session(
+        Session& session, std::shared_ptr<query::Statement> stmt,
+        const std::vector<Value>* params, uint32_t batch_size);
+    [[nodiscard]] Result<CursorBatch> fetch_cursor_on_session(Session& session, uint64_t cursor_id,
+                                                              uint32_t batch_size);
+    [[nodiscard]] Result<void> close_cursor_on_session(Session& session, uint64_t cursor_id);
     [[nodiscard]] Result<std::string> explain_on_session(const Session& session,
                                                          std::string_view sql) const;
     [[nodiscard]] Result<void> authenticate_session(Session& session, std::string_view username,
@@ -174,12 +216,14 @@ private:
     std::unique_ptr<storage::BufferPool> buffer_pool_;
     std::unique_ptr<transaction::TransactionManager> txn_manager_;
     std::unique_ptr<query::Catalog> catalog_;
+    std::unique_ptr<query::StatsCatalog> stats_catalog_;
     std::unique_ptr<query::QueryEngine> query_engine_;
 
     std::shared_ptr<std::atomic<bool>> alive_{std::make_shared<std::atomic<bool>>(true)};
     Session default_session_{this, alive_};
     RecoveryStats last_recovery_{};
     bool crashed_{false};
+    std::atomic<uint64_t> catalog_epoch_{0};
     mutable std::shared_mutex schema_latch_;
 };
 

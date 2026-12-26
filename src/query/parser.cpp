@@ -252,6 +252,18 @@ Result<Statement> Parser::parse_statement()
         }
         return Statement{std::move(stmt)};
     }
+    case TokenType::KW_ANALYZE: {
+        advance();
+        AnalyzeStmt stmt{};
+        if (check(TokenType::IDENTIFIER)) {
+            auto tbl = parse_identifier("table name");
+            if (!tbl) {
+                return std::unexpected(tbl.error());
+            }
+            stmt.table_name = std::move(*tbl);
+        }
+        return Statement{std::move(stmt)};
+    }
     default: {
         const Token& tok = peek();
         return make_error(ErrorCode::SyntaxError,

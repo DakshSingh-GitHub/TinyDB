@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 
 #include "tinydb/common/types.hpp"
 
@@ -21,6 +22,8 @@ struct Config {
     std::size_t buffer_pool_size{DEFAULT_BUFFER_POOL_SIZE};
     bool sync_on_commit{true};
     bool read_only{false};
+    std::size_t work_mem_bytes{4 * 1024 * 1024};
+    std::filesystem::path temp_dir{};
 };
 
 } // namespace tinydb

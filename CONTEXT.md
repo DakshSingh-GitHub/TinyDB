@@ -1,7 +1,7 @@
 # TinyDB — Engineering Context & Session Change Log
 
 > **Last Updated:** 2026-12-26
-> **Purpose:** Persistent engineering handoff summarizing the competitive analysis, completed Phase 1–3 engine/server upgrades, verification results, deployment details, and remaining roadmap.
+> **Purpose:** Persistent engineering handoff summarizing the competitive analysis, completed Phase 1–4 engine/server upgrades, verification results, deployment details, and remaining roadmap.
 
 ---
 
@@ -111,13 +111,47 @@ A full codebase audit across the C++23 core (`include/`, `src/`), Java 25 FFM/se
 
 ---
 
-## 5. Verification & Benchmarks
+## 5. Completed Work — Phase 4: Cost-Based Optimizer, External Merge Sort & Streaming Results
 
-- **C++23 (`ctest --test-dir cmake-build-debug`)**: **72/72 tests passing (100%)**
+### 5.1 `ANALYZE`, `__tinydb_stats` & Equi-Depth Histograms
+- **`include/tinydb/query/statistics.hpp`, `src/query/statistics.cpp`, `include/tinydb/query/lexer.hpp`, `src/query/lexer.cpp`, `include/tinydb/query/ast.hpp`, `src/query/parser.cpp`, `include/tinydb/common/auth.hpp`, `src/common/auth.cpp`**
+  - Added `ANALYZE [table_name];` DDL/admin statement (`KW_ANALYZE`, `AnalyzeStmt`, exclusive schema latch, privileged-only authorization).
+  - Auto-creates internal system table `__tinydb_stats` (`PRIMARY KEY (table_name, column_name)`) storing `row_count`, `page_count`, `null_count`, reservoir-sampled `ndv` (up to 16,384 samples), `min_val`, `max_val`, JSON equi-depth histogram bounds (up to 64 buckets), and `analyzed_at`.
+  - Loads persisted stats into in-memory `StatsCatalog` on `Database::open()`, reloads on aborted `ANALYZE` rollback, and erases table stats on `DROP TABLE`.
+
+### 5.2 Cost-Based Optimizer, `IndexOnlyScan`, Index-Order `LIMIT` & DP Join Ordering
+- **`include/tinydb/query/optimizer.hpp`, `src/query/optimizer.cpp`, `include/tinydb/query/executor.hpp`, `src/query/executor.cpp`**
+  - Added `Optimizer` with histogram/NDV selectivity estimation (`=`, `!=`, `<`/`<=`/`>`/`>=`, `BETWEEN`, `IN`, `LIKE`/`ILIKE`, `IS NULL`, `AND`/`OR`/`NOT`), `SeqScan`/`IndexScan`/`IndexOnlyScan` costing, and `HashJoin` (with `swap_build_probe` for `INNER` joins) vs `NestedLoopJoin` costing.
+  - Added `IndexOnlyScanExecutor` reading keys directly from B+Tree leaves while checking MVCC visibility headers at `RID` without deserializing tuple payloads.
+  - Added descending `BPlusTree::range_scan(..., descending)` / `find_rightmost_leaf()` and index-order `ORDER BY ... LIMIT` pushdown on non-null / `IS NOT NULL`-filtered columns, omitting `SortExecutor`.
+  - Added exact System-R bitmask DP join ordering over contiguous `INNER`/`CROSS` blocks (2–8 tables; greedy fallback >8 tables), treating `LEFT`/`RIGHT` outer joins as ordering barriers and preserving `SELECT *` column order.
+  - Updated `EXPLAIN` to show `[rows=..., cost=...]`, `IndexScan(..., DESC)`, `IndexOnlyScan`, `HashJoin`, and `NestedLoopJoin`.
+
+### 5.3 External Merge Sort (`work_mem` Spill-to-Disk)
+- **`include/tinydb/common/config.hpp`, `include/tinydb/query/executor.hpp`, `src/query/executor.cpp`**
+  - Added `Config::work_mem_bytes` (default 4 MiB) and `Config::temp_dir`.
+  - Upgraded `SortExecutor` to spill sorted runs to RAII `TempRunFile`s (`*.run.tmp`) and perform stable $k$-way min-heap merges when accumulated bytes exceed `work_mem_bytes`, unconditionally deleting temp run files on EOF, error, early `LIMIT`, or destruction.
+
+### 5.4 Pull-Based Streaming Cursors (C++, C ABI v4, Java FFM, Wire & TS)
+- **`include/tinydb/database.hpp`, `src/database.cpp`, `include/tinydb/c_api.h`, `src/c_api.cpp`**
+  - Added `Session::open_cursor()`, `open_cursor_prepared()`, `fetch_cursor()`, `close_cursor()` (`MAX_OPEN_CURSORS = 32`, `catalog_epoch_` DDL invalidation returning `TxAborted`, explicit-txn cleanup, and `shared_ptr<Statement>` lifetime keepalive).
+  - Bumped `TINYDB_ABI_VERSION` to `4u` and added `tinydb_cursor_open`, `tinydb_cursor_open_prepared`, `tinydb_cursor_fetch`, and `tinydb_cursor_close`.
+- **`tinydb-net/` & `tdb-net/src/lib/tinydb-wire.ts`**
+  - Updated `NativeBindings.EXPECTED_ABI_VERSION = 4` and added `TinyDBCursor`, `TinyDBSession.openCursor`/`openCursorPrepared`.
+  - Added wire opcodes `QUERY_STREAM (0x11)`, `FETCH_BATCH (0x12)`, `CLOSE_CURSOR (0x13)`, `STREAM_OPENED (0x8B)`, `BATCH_DATA (0x8C)`, `CURSOR_CLOSED (0x8D)` across Java protocol/server and TypeScript wire codec.
+  - Enforced a 4 MiB per-frame batch byte cap in `TinyDBServer` so >16 MiB total result sets stream safely across multiple frames.
+
+---
+
+## 6. Verification & Benchmarks
+
+- **C++23 (`ctest --test-dir cmake-build-debug`)**: **81/81 tests passing (100%)**
   - New Phase 1 tests (`tests/integration/mvcc_integration_test.cpp`): `ParallelMultiSessionReadWriteWorkload`, `ReadCommittedLockWaitUnblocksOnCommit`, `SharedReadOnlyOpenAllowsConcurrentReadersAndRejectsWrites`.
   - New Phase 2 tests (`tests/recovery/recovery_test.cpp`): `OverflowTupleInsertUpdateRollbackAndCrashRecovery`, `DropTableReclaimsPagesAndStopsFileGrowth`, `PhysiologicalBTreeWalAndWalLoggedVacuumSurviveCrash`, `DetectsCorruptedHeapPageChecksum`.
   - New Phase 3 tests (`tests/integration/sql_integration_test.cpp`): `Phase3ExtendedDataTypesAndJsonExtract`, `Phase3PreparedStatementsQMarkAndDollar`, `Phase3JoinsAggregatesSubqueriesCtesAndExpressions`, `Phase3AlterTableCompositeKeysConstraintsUpsertReturning`.
-- **Java 25 (`mvn -B -f tinydb-net/pom.xml test`)**: **27/27 tests — BUILD SUCCESS** across all 4 modules (`tinydb-native`, `tinydb-protocol`, `tinydb-server`, `tinydb-jdbc`), including `concurrentClientsOperateOnDifferentDatabasesSimultaneously` and `phase3PreparedStatementsAndExtendedDataTypesOverWire` in `TinyDBServerTest.java`.
+  - New Phase 4 tests: `OptimizerTest.*` (4 unit tests in `tests/unit/optimizer_test.cpp`), plus `Phase4AnalyzeStatsAndHistograms`, `Phase4IndexOrderLimitPushdown`, `Phase4DpJoinOrderingAndExplain`, `Phase4ExternalMergeSortSpillsAndCleansUpTempFiles`, and `Phase4StreamingCursorLifecycleAndInvalidation` in `tests/integration/sql_integration_test.cpp`.
+- **Java 25 (`mvn -B -f tinydb-net/pom.xml test`)**: **28/28 tests — BUILD SUCCESS** across all 4 modules (`tinydb-native`, `tinydb-protocol`, `tinydb-server`, `tinydb-jdbc`), including `streamingCursorTransfersOver20MiBResultSet` in `TinyDBServerTest.java`.
+- **Release build (`cmake --build build/release -j 8`)**: succeeded cleanly (ABI v4 `libtinydb.dylib` in sync).
 - **Next.js 15 (`tsc --noEmit`)**: **0 type errors**.
 - **Debug Benchmark (`./cmake-build-debug/tinydb_bench`, 10k rows, 512-frame pool, `sync_on_commit = false`)**:
   - Sequential Inserts: **979 ops/s → 1,579 ops/s (+61%)**; p50 **987.2 µs → 617.2 µs**
@@ -127,7 +161,7 @@ A full codebase audit across the C++23 core (`include/`, `src/`), Java 25 FFM/se
 
 ---
 
-## 6. Cloud Run Deployment Topology
+## 7. Cloud Run Deployment Topology
 
 - **GCP Project:** `vlyxir-96a0b`
 - **Cloud Run Service:** `tinydb-studio` (`us-central1`, `--max-instances 1`)
@@ -138,9 +172,8 @@ A full codebase audit across the C++23 core (`include/`, `src/`), Java 25 FFM/se
 
 ---
 
-## 7. Next Up (Phases 4–6)
+## 8. Next Up (Phases 5–6)
 
 See [`implementation_plan.md`](./implementation_plan.md) for full details:
-1. **Phase 4:** `ANALYZE` stats + cost-based optimizer, index-order `ORDER BY`, external merge sort, streaming cursors (>16 MiB).
-2. **Phase 5:** `TinyDBPreparedStatement`, `TinyDBDatabaseMetaData`, JDBC URL auth, optional PostgreSQL wire v3.
-3. **Phase 6:** TLS 1.3 on TCP wire, AES-256-GCM page encryption at rest, `jlink` slim runtime / native `tinydb serve`.
+1. **Phase 5:** `TinyDBPreparedStatement`, `TinyDBDatabaseMetaData`, JDBC URL auth, optional PostgreSQL wire v3.
+2. **Phase 6:** TLS 1.3 on TCP wire, AES-256-GCM page encryption at rest, `jlink` slim runtime / native `tinydb serve`.

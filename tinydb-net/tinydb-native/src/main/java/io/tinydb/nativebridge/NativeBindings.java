@@ -27,7 +27,7 @@ import java.util.concurrent.ConcurrentHashMap;
  */
 final class NativeBindings {
 
-    static final int EXPECTED_ABI_VERSION = 3;
+    static final int EXPECTED_ABI_VERSION = 4;
 
     static final StructLayout CELL_LAYOUT = MemoryLayout.structLayout(
             ValueLayout.JAVA_LONG.withName("int_val"),
@@ -102,6 +102,10 @@ final class NativeBindings {
     private final MethodHandle sessionPrepareHandle;
     private final MethodHandle sessionExecPreparedHandle;
     private final MethodHandle sessionClosePreparedHandle;
+    private final MethodHandle cursorOpenHandle;
+    private final MethodHandle cursorOpenPreparedHandle;
+    private final MethodHandle cursorFetchHandle;
+    private final MethodHandle cursorCloseHandle;
 
     @SuppressWarnings("restricted")
     private NativeBindings(Path libraryPath) {
@@ -181,6 +185,26 @@ final class NativeBindings {
                 .map(sym -> linker.downcallHandle(sym, FunctionDescriptor.of(
                         ValueLayout.JAVA_INT,
                         ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.ADDRESS)))
+                .orElse(null);
+        this.cursorOpenHandle = lookup.find("tinydb_cursor_open")
+                .map(sym -> linker.downcallHandle(sym, FunctionDescriptor.of(
+                        ValueLayout.JAVA_INT,
+                        ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS,
+                        ValueLayout.ADDRESS)))
+                .orElse(null);
+        this.cursorOpenPreparedHandle = lookup.find("tinydb_cursor_open_prepared")
+                .map(sym -> linker.downcallHandle(sym, FunctionDescriptor.of(
+                        ValueLayout.JAVA_INT,
+                        ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.ADDRESS,
+                        ValueLayout.JAVA_LONG, ValueLayout.ADDRESS, ValueLayout.ADDRESS)))
+                .orElse(null);
+        this.cursorFetchHandle = lookup.find("tinydb_cursor_fetch")
+                .map(sym -> linker.downcallHandle(sym, FunctionDescriptor.of(
+                        ValueLayout.ADDRESS,
+                        ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS)))
+                .orElse(null);
+        this.cursorCloseHandle = lookup.find("tinydb_cursor_close")
+                .map(sym -> linker.downcallHandle(sym, FunctionDescriptor.ofVoid(ValueLayout.ADDRESS)))
                 .orElse(null);
 
         int abiVersion = abiVersion();
@@ -478,6 +502,52 @@ final class NativeBindings {
             return (int) sessionClosePreparedHandle.invokeExact(session, stmtId, outErr);
         } catch (Throwable t) {
             throw new TinyDBNativeException("Failed to invoke tinydb_session_close_prepared", t);
+        }
+    }
+
+    int cursorOpen(MemorySegment session, MemorySegment sql, MemorySegment outCursor, MemorySegment outErr) {
+        if (cursorOpenHandle == null) {
+            throw new UnsupportedOperationException("tinydb_cursor_open symbol not available");
+        }
+        try {
+            return (int) cursorOpenHandle.invokeExact(session, sql, outCursor, outErr);
+        } catch (Throwable t) {
+            throw new TinyDBNativeException("Failed to invoke tinydb_cursor_open", t);
+        }
+    }
+
+    int cursorOpenPrepared(MemorySegment session, long stmtId, MemorySegment params, long numParams,
+                           MemorySegment outCursor, MemorySegment outErr) {
+        if (cursorOpenPreparedHandle == null) {
+            throw new UnsupportedOperationException("tinydb_cursor_open_prepared symbol not available");
+        }
+        try {
+            return (int) cursorOpenPreparedHandle.invokeExact(
+                    session, stmtId, params, numParams, outCursor, outErr);
+        } catch (Throwable t) {
+            throw new TinyDBNativeException("Failed to invoke tinydb_cursor_open_prepared", t);
+        }
+    }
+
+    MemorySegment cursorFetch(MemorySegment cursor, int maxRows, MemorySegment outHasMore) {
+        if (cursorFetchHandle == null) {
+            throw new UnsupportedOperationException("tinydb_cursor_fetch symbol not available");
+        }
+        try {
+            return (MemorySegment) cursorFetchHandle.invokeExact(cursor, maxRows, outHasMore);
+        } catch (Throwable t) {
+            throw new TinyDBNativeException("Failed to invoke tinydb_cursor_fetch", t);
+        }
+    }
+
+    void cursorClose(MemorySegment cursor) {
+        if (cursorCloseHandle == null) {
+            throw new UnsupportedOperationException("tinydb_cursor_close symbol not available");
+        }
+        try {
+            cursorCloseHandle.invokeExact(cursor);
+        } catch (Throwable t) {
+            throw new TinyDBNativeException("Failed to invoke tinydb_cursor_close", t);
         }
     }
 

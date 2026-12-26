@@ -86,6 +86,7 @@ enum class TokenType : uint8_t {
     KW_PREPARE,
     KW_PREPARED,
     KW_VACUUM,
+    KW_ANALYZE,
     KW_ISOLATION,
     KW_LEVEL,
     KW_READ,

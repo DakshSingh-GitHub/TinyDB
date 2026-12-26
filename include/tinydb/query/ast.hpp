@@ -290,12 +290,15 @@ struct SetIsolationLevelStmt {
 struct VacuumStmt {
     std::optional<std::string> table_name;
 };
+struct AnalyzeStmt {
+    std::optional<std::string> table_name;
+};
 
 using Statement =
     std::variant<CreateTableStmt, DropTableStmt, DropIndexStmt, AlterTableStmt, CreateIndexStmt,
                  InsertStmt, SelectStmt, UpdateStmt, DeleteStmt, BeginStmt, CommitStmt,
                  RollbackStmt, SavepointStmt, ReleaseSavepointStmt, RollbackToSavepointStmt,
                  PrepareTransactionStmt, CommitPreparedStmt, RollbackPreparedStmt,
-                 SetIsolationLevelStmt, VacuumStmt>;
+                 SetIsolationLevelStmt, VacuumStmt, AnalyzeStmt>;
 
 } // namespace tinydb::query

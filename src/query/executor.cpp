@@ -2,15 +2,28 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <limits>
+#include <queue>
+#include <random>
 #include <unordered_map>
 #include <unordered_set>
 
+#if defined(_WIN32)
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
+
+#include "tinydb/common/auth.hpp"
 #include "tinydb/common/serializer.hpp"
+#include "tinydb/query/optimizer.hpp"
 #include "tinydb/query/parser.hpp"
 #include "tinydb/storage/slotted_page.hpp"
 #include "tinydb/transaction/lock_manager.hpp"
@@ -192,9 +205,12 @@ void collect_overflow_pages(ExecutionContext ctx, std::span<const std::byte> raw
                                              transaction::TransactionManager* tm,
                                              transaction::Transaction* txn,
                                              const std::vector<Value>* params = nullptr,
-                                             const SubqueryEvaluator* subquery_eval = nullptr)
+                                             const SubqueryEvaluator* subquery_eval = nullptr,
+                                             std::size_t work_mem_bytes = 4 * 1024 * 1024,
+                                             std::filesystem::path temp_dir = {})
 {
-    ExecutionContext ctx{bp, cat, tm, txn, {}, params, subquery_eval};
+    ExecutionContext ctx{bp, cat, tm, txn, {}, params, subquery_eval, work_mem_bytes,
+                         std::move(temp_dir)};
     if (tm != nullptr) {
         ctx.snapshot = (txn != nullptr) ? tm->refresh_snapshot(*txn) : tm->current_snapshot();
     }
@@ -807,158 +823,6 @@ std::string expr_display_name(const Expr& expr)
         return value_to_string(lit->value);
     }
     return "expr";
-}
-
-// Flattens top-level AND conjuncts from a WHERE expression.
-void collect_and_conjuncts(const Expr* expr, std::vector<const Expr*>& out)
-{
-    if (expr == nullptr) {
-        return;
-    }
-    if (const auto* bin = std::get_if<BinaryExpr>(&expr->node); bin != nullptr && bin->op == BinaryOp::AND) {
-        collect_and_conjuncts(bin->left.get(), out);
-        collect_and_conjuncts(bin->right.get(), out);
-        return;
-    }
-    out.push_back(expr);
-}
-
-BinaryOp flip_comparison(BinaryOp op) noexcept
-{
-    switch (op) {
-    case BinaryOp::LT:
-        return BinaryOp::GT;
-    case BinaryOp::LTE:
-        return BinaryOp::GTE;
-    case BinaryOp::GT:
-        return BinaryOp::LT;
-    case BinaryOp::GTE:
-        return BinaryOp::LTE;
-    default:
-        return op;
-    }
-}
-
-struct IndexPlan {
-    IndexInfo index;
-    std::optional<Value> low;
-    std::optional<Value> high;
-    bool low_inclusive{true};
-    bool high_inclusive{true};
-};
-
-std::optional<IndexPlan> extract_index_plan(const TableInfo* table, const Expr* where_clause,
-                                            const std::vector<Value>* params = nullptr)
-{
-    if (where_clause == nullptr || table->indexes.empty()) {
-        return std::nullopt;
-    }
-    std::vector<const Expr*> conjuncts;
-    collect_and_conjuncts(where_clause, conjuncts);
-
-    // Try each index in the table; prefer equality match over range match.
-    std::optional<IndexPlan> best_range;
-
-    for (const auto& idx : table->indexes) {
-        if (idx.is_composite()) {
-            continue;
-        }
-        std::optional<Value> low;
-        std::optional<Value> high;
-        bool low_inc = true;
-        bool high_inc = true;
-        bool matched_eq = false;
-        bool matched_any = false;
-
-        for (const Expr* conj : conjuncts) {
-            const auto* bin = std::get_if<BinaryExpr>(&conj->node);
-            if (bin == nullptr) {
-                continue;
-            }
-            if (bin->op != BinaryOp::EQ && bin->op != BinaryOp::LT && bin->op != BinaryOp::LTE &&
-                bin->op != BinaryOp::GT && bin->op != BinaryOp::GTE) {
-                continue;
-            }
-
-            const ColumnRefExpr* col_ref = nullptr;
-            const Expr* val_expr = nullptr;
-            BinaryOp effective_op = bin->op;
-
-            if (const auto* lc = std::get_if<ColumnRefExpr>(&bin->left->node)) {
-                col_ref = lc;
-                val_expr = bin->right.get();
-            } else if (const auto* rc = std::get_if<ColumnRefExpr>(&bin->right->node)) {
-                col_ref = rc;
-                val_expr = bin->left.get();
-                effective_op = flip_comparison(bin->op);
-            } else {
-                continue;
-            }
-
-            auto col_idx = table->find_column(col_ref->column_name);
-            if (!col_idx || *col_idx != idx.column_index) {
-                continue;
-            }
-
-            // Evaluate constant RHS expression (no tuple needed, params supported).
-            auto val_res = evaluate_expr(*val_expr, nullptr, nullptr, params);
-            if (!val_res || is_null(*val_res)) {
-                continue;
-            }
-            auto coerced = coerce_value(*val_res, idx.key_type);
-            if (!coerced) {
-                continue;
-            }
-
-            matched_any = true;
-            switch (effective_op) {
-            case BinaryOp::EQ:
-                low = *coerced;
-                high = *coerced;
-                low_inc = true;
-                high_inc = true;
-                matched_eq = true;
-                break;
-            case BinaryOp::GT:
-                if (!low || compare_keys(*coerced, *low) > 0 ||
-                    (compare_keys(*coerced, *low) == 0 && low_inc)) {
-                    low = *coerced;
-                    low_inc = false;
-                }
-                break;
-            case BinaryOp::GTE:
-                if (!low || compare_keys(*coerced, *low) > 0) {
-                    low = *coerced;
-                    low_inc = true;
-                }
-                break;
-            case BinaryOp::LT:
-                if (!high || compare_keys(*coerced, *high) < 0 ||
-                    (compare_keys(*coerced, *high) == 0 && high_inc)) {
-                    high = *coerced;
-                    high_inc = false;
-                }
-                break;
-            case BinaryOp::LTE:
-                if (!high || compare_keys(*coerced, *high) < 0) {
-                    high = *coerced;
-                    high_inc = true;
-                }
-                break;
-            default:
-                break;
-            }
-        }
-
-        if (matched_eq) {
-            return IndexPlan{idx, std::move(low), std::move(high), low_inc, high_inc};
-        }
-        if (matched_any && !best_range.has_value()) {
-            best_range = IndexPlan{idx, std::move(low), std::move(high), low_inc, high_inc};
-        }
-    }
-
-    return best_range;
 }
 
 bool checked_add(int64_t a, int64_t b, int64_t& out) noexcept
@@ -1997,14 +1861,15 @@ Result<std::optional<Tuple>> SeqScanExecutor::next()
 IndexScanExecutor::IndexScanExecutor(ExecutionContext ctx, std::shared_ptr<const TableInfo> table,
                                      IndexInfo index_info, std::optional<Value> low,
                                      std::optional<Value> high, bool low_inclusive,
-                                     bool high_inclusive)
-    : ctx_(ctx)
+                                     bool high_inclusive, bool descending)
+    : ctx_(std::move(ctx))
     , table_(std::move(table))
     , index_info_(std::move(index_info))
     , low_(std::move(low))
     , high_(std::move(high))
     , low_inclusive_(low_inclusive)
     , high_inclusive_(high_inclusive)
+    , descending_(descending)
 {
     columns_.reserve(table_->columns.size());
     for (const auto& c : table_->columns) {
@@ -2027,7 +1892,7 @@ Result<void> IndexScanExecutor::init()
                                                index_info_.key_type, index_info_.is_unique,
                                                ctx_.txn_manager, index::BPlusTree::RootChangeCallback{},
                                                0, index_info_.tree_latch);
-    iter_ = tree_->range_scan(low_, high_, low_inclusive_, high_inclusive_);
+    iter_ = tree_->range_scan(low_, high_, low_inclusive_, high_inclusive_, descending_);
     last_rid_ = RID{};
     if (ctx_.txn_manager != nullptr && ctx_.txn != nullptr) {
         const uint64_t oid = table_oid(table_.get());
@@ -2093,6 +1958,125 @@ Result<std::optional<Tuple>> IndexScanExecutor::next()
                 // Always report the head RID so parent DML executors update/delete the head slot.
                 last_rid_ = head_rid;
                 return std::move(*tuple);
+            }
+            if (ctx_.txn_manager != nullptr && ctx_.txn != nullptr &&
+                ctx_.txn->isolation_level == transaction::IsolationLevel::SERIALIZABLE) {
+                if (hdr.xmin != 0 && hdr.xmin != ctx_.txn->txn_id) {
+                    ctx_.txn_manager->mvcc_manager().on_read_newer_version(ctx_.txn->txn_id,
+                                                                           hdr.xmin);
+                }
+                if (hdr.xmax != INVALID_TXN_ID && hdr.xmax != ctx_.txn->txn_id) {
+                    ctx_.txn_manager->mvcc_manager().on_read_newer_version(ctx_.txn->txn_id,
+                                                                           hdr.xmax);
+                }
+            }
+            cur_rid = hdr.prev_version_rid;
+        }
+    }
+}
+
+// ---- IndexOnlyScanExecutor ----
+
+IndexOnlyScanExecutor::IndexOnlyScanExecutor(ExecutionContext ctx,
+                                             std::shared_ptr<const TableInfo> table,
+                                             IndexInfo index_info, std::optional<Value> low,
+                                             std::optional<Value> high, bool low_inclusive,
+                                             bool high_inclusive, bool descending)
+    : ctx_(std::move(ctx))
+    , table_(std::move(table))
+    , index_info_(std::move(index_info))
+    , low_(std::move(low))
+    , high_(std::move(high))
+    , low_inclusive_(low_inclusive)
+    , high_inclusive_(high_inclusive)
+    , descending_(descending)
+{
+    columns_.reserve(table_->columns.size());
+    for (const auto& c : table_->columns) {
+        columns_.push_back(c.name);
+    }
+}
+
+Result<void> IndexOnlyScanExecutor::init()
+{
+    PageID root_pid = index_info_.root_page_id;
+    if (ctx_.catalog != nullptr) {
+        for (std::size_t i = 0; i < table_->indexes.size(); ++i) {
+            if (table_->indexes[i].name == index_info_.name) {
+                root_pid = ctx_.catalog->get_index_root_page(table_->name, i);
+                break;
+            }
+        }
+    }
+    tree_ = std::make_unique<index::BPlusTree>(ctx_.buffer_pool, root_pid,
+                                               index_info_.key_type, index_info_.is_unique,
+                                               ctx_.txn_manager, index::BPlusTree::RootChangeCallback{},
+                                               0, index_info_.tree_latch);
+    iter_ = tree_->range_scan(low_, high_, low_inclusive_, high_inclusive_, descending_);
+    last_rid_ = RID{};
+    if (ctx_.txn_manager != nullptr && ctx_.txn != nullptr) {
+        const uint64_t oid = table_oid(table_.get());
+        if (auto lk = ctx_.txn_manager->lock_manager().lock(
+                ctx_.txn->txn_id, transaction::LockResource::table(oid),
+                transaction::LockMode::IS);
+            !lk) {
+            return std::unexpected(lk.error());
+        }
+        if (ctx_.txn->isolation_level == transaction::IsolationLevel::SERIALIZABLE) {
+            ctx_.txn_manager->mvcc_manager().record_siread_table(ctx_.txn->txn_id, oid);
+        }
+    }
+    return {};
+}
+
+Result<std::optional<Tuple>> IndexOnlyScanExecutor::next()
+{
+    while (true) {
+        auto entry = iter_.next();
+        if (!entry) {
+            return std::unexpected(entry.error());
+        }
+        if (!entry->has_value()) {
+            return std::nullopt;
+        }
+        auto resolved = resolve_forwarded_rid(ctx_, (*entry)->rid);
+        if (!resolved) {
+            return std::unexpected(resolved.error());
+        }
+        if (!resolved->has_value()) {
+            continue;
+        }
+        const RID head_rid = **resolved;
+        RID cur_rid = head_rid;
+        std::unordered_set<RID, transaction::RIDHash> visited_versions;
+        while (cur_rid.is_valid() && visited_versions.insert(cur_rid).second) {
+            auto guard = ctx_.buffer_pool->fetch_page_read(cur_rid.page_id);
+            if (!guard) {
+                return std::unexpected(guard.error());
+            }
+            storage::ConstSlottedPage sp(guard->data());
+            if (sp.is_slot_deleted(cur_rid.slot_id) || sp.is_slot_forwarded(cur_rid.slot_id)) {
+                break;
+            }
+            auto raw = sp.get_tuple(cur_rid.slot_id);
+            if (!raw) {
+                return std::unexpected(raw.error());
+            }
+            // Only inspect the MVCC header — avoid deserializing full tuple payload or overflow pages.
+            const auto hdr = transaction::MvccManager::decode_header(*raw);
+            if (ctx_.txn_manager == nullptr ||
+                ctx_.txn_manager->mvcc_manager().is_visible(hdr, ctx_.snapshot)) {
+                if (ctx_.txn_manager != nullptr && ctx_.txn != nullptr &&
+                    ctx_.txn->isolation_level == transaction::IsolationLevel::SERIALIZABLE) {
+                    ctx_.txn_manager->mvcc_manager().record_siread_tuple(ctx_.txn->txn_id,
+                                                                         head_rid);
+                }
+                Tuple tuple(table_->columns.size(), Value{std::monostate{}});
+                if (index_info_.column_index < tuple.size()) {
+                    tuple[index_info_.column_index] = (*entry)->key;
+                }
+                last_rid_ = head_rid;
+                return tuple;
             }
             if (ctx_.txn_manager != nullptr && ctx_.txn != nullptr &&
                 ctx_.txn->isolation_level == transaction::IsolationLevel::SERIALIZABLE) {
@@ -2223,29 +2207,256 @@ Result<std::optional<Tuple>> ProjectExecutor::next()
 
 // ---- SortExecutor ----
 
+namespace {
+
+std::atomic<uint64_t> g_sort_run_counter{1};
+
+uint64_t current_process_id() noexcept
+{
+#if defined(_WIN32)
+    return static_cast<uint64_t>(_getpid());
+#else
+    return static_cast<uint64_t>(getpid());
+#endif
+}
+
+struct TempRunFile {
+    std::filesystem::path path;
+    std::ifstream reader;
+
+    TempRunFile() = default;
+    TempRunFile(const TempRunFile&) = delete;
+    TempRunFile& operator=(const TempRunFile&) = delete;
+    TempRunFile(TempRunFile&& other) noexcept
+        : path(std::move(other.path)), reader(std::move(other.reader))
+    {
+        other.path.clear();
+    }
+    TempRunFile& operator=(TempRunFile&& other) noexcept
+    {
+        if (this != &other) {
+            remove();
+            path = std::move(other.path);
+            reader = std::move(other.reader);
+            other.path.clear();
+        }
+        return *this;
+    }
+    ~TempRunFile() { remove(); }
+
+    void remove() noexcept
+    {
+        if (reader.is_open()) {
+            reader.close();
+        }
+        if (!path.empty()) {
+            std::error_code ec;
+            std::filesystem::remove(path, ec);
+            path.clear();
+        }
+    }
+};
+
+Result<void> write_run_record(std::ofstream& out, const Tuple& keys, const Tuple& row)
+{
+    auto kbytes = serialize_tuple(keys);
+    if (!kbytes) return std::unexpected(kbytes.error());
+    auto rbytes = serialize_tuple(row);
+    if (!rbytes) return std::unexpected(rbytes.error());
+
+    const uint32_t klen = static_cast<uint32_t>(kbytes->size());
+    const uint32_t rlen = static_cast<uint32_t>(rbytes->size());
+    out.write(reinterpret_cast<const char*>(&klen), sizeof(klen));
+    if (klen > 0) {
+        out.write(reinterpret_cast<const char*>(kbytes->data()),
+                  static_cast<std::streamsize>(klen));
+    }
+    out.write(reinterpret_cast<const char*>(&rlen), sizeof(rlen));
+    if (rlen > 0) {
+        out.write(reinterpret_cast<const char*>(rbytes->data()),
+                  static_cast<std::streamsize>(rlen));
+    }
+    if (!out.good()) {
+        return make_error(ErrorCode::IOError, "Failed writing external sort run record");
+    }
+    return {};
+}
+
+Result<std::optional<std::pair<Tuple, Tuple>>> read_run_record(std::ifstream& in)
+{
+    uint32_t klen = 0;
+    in.read(reinterpret_cast<char*>(&klen), sizeof(klen));
+    if (in.eof() && in.gcount() == 0) {
+        return std::nullopt;
+    }
+    if (!in.good()) {
+        return make_error(ErrorCode::IOError, "Failed reading external sort run key length");
+    }
+    std::vector<std::byte> kbuf(klen);
+    if (klen > 0) {
+        in.read(reinterpret_cast<char*>(kbuf.data()), static_cast<std::streamsize>(klen));
+        if (!in.good()) {
+            return make_error(ErrorCode::IOError, "Failed reading external sort run key payload");
+        }
+    }
+    uint32_t rlen = 0;
+    in.read(reinterpret_cast<char*>(&rlen), sizeof(rlen));
+    if (!in.good()) {
+        return make_error(ErrorCode::IOError, "Failed reading external sort run row length");
+    }
+    std::vector<std::byte> rbuf(rlen);
+    if (rlen > 0) {
+        in.read(reinterpret_cast<char*>(rbuf.data()), static_cast<std::streamsize>(rlen));
+        if (!in.good()) {
+            return make_error(ErrorCode::IOError, "Failed reading external sort run row payload");
+        }
+    }
+    auto ktup = deserialize_tuple(kbuf);
+    if (!ktup) return std::unexpected(ktup.error());
+    auto rtup = deserialize_tuple(rbuf);
+    if (!rtup) return std::unexpected(rtup.error());
+    return std::make_pair(std::move(*ktup), std::move(*rtup));
+}
+
+} // namespace
+
+struct SortExecutor::ExternalMergeState {
+    struct HeapItem {
+        Tuple keys;
+        Tuple row;
+        std::size_t run_idx{0};
+        uint64_t seq{0};
+    };
+
+    struct HeapCompare {
+        const std::vector<OrderByItem>* order_by{nullptr};
+        bool operator()(const HeapItem& a, const HeapItem& b) const noexcept
+        {
+            if (order_by != nullptr) {
+                for (std::size_t i = 0; i < order_by->size() && i < a.keys.size() && i < b.keys.size(); ++i) {
+                    const int cmp = compare_keys(a.keys[i], b.keys[i]);
+                    if (cmp != 0) {
+                        // priority_queue puts largest on top; return true when a should come AFTER b.
+                        return (*order_by)[i].ascending ? (cmp > 0) : (cmp < 0);
+                    }
+                }
+            }
+            if (a.run_idx != b.run_idx) {
+                return a.run_idx > b.run_idx;
+            }
+            return a.seq > b.seq;
+        }
+    };
+
+    std::vector<TempRunFile> runs;
+    std::vector<uint64_t> run_seqs;
+    std::priority_queue<HeapItem, std::vector<HeapItem>, HeapCompare> heap;
+
+    explicit ExternalMergeState(const std::vector<OrderByItem>* ob)
+        : heap(HeapCompare{ob})
+    {}
+};
+
 SortExecutor::SortExecutor(std::unique_ptr<Executor> child,
                            std::shared_ptr<const TableInfo> schema,
                            const std::vector<OrderByItem>* order_by,
                            const std::vector<Value>* params,
                            const SubqueryEvaluator* subquery_eval,
-                           const std::vector<SelectItem>* select_aliases)
+                           const std::vector<SelectItem>* select_aliases,
+                           std::size_t work_mem_bytes,
+                           std::filesystem::path temp_dir)
     : child_(std::move(child)),
       schema_(std::move(schema)),
       order_by_(order_by),
       params_(params),
       subquery_eval_(subquery_eval),
-      select_aliases_(select_aliases)
+      select_aliases_(select_aliases),
+      work_mem_bytes_(work_mem_bytes > 0 ? work_mem_bytes : (4 * 1024 * 1024)),
+      temp_dir_(std::move(temp_dir))
 {}
+
+SortExecutor::~SortExecutor()
+{
+    cleanup_runs();
+}
+
+void SortExecutor::cleanup_runs() noexcept
+{
+    merge_state_.reset();
+}
 
 Result<void> SortExecutor::init()
 {
     sorted_rows_.clear();
     cursor_ = 0;
+    cleanup_runs();
 
     if (auto res = child_->init(); !res) {
         return res;
     }
+
+    auto comparator = [this](const auto& a, const auto& b) {
+        if (order_by_ == nullptr) return false;
+        for (std::size_t i = 0; i < order_by_->size(); ++i) {
+            const int cmp = compare_keys(a.second[i], b.second[i]);
+            if (cmp != 0) {
+                return (*order_by_)[i].ascending ? (cmp < 0) : (cmp > 0);
+            }
+        }
+        return false;
+    };
+
     std::vector<std::pair<Tuple, std::vector<Value>>> keyed_rows;
+    std::vector<TempRunFile> spilled_runs;
+    std::size_t acc_bytes = 0;
+
+    auto spill_current_run = [&]() -> Result<void> {
+        if (keyed_rows.empty()) {
+            return {};
+        }
+        if (order_by_ != nullptr && !order_by_->empty()) {
+            std::stable_sort(keyed_rows.begin(), keyed_rows.end(), comparator);
+        }
+        std::filesystem::path dir = temp_dir_;
+        if (dir.empty()) {
+            std::error_code ec;
+            dir = std::filesystem::temp_directory_path(ec);
+        }
+        std::error_code ec;
+        std::filesystem::create_directories(dir, ec);
+
+        const uint64_t pid = current_process_id();
+        const uint64_t seq = g_sort_run_counter.fetch_add(1, std::memory_order_relaxed);
+        const std::filesystem::path run_path =
+            dir / ("tinydb.sort." + std::to_string(pid) + "." + std::to_string(seq) + ".run.tmp");
+
+        TempRunFile rf{};
+        rf.path = run_path;
+        std::ofstream out(run_path, std::ios::binary | std::ios::trunc);
+        if (!out.is_open()) {
+            return make_error(ErrorCode::IOError,
+                              "Failed to create external sort run file: " + run_path.string());
+        }
+        for (const auto& [tup, keys] : keyed_rows) {
+            if (auto w = write_run_record(out, keys, tup); !w) {
+                out.close();
+                rf.remove();
+                return w;
+            }
+        }
+        out.flush();
+        if (!out.good()) {
+            out.close();
+            rf.remove();
+            return make_error(ErrorCode::IOError, "Failed flushing external sort run file");
+        }
+        out.close();
+        spilled_runs.push_back(std::move(rf));
+        keyed_rows.clear();
+        acc_bytes = 0;
+        return {};
+    };
+
     while (true) {
         auto row = child_->next();
         if (!row) {
@@ -2292,31 +2503,80 @@ Result<void> SortExecutor::init()
                 }
             }
         }
+        const std::size_t entry_bytes =
+            serialized_tuple_size(**row) + serialized_tuple_size(keys) + 64;
+        if (acc_bytes > 0 && acc_bytes + entry_bytes > work_mem_bytes_) {
+            if (auto s = spill_current_run(); !s) {
+                return s;
+            }
+        }
+        acc_bytes += entry_bytes;
         keyed_rows.emplace_back(std::move(**row), std::move(keys));
     }
 
-    if (order_by_ != nullptr && !order_by_->empty()) {
-        std::stable_sort(keyed_rows.begin(), keyed_rows.end(),
-                         [this](const auto& a, const auto& b) {
-                             for (std::size_t i = 0; i < order_by_->size(); ++i) {
-                                 const int cmp = compare_keys(a.second[i], b.second[i]);
-                                 if (cmp != 0) {
-                                     return (*order_by_)[i].ascending ? (cmp < 0) : (cmp > 0);
-                                 }
-                             }
-                             return false;
-                         });
+    if (spilled_runs.empty()) {
+        if (order_by_ != nullptr && !order_by_->empty()) {
+            std::stable_sort(keyed_rows.begin(), keyed_rows.end(), comparator);
+        }
+        sorted_rows_.reserve(keyed_rows.size());
+        for (auto& [tup, _] : keyed_rows) {
+            sorted_rows_.push_back(std::move(tup));
+        }
+        return {};
     }
 
-    sorted_rows_.reserve(keyed_rows.size());
-    for (auto& [tup, _] : keyed_rows) {
-        sorted_rows_.push_back(std::move(tup));
+    // Spill remaining in-memory rows as the final run and initialize k-way merge.
+    if (!keyed_rows.empty()) {
+        if (auto s = spill_current_run(); !s) {
+            return s;
+        }
     }
+
+    auto state = std::make_unique<ExternalMergeState>(order_by_);
+    state->runs = std::move(spilled_runs);
+    state->run_seqs.assign(state->runs.size(), 0);
+    for (std::size_t i = 0; i < state->runs.size(); ++i) {
+        state->runs[i].reader.open(state->runs[i].path, std::ios::binary);
+        if (!state->runs[i].reader.is_open()) {
+            return make_error(ErrorCode::IOError, "Failed to open external sort run for merge");
+        }
+        auto first = read_run_record(state->runs[i].reader);
+        if (!first) {
+            return std::unexpected(first.error());
+        }
+        if (first->has_value()) {
+            state->heap.push(ExternalMergeState::HeapItem{
+                std::move((*first)->first), std::move((*first)->second), i, state->run_seqs[i]++});
+        }
+    }
+    merge_state_ = std::move(state);
     return {};
 }
 
 Result<std::optional<Tuple>> SortExecutor::next()
 {
+    if (merge_state_ != nullptr) {
+        if (merge_state_->heap.empty()) {
+            cleanup_runs();
+            return std::nullopt;
+        }
+        ExternalMergeState::HeapItem top =
+            std::move(const_cast<ExternalMergeState::HeapItem&>(merge_state_->heap.top()));
+        merge_state_->heap.pop();
+
+        auto nxt = read_run_record(merge_state_->runs[top.run_idx].reader);
+        if (!nxt) {
+            cleanup_runs();
+            return std::unexpected(nxt.error());
+        }
+        if (nxt->has_value()) {
+            merge_state_->heap.push(ExternalMergeState::HeapItem{
+                std::move((*nxt)->first), std::move((*nxt)->second), top.run_idx,
+                merge_state_->run_seqs[top.run_idx]++});
+        }
+        return std::move(top.row);
+    }
+
     if (cursor_ >= sorted_rows_.size()) {
         return std::nullopt;
     }
@@ -2518,7 +2778,8 @@ HashJoinExecutor::HashJoinExecutor(std::unique_ptr<Executor> left, std::unique_p
                                    std::shared_ptr<const TableInfo> combined_schema,
                                    const Expr* left_key_expr, const Expr* right_key_expr,
                                    const Expr* residual_on, const std::vector<Value>* params,
-                                   const SubqueryEvaluator* subquery_eval)
+                                   const SubqueryEvaluator* subquery_eval,
+                                   bool swap_build_probe)
     : left_(std::move(left)),
       right_(std::move(right)),
       join_type_(join_type),
@@ -2529,7 +2790,8 @@ HashJoinExecutor::HashJoinExecutor(std::unique_ptr<Executor> left, std::unique_p
       right_key_expr_(right_key_expr),
       residual_on_(residual_on),
       params_(params),
-      subquery_eval_(subquery_eval)
+      subquery_eval_(subquery_eval),
+      swap_build_probe_(swap_build_probe && join_type == JoinType::INNER)
 {
     for (const auto& col : combined_schema_->columns) {
         columns_.push_back(col.name);
@@ -2542,6 +2804,60 @@ Result<void> HashJoinExecutor::init()
     cursor_ = 0;
     if (auto r = left_->init(); !r) return r;
     if (auto r = right_->init(); !r) return r;
+
+    const std::size_t left_cols = left_schema_->columns.size();
+    const std::size_t right_cols = right_schema_->columns.size();
+
+    if (swap_build_probe_) {
+        // Build hash table on smaller left input (INNER JOIN only).
+        std::vector<Tuple> left_rows;
+        std::unordered_map<std::string, std::vector<std::size_t>> hash_table;
+        while (true) {
+            auto row = left_->next();
+            if (!row) return std::unexpected(row.error());
+            if (!row->has_value()) break;
+            auto lk =
+                evaluate_expr(*left_key_expr_, left_schema_.get(), &**row, params_, subquery_eval_);
+            if (!lk) return std::unexpected(lk.error());
+            const std::size_t lidx = left_rows.size();
+            left_rows.push_back(std::move(**row));
+            if (!is_null(*lk)) {
+                hash_table[serialize_value_key(*lk)].push_back(lidx);
+            }
+        }
+
+        // Probe with right input, keeping output column order [left..., right...].
+        while (true) {
+            auto row = right_->next();
+            if (!row) return std::unexpected(row.error());
+            if (!row->has_value()) break;
+            auto rk = evaluate_expr(*right_key_expr_, right_schema_.get(), &**row, params_,
+                                    subquery_eval_);
+            if (!rk) return std::unexpected(rk.error());
+            if (is_null(*rk)) continue;
+            auto it = hash_table.find(serialize_value_key(*rk));
+            if (it == hash_table.end()) continue;
+            for (std::size_t li : it->second) {
+                Tuple combined;
+                combined.reserve(left_cols + right_cols);
+                combined.insert(combined.end(), left_rows[li].begin(), left_rows[li].end());
+                combined.insert(combined.end(), (*row)->begin(), (*row)->end());
+
+                bool ok = true;
+                if (residual_on_ != nullptr) {
+                    auto v = evaluate_expr(*residual_on_, combined_schema_.get(), &combined,
+                                           params_, subquery_eval_);
+                    if (!v) return std::unexpected(v.error());
+                    const auto* b = std::get_if<bool>(&*v);
+                    ok = (b != nullptr && *b);
+                }
+                if (ok) {
+                    output_rows_.push_back(std::move(combined));
+                }
+            }
+        }
+        return {};
+    }
 
     // Build hash table on right input.
     std::vector<Tuple> right_rows;
@@ -2560,8 +2876,6 @@ Result<void> HashJoinExecutor::init()
         }
     }
 
-    const std::size_t left_cols = left_schema_->columns.size();
-    const std::size_t right_cols = right_schema_->columns.size();
     std::vector<bool> right_matched(right_rows.size(), false);
 
     // Probe with left input.
@@ -3554,22 +3868,49 @@ Result<std::optional<Tuple>> DeleteExecutor::next()
 // ---- QueryEngine ----
 
 QueryEngine::QueryEngine(storage::BufferPool* buffer_pool, Catalog* catalog,
-                         transaction::TransactionManager* txn_manager)
-    : buffer_pool_(buffer_pool), catalog_(catalog), txn_manager_(txn_manager)
+                         transaction::TransactionManager* txn_manager,
+                         StatsCatalog* stats_catalog, std::size_t work_mem_bytes,
+                         std::filesystem::path temp_dir)
+    : buffer_pool_(buffer_pool),
+      catalog_(catalog),
+      txn_manager_(txn_manager),
+      stats_catalog_(stats_catalog),
+      work_mem_bytes_(work_mem_bytes > 0 ? work_mem_bytes : (4 * 1024 * 1024)),
+      temp_dir_(std::move(temp_dir))
 {}
 
 std::unique_ptr<Executor> QueryEngine::build_scan_executor(
     ExecutionContext ctx, std::shared_ptr<const TableInfo> table, const Expr* where_clause,
-    bool& used_index)
+    bool& used_index, const std::vector<SelectItem>* select_list,
+    const std::vector<OrderByItem>* order_by, std::optional<uint64_t> limit, bool has_group_by,
+    bool has_distinct, bool* out_order_by_satisfied)
 {
     used_index = false;
-    std::unique_ptr<Executor> scan;
+    if (out_order_by_satisfied != nullptr) {
+        *out_order_by_satisfied = false;
+    }
 
-    if (auto plan = extract_index_plan(table.get(), where_clause, ctx.params); plan.has_value()) {
+    Optimizer opt(stats_catalog_);
+    auto choice = opt.choose_scan(*table, where_clause, select_list, order_by, limit,
+                                  has_group_by, ctx.params, has_distinct);
+
+    std::unique_ptr<Executor> scan;
+    if (choice.strategy == ScanStrategy::INDEX_ONLY_SCAN && choice.index.has_value()) {
         used_index = true;
-        scan = std::make_unique<IndexScanExecutor>(ctx, table, std::move(plan->index),
-                                                   std::move(plan->low), std::move(plan->high),
-                                                   plan->low_inclusive, plan->high_inclusive);
+        if (out_order_by_satisfied != nullptr) {
+            *out_order_by_satisfied = choice.order_by_satisfied;
+        }
+        scan = std::make_unique<IndexOnlyScanExecutor>(
+            ctx, table, std::move(*choice.index), std::move(choice.low), std::move(choice.high),
+            choice.low_inclusive, choice.high_inclusive, choice.descending);
+    } else if (choice.strategy == ScanStrategy::INDEX_SCAN && choice.index.has_value()) {
+        used_index = true;
+        if (out_order_by_satisfied != nullptr) {
+            *out_order_by_satisfied = choice.order_by_satisfied;
+        }
+        scan = std::make_unique<IndexScanExecutor>(
+            ctx, table, std::move(*choice.index), std::move(choice.low), std::move(choice.high),
+            choice.low_inclusive, choice.high_inclusive, choice.descending);
     } else {
         scan = std::make_unique<SeqScanExecutor>(ctx, table);
     }
@@ -3615,29 +3956,61 @@ Result<QueryResult> QueryEngine::execute_statement(const Statement& stmt,
     if (const auto* s = std::get_if<VacuumStmt>(&stmt)) {
         return exec_vacuum(*s);
     }
+    if (const auto* s = std::get_if<AnalyzeStmt>(&stmt)) {
+        return exec_analyze(*s, txn);
+    }
     return make_error(ErrorCode::InvalidArgument,
                       "Transaction control statements must be handled by Database");
 }
 
 Result<std::string> QueryEngine::explain_statement(const Statement& stmt) const
 {
-    auto format_scan = [&](const TableInfo* table, const Expr* where_clause) -> std::string {
+    Optimizer opt(stats_catalog_);
+
+    auto fmt_cost = [](const CostEstimate& c) -> std::string {
+        char buf[128];
+        std::snprintf(buf, sizeof(buf), " [rows=%.0f, cost=%.2f..%.2f]",
+                      c.estimated_rows, c.startup_cost, c.total_cost);
+        return std::string(buf);
+    };
+
+    auto format_scan_choice = [&](const TableInfo* table, const Expr* where_clause,
+                                  const ScanPlanChoice& choice) -> std::string {
         std::string out;
-        if (auto plan = extract_index_plan(table, where_clause); plan.has_value()) {
-            out += "IndexScan(" + table->name + " via " + plan->index.name + " on " +
-                   plan->index.column_name;
-            if (plan->low.has_value() || plan->high.has_value()) {
+        if (choice.strategy == ScanStrategy::INDEX_ONLY_SCAN && choice.index.has_value()) {
+            out += "IndexOnlyScan(" + table->name + " via " + choice.index->name + " on " +
+                   choice.index->column_name;
+            if (choice.descending) {
+                out += ", DESC";
+            }
+            if (choice.low.has_value() || choice.high.has_value()) {
                 out += ", range=";
-                out += plan->low_inclusive ? "[" : "(";
-                out += plan->low.has_value() ? value_to_string(*plan->low) : "-inf";
+                out += choice.low_inclusive ? "[" : "(";
+                out += choice.low.has_value() ? value_to_string(*choice.low) : "-inf";
                 out += ", ";
-                out += plan->high.has_value() ? value_to_string(*plan->high) : "+inf";
-                out += plan->high_inclusive ? "]" : ")";
+                out += choice.high.has_value() ? value_to_string(*choice.high) : "+inf";
+                out += choice.high_inclusive ? "]" : ")";
+            }
+            out += ")";
+        } else if (choice.strategy == ScanStrategy::INDEX_SCAN && choice.index.has_value()) {
+            out += "IndexScan(" + table->name + " via " + choice.index->name + " on " +
+                   choice.index->column_name;
+            if (choice.descending) {
+                out += ", DESC";
+            }
+            if (choice.low.has_value() || choice.high.has_value()) {
+                out += ", range=";
+                out += choice.low_inclusive ? "[" : "(";
+                out += choice.low.has_value() ? value_to_string(*choice.low) : "-inf";
+                out += ", ";
+                out += choice.high.has_value() ? value_to_string(*choice.high) : "+inf";
+                out += choice.high_inclusive ? "]" : ")";
             }
             out += ")";
         } else {
             out += "SeqScan(" + table->name + ")";
         }
+        out += fmt_cost(choice.cost);
         if (where_clause != nullptr) {
             out = "Filter -> " + out;
         }
@@ -3645,13 +4018,72 @@ Result<std::string> QueryEngine::explain_statement(const Statement& stmt) const
     };
 
     if (const auto* s = std::get_if<SelectStmt>(&stmt)) {
-        auto table = catalog_->get_table(s->table_name);
-        if (table == nullptr) {
-            return make_error(ErrorCode::SemanticError, "Table not found: " + s->table_name);
+        const std::string primary_name =
+            s->from_table.has_value() ? s->from_table->table_name : s->table_name;
+        if (primary_name.empty()) {
+            return "Project -> MaterializedScan()";
         }
-        std::string plan = format_scan(table.get(), s->where_clause.get());
-        if (!s->order_by.empty()) {
+        auto table = catalog_->get_table(primary_name);
+        if (table == nullptr) {
+            return make_error(ErrorCode::SemanticError, "Table not found: " + primary_name);
+        }
+
+        if (!s->joins.empty()) {
+            std::string plan = "SeqScan(" + table->name + ")";
+            double cur_rows = opt.estimate_table_rows(*table);
+            auto cur_schema = table;
+            for (const auto& j : s->joins) {
+                auto rtbl = catalog_->get_table(j.right.table_name);
+                if (rtbl == nullptr) {
+                    return make_error(ErrorCode::SemanticError,
+                                      "Table not found: " + j.right.table_name);
+                }
+                const double rrows = opt.estimate_table_rows(*rtbl);
+                auto jchoice =
+                    opt.choose_join(j.type, *cur_schema, cur_rows, *rtbl, rrows,
+                                    j.on_condition.get());
+                const std::string jname =
+                    (jchoice.strategy == JoinStrategy::HASH_JOIN) ? "HashJoin" : "NestedLoopJoin";
+                plan = jname + "(" + plan + ", SeqScan(" + rtbl->name + "))" +
+                       fmt_cost(jchoice.cost);
+                cur_rows = jchoice.cost.estimated_rows;
+                auto merged = std::make_shared<TableInfo>();
+                merged->name = cur_schema->name + "_" + rtbl->name;
+                merged->columns = cur_schema->columns;
+                merged->columns.insert(merged->columns.end(), rtbl->columns.begin(),
+                                       rtbl->columns.end());
+                cur_schema = std::move(merged);
+            }
+            if (s->where_clause != nullptr) {
+                plan = "Filter -> " + plan;
+            }
+            if (!s->group_by.empty() || s->having_clause != nullptr) {
+                plan = "HashAggregate -> " + plan;
+            }
+            if (!s->order_by.empty()) {
+                plan = "Sort -> " + plan;
+            }
+            if (s->distinct) {
+                plan = "Distinct -> " + plan;
+            }
+            if (s->limit.has_value()) {
+                plan = "Limit(" + std::to_string(*s->limit) + ") -> " + plan;
+            }
+            return "Project -> " + plan;
+        }
+
+        const bool has_agg = !s->group_by.empty() || s->having_clause != nullptr;
+        auto choice = opt.choose_scan(*table, s->where_clause.get(), &s->select_list, &s->order_by,
+                                      s->limit, has_agg, nullptr, s->distinct);
+        std::string plan = format_scan_choice(table.get(), s->where_clause.get(), choice);
+        if (has_agg) {
+            plan = "HashAggregate -> " + plan;
+        }
+        if (!s->order_by.empty() && !choice.order_by_satisfied) {
             plan = "Sort -> " + plan;
+        }
+        if (s->distinct) {
+            plan = "Distinct -> " + plan;
         }
         if (s->limit.has_value()) {
             plan = "Limit(" + std::to_string(*s->limit) + ") -> " + plan;
@@ -3663,14 +4095,20 @@ Result<std::string> QueryEngine::explain_statement(const Statement& stmt) const
         if (table == nullptr) {
             return make_error(ErrorCode::SemanticError, "Table not found: " + s->table_name);
         }
-        return "Update(" + s->table_name + ") -> " + format_scan(table.get(), s->where_clause.get());
+        auto choice = opt.choose_scan(*table, s->where_clause.get(), nullptr, nullptr,
+                                      std::nullopt, false, nullptr, false);
+        return "Update(" + s->table_name + ") -> " +
+               format_scan_choice(table.get(), s->where_clause.get(), choice);
     }
     if (const auto* s = std::get_if<DeleteStmt>(&stmt)) {
         auto table = catalog_->get_table(s->table_name);
         if (table == nullptr) {
             return make_error(ErrorCode::SemanticError, "Table not found: " + s->table_name);
         }
-        return "Delete(" + s->table_name + ") -> " + format_scan(table.get(), s->where_clause.get());
+        auto choice = opt.choose_scan(*table, s->where_clause.get(), nullptr, nullptr,
+                                      std::nullopt, false, nullptr, false);
+        return "Delete(" + s->table_name + ") -> " +
+               format_scan_choice(table.get(), s->where_clause.get(), choice);
     }
     if (const auto* s = std::get_if<InsertStmt>(&stmt)) {
         return "Insert(" + s->table_name + ", rows=" + std::to_string(s->rows.size()) + ")";
@@ -3684,6 +4122,9 @@ Result<std::string> QueryEngine::explain_statement(const Statement& stmt) const
     if (const auto* s = std::get_if<CreateIndexStmt>(&stmt)) {
         return "DDL CreateIndex(" + s->index_name + " on " + s->table_name + "." +
                s->column_name + ")";
+    }
+    if (const auto* s = std::get_if<AnalyzeStmt>(&stmt)) {
+        return "ANALYZE(" + (s->table_name.has_value() ? *s->table_name : std::string("*")) + ")";
     }
     if (std::holds_alternative<BeginStmt>(stmt)) {
         return "TCL BeginTransaction";
@@ -3850,6 +4291,9 @@ Result<QueryResult> QueryEngine::exec_drop_table(const DropTableStmt& stmt,
 
     if (auto res = catalog_->drop_table(stmt.table_name, txn); !res) {
         return std::unexpected(res.error());
+    }
+    if (stats_catalog_ != nullptr) {
+        stats_catalog_->erase_table_stats(stmt.table_name);
     }
 
     if (!pages_to_reclaim.empty()) {
@@ -4294,19 +4738,25 @@ std::shared_ptr<TableInfo> merge_schemas(const TableInfo& left, const TableInfo&
 
 } // namespace
 
-Result<QueryResult> QueryEngine::exec_select_with_ctes(const SelectStmt& stmt,
-                                                       transaction::Transaction* txn,
-                                                       const std::vector<Value>* params,
-                                                       const CteMap* outer_ctes)
+Result<QueryEngine::BuiltSelectPlan> QueryEngine::build_select_executor(
+    const SelectStmt& stmt, transaction::Transaction* txn, const std::vector<Value>* params,
+    const CteMap* outer_ctes)
 {
-    CteMap local_ctes;
+    auto local_ctes = std::make_shared<CteMap>();
     if (outer_ctes != nullptr) {
-        local_ctes = *outer_ctes;
+        *local_ctes = *outer_ctes;
+    }
+
+    std::shared_ptr<std::vector<Value>> owned_params;
+    const std::vector<Value>* eff_params = params;
+    if (params != nullptr) {
+        owned_params = std::make_shared<std::vector<Value>>(*params);
+        eff_params = owned_params.get();
     }
 
     // Materialize WITH CTEs in order (later CTEs may reference earlier ones).
     for (const auto& cte : stmt.ctes) {
-        auto cte_res = exec_select_with_ctes(*cte.query, txn, params, &local_ctes);
+        auto cte_res = exec_select_with_ctes(*cte.query, txn, eff_params, local_ctes.get());
         if (!cte_res) return std::unexpected(cte_res.error());
         auto cte_schema = std::make_shared<TableInfo>();
         cte_schema->name = cte.name;
@@ -4316,144 +4766,24 @@ Result<QueryResult> QueryEngine::exec_select_with_ctes(const SelectStmt& stmt,
             cd.table_qualifier = cte.name;
             cte_schema->columns.push_back(std::move(cd));
         }
-        local_ctes[to_lower_ascii(cte.name)] =
+        (*local_ctes)[to_lower_ascii(cte.name)] =
             CteEntry{std::move(cte_schema), std::move(cte_res->rows)};
     }
 
-    SubqueryEvaluator sub_eval = [this, txn, params, &local_ctes](const SelectStmt& sub) {
-        return this->exec_select_with_ctes(sub, txn, params, &local_ctes);
+    auto sub_eval = std::make_shared<SubqueryEvaluator>();
+    std::weak_ptr<CteMap> weak_ctes = local_ctes;
+    *sub_eval = [this, txn, eff_params, weak_ctes](const SelectStmt& sub) -> Result<QueryResult> {
+        auto ctes_locked = weak_ctes.lock();
+        return this->exec_select_with_ctes(sub, txn, eff_params,
+                                           ctes_locked ? ctes_locked.get() : nullptr);
     };
 
-    ExecutionContext ctx = make_exec_ctx(buffer_pool_, catalog_, txn_manager_, txn, params, &sub_eval);
+    ExecutionContext ctx = make_exec_ctx(buffer_pool_, catalog_, txn_manager_, txn, eff_params,
+                                         sub_eval.get(), work_mem_bytes_, temp_dir_);
     bool used_index = false;
+    bool order_by_satisfied = false;
 
-    auto open_table_ref = [&](const TableRef& ref, const Expr* pushdown_where)
-        -> Result<std::pair<std::unique_ptr<Executor>, std::shared_ptr<const TableInfo>>> {
-        if (ref.subquery != nullptr) {
-            auto sub_res = exec_select_with_ctes(*ref.subquery, txn, params, &local_ctes);
-            if (!sub_res) return std::unexpected(sub_res.error());
-            auto sub_schema = std::make_shared<TableInfo>();
-            sub_schema->name = ref.alias;
-            for (const auto& col_name : sub_res->columns) {
-                ColumnDef cd{};
-                cd.name = col_name;
-                cd.table_qualifier = ref.alias;
-                sub_schema->columns.push_back(std::move(cd));
-            }
-            std::unique_ptr<Executor> scan = std::make_unique<MaterializedScanExecutor>(
-                std::move(sub_res->columns), std::move(sub_res->rows));
-            if (pushdown_where != nullptr) {
-                scan = std::make_unique<FilterExecutor>(std::move(scan), sub_schema, pushdown_where,
-                                                        params, &sub_eval);
-            }
-            return std::make_pair(std::move(scan), std::shared_ptr<const TableInfo>(sub_schema));
-        }
-
-        const std::string lower_name = to_lower_ascii(ref.table_name);
-        if (auto it = local_ctes.find(lower_name); it != local_ctes.end()) {
-            auto schema = clone_with_qualifier(*it->second.schema,
-                                               ref.alias.empty() ? ref.table_name : ref.alias);
-            std::vector<std::string> col_names;
-            col_names.reserve(schema->columns.size());
-            for (const auto& c : schema->columns) col_names.push_back(c.name);
-            std::unique_ptr<Executor> scan =
-                std::make_unique<MaterializedScanExecutor>(std::move(col_names), it->second.rows);
-            if (pushdown_where != nullptr) {
-                scan = std::make_unique<FilterExecutor>(std::move(scan), schema, pushdown_where,
-                                                        params, &sub_eval);
-            }
-            return std::make_pair(std::move(scan), std::shared_ptr<const TableInfo>(schema));
-        }
-
-        auto table = catalog_->get_table(ref.table_name);
-        if (table == nullptr) {
-            return make_error(ErrorCode::SemanticError,
-                              "Table does not exist: " + ref.table_name);
-        }
-        auto aliased_schema =
-            clone_with_qualifier(*table, ref.alias.empty() ? table->name : ref.alias);
-        if (pushdown_where != nullptr) {
-            auto scan = build_scan_executor(ctx, aliased_schema, pushdown_where, used_index);
-            return std::make_pair(std::move(scan), std::shared_ptr<const TableInfo>(aliased_schema));
-        }
-        std::unique_ptr<Executor> scan = std::make_unique<SeqScanExecutor>(ctx, aliased_schema);
-        return std::make_pair(std::move(scan), std::shared_ptr<const TableInfo>(aliased_schema));
-    };
-
-    std::unique_ptr<Executor> plan;
-    std::shared_ptr<const TableInfo> current_schema;
-
-    if (!stmt.from_table.has_value() && stmt.table_name.empty()) {
-        // SELECT without FROM: evaluate expressions over 1 synthetic empty row.
-        auto empty_schema = std::make_shared<TableInfo>();
-        current_schema = empty_schema;
-        plan = std::make_unique<MaterializedScanExecutor>(std::vector<std::string>{},
-                                                          std::vector<Tuple>{Tuple{}});
-        if (stmt.where_clause != nullptr) {
-            plan = std::make_unique<FilterExecutor>(std::move(plan), current_schema,
-                                                    stmt.where_clause.get(), params, &sub_eval);
-        }
-    } else {
-        TableRef primary_ref{};
-        if (stmt.from_table.has_value()) {
-            primary_ref.table_name = stmt.from_table->table_name;
-            primary_ref.alias = stmt.from_table->alias;
-        } else {
-            primary_ref.table_name = stmt.table_name;
-        }
-        const TableRef& ref_to_use = stmt.from_table.has_value() ? *stmt.from_table : primary_ref;
-        const bool single_table = stmt.joins.empty();
-        auto base = open_table_ref(ref_to_use, single_table ? stmt.where_clause.get() : nullptr);
-        if (!base) return std::unexpected(base.error());
-        plan = std::move(base->first);
-        current_schema = std::move(base->second);
-
-        // Build JOIN pipeline.
-        for (const auto& j : stmt.joins) {
-            auto right_res = open_table_ref(j.right, nullptr);
-            if (!right_res) return std::unexpected(right_res.error());
-            auto right_exec = std::move(right_res->first);
-            auto right_schema = std::move(right_res->second);
-            auto combined_schema = merge_schemas(*current_schema, *right_schema);
-
-            // Detect simple equi-join ON left_col = right_col for HashJoinExecutor.
-            const Expr* hash_left_key = nullptr;
-            const Expr* hash_right_key = nullptr;
-            if (j.type != JoinType::CROSS && j.on_condition != nullptr) {
-                if (const auto* bin = std::get_if<BinaryExpr>(&j.on_condition->node);
-                    bin != nullptr && bin->op == BinaryOp::EQ) {
-                    if (expr_belongs_to_schema(*bin->left, *current_schema) &&
-                        expr_belongs_to_schema(*bin->right, *right_schema)) {
-                        hash_left_key = bin->left.get();
-                        hash_right_key = bin->right.get();
-                    } else if (expr_belongs_to_schema(*bin->right, *current_schema) &&
-                               expr_belongs_to_schema(*bin->left, *right_schema)) {
-                        hash_left_key = bin->right.get();
-                        hash_right_key = bin->left.get();
-                    }
-                }
-            }
-
-            if (hash_left_key != nullptr && hash_right_key != nullptr) {
-                plan = std::make_unique<HashJoinExecutor>(
-                    std::move(plan), std::move(right_exec), j.type, current_schema, right_schema,
-                    combined_schema, hash_left_key, hash_right_key, nullptr, params, &sub_eval);
-            } else {
-                plan = std::make_unique<NestedLoopJoinExecutor>(
-                    std::move(plan), std::move(right_exec), j.type, combined_schema,
-                    current_schema->columns.size(), right_schema->columns.size(),
-                    j.on_condition.get(), params, &sub_eval);
-            }
-            current_schema = std::move(combined_schema);
-        }
-
-        if (!single_table && stmt.where_clause != nullptr) {
-            plan = std::make_unique<FilterExecutor>(std::move(plan), current_schema,
-                                                    stmt.where_clause.get(), params, &sub_eval);
-        }
-    }
-
-    // Collect aggregate functions from SELECT, HAVING, and ORDER BY.
+    // Collect aggregate functions from SELECT, HAVING, and ORDER BY upfront so optimizer knows.
     std::vector<const FunctionCallExpr*> aggregates;
     std::unordered_set<std::string> seen_agg_names;
     for (const auto& item : stmt.select_list) {
@@ -4469,24 +4799,315 @@ Result<QueryResult> QueryEngine::exec_select_with_ctes(const SelectStmt& stmt,
             collect_aggregates_from_expr(*ob.expr, aggregates, seen_agg_names);
         }
     }
+    const bool has_agg =
+        !stmt.group_by.empty() || !aggregates.empty() || stmt.having_clause != nullptr;
 
-    if (!stmt.group_by.empty() || !aggregates.empty() || stmt.having_clause != nullptr) {
+    auto open_table_ref = [&](const TableRef& ref, const Expr* pushdown_where,
+                              bool allow_scan_opt)
+        -> Result<std::pair<std::unique_ptr<Executor>, std::shared_ptr<const TableInfo>>> {
+        if (ref.subquery != nullptr) {
+            auto sub_res =
+                exec_select_with_ctes(*ref.subquery, txn, eff_params, local_ctes.get());
+            if (!sub_res) return std::unexpected(sub_res.error());
+            auto sub_schema = std::make_shared<TableInfo>();
+            sub_schema->name = ref.alias;
+            for (const auto& col_name : sub_res->columns) {
+                ColumnDef cd{};
+                cd.name = col_name;
+                cd.table_qualifier = ref.alias;
+                sub_schema->columns.push_back(std::move(cd));
+            }
+            std::unique_ptr<Executor> scan = std::make_unique<MaterializedScanExecutor>(
+                std::move(sub_res->columns), std::move(sub_res->rows));
+            if (pushdown_where != nullptr) {
+                scan = std::make_unique<FilterExecutor>(std::move(scan), sub_schema, pushdown_where,
+                                                        eff_params, sub_eval.get());
+            }
+            return std::make_pair(std::move(scan), std::shared_ptr<const TableInfo>(sub_schema));
+        }
+
+        const std::string lower_name = to_lower_ascii(ref.table_name);
+        if (auto it = local_ctes->find(lower_name); it != local_ctes->end()) {
+            auto schema = clone_with_qualifier(*it->second.schema,
+                                               ref.alias.empty() ? ref.table_name : ref.alias);
+            std::vector<std::string> col_names;
+            col_names.reserve(schema->columns.size());
+            for (const auto& c : schema->columns) col_names.push_back(c.name);
+            std::unique_ptr<Executor> scan =
+                std::make_unique<MaterializedScanExecutor>(std::move(col_names), it->second.rows);
+            if (pushdown_where != nullptr) {
+                scan = std::make_unique<FilterExecutor>(std::move(scan), schema, pushdown_where,
+                                                        eff_params, sub_eval.get());
+            }
+            return std::make_pair(std::move(scan), std::shared_ptr<const TableInfo>(schema));
+        }
+
+        auto table = catalog_->get_table(ref.table_name);
+        if (table == nullptr) {
+            return make_error(ErrorCode::SemanticError,
+                              "Table does not exist: " + ref.table_name);
+        }
+        auto aliased_schema =
+            clone_with_qualifier(*table, ref.alias.empty() ? table->name : ref.alias);
+        if (allow_scan_opt) {
+            auto scan = build_scan_executor(ctx, aliased_schema, pushdown_where, used_index,
+                                            &stmt.select_list, &stmt.order_by, stmt.limit, has_agg,
+                                            stmt.distinct, &order_by_satisfied);
+            return std::make_pair(std::move(scan), std::shared_ptr<const TableInfo>(aliased_schema));
+        }
+        std::unique_ptr<Executor> scan = std::make_unique<SeqScanExecutor>(ctx, aliased_schema);
+        return std::make_pair(std::move(scan), std::shared_ptr<const TableInfo>(aliased_schema));
+    };
+
+    Optimizer opt(stats_catalog_);
+    std::unique_ptr<Executor> plan;
+    std::shared_ptr<const TableInfo> current_schema;
+
+    if (!stmt.from_table.has_value() && stmt.table_name.empty()) {
+        // SELECT without FROM: evaluate expressions over 1 synthetic empty row.
+        auto empty_schema = std::make_shared<TableInfo>();
+        current_schema = empty_schema;
+        plan = std::make_unique<MaterializedScanExecutor>(std::vector<std::string>{},
+                                                          std::vector<Tuple>{Tuple{}});
+        if (stmt.where_clause != nullptr) {
+            plan = std::make_unique<FilterExecutor>(std::move(plan), current_schema,
+                                                    stmt.where_clause.get(), eff_params,
+                                                    sub_eval.get());
+        }
+    } else {
+        TableRef primary_ref{};
+        if (stmt.from_table.has_value()) {
+            primary_ref.table_name = stmt.from_table->table_name;
+            primary_ref.alias = stmt.from_table->alias;
+        } else {
+            primary_ref.table_name = stmt.table_name;
+        }
+        const TableRef& ref_to_use = stmt.from_table.has_value() ? *stmt.from_table : primary_ref;
+        const bool single_table = stmt.joins.empty();
+
+        if (single_table) {
+            auto base = open_table_ref(ref_to_use, stmt.where_clause.get(), /*allow_scan_opt=*/true);
+            if (!base) return std::unexpected(base.error());
+            plan = std::move(base->first);
+            current_schema = std::move(base->second);
+        } else {
+            // Check whether SELECT * is present (keep declared join column order if so).
+            bool has_star = false;
+            for (const auto& si : stmt.select_list) {
+                if (si.is_star) {
+                    has_star = true;
+                    break;
+                }
+            }
+
+            // Open all table references once to inspect schemas & stats for DP join ordering.
+            struct OpenedRef {
+                std::unique_ptr<Executor> exec;
+                std::shared_ptr<const TableInfo> schema;
+                double est_rows{CostConstants::DEFAULT_ROW_COUNT};
+                double scan_cost{CostConstants::DEFAULT_PAGE_COUNT};
+            };
+
+            auto open_ref_with_stats = [&](const TableRef& r) -> Result<OpenedRef> {
+                auto opened = open_table_ref(r, nullptr, /*allow_scan_opt=*/false);
+                if (!opened) return std::unexpected(opened.error());
+                OpenedRef o{};
+                o.exec = std::move(opened->first);
+                o.schema = std::move(opened->second);
+                o.est_rows = opt.estimate_table_rows(*o.schema);
+                o.scan_cost = opt.estimate_table_pages(*o.schema) * CostConstants::SEQ_PAGE_COST +
+                              o.est_rows * CostConstants::CPU_TUPLE_COST;
+                return o;
+            };
+
+            // Partition at LEFT/RIGHT outer join boundaries (outer joins act as barriers).
+            std::size_t j_idx = 0;
+            auto first_opened = open_ref_with_stats(ref_to_use);
+            if (!first_opened) return std::unexpected(first_opened.error());
+
+            std::vector<OpenedRef> current_block;
+            current_block.push_back(std::move(*first_opened));
+            std::vector<const Expr*> block_on_conds;
+
+            auto flush_inner_block = [&]() -> Result<void> {
+                if (current_block.empty()) return {};
+                std::vector<std::size_t> order;
+                order.reserve(current_block.size());
+                if (!has_star && current_block.size() >= 2 && plan == nullptr) {
+                    std::vector<JoinNode> nodes;
+                    nodes.reserve(current_block.size());
+                    for (std::size_t i = 0; i < current_block.size(); ++i) {
+                        nodes.push_back(JoinNode{i, current_block[i].est_rows,
+                                                 current_block[i].scan_cost});
+                    }
+                    std::vector<JoinEdge> edges;
+                    for (const Expr* cond : block_on_conds) {
+                        if (cond == nullptr) continue;
+                        if (const auto* bin = std::get_if<BinaryExpr>(&cond->node);
+                            bin != nullptr && bin->op == BinaryOp::EQ && bin->left && bin->right) {
+                            int lnode = -1;
+                            int rnode = -1;
+                            for (std::size_t i = 0; i < current_block.size(); ++i) {
+                                if (lnode < 0 &&
+                                    expr_belongs_to_schema(*bin->left, *current_block[i].schema)) {
+                                    lnode = static_cast<int>(i);
+                                }
+                                if (rnode < 0 &&
+                                    expr_belongs_to_schema(*bin->right, *current_block[i].schema)) {
+                                    rnode = static_cast<int>(i);
+                                }
+                            }
+                            if (lnode >= 0 && rnode >= 0 && lnode != rnode) {
+                                const double sel = opt.estimate_join_selectivity(
+                                    *current_block[static_cast<std::size_t>(lnode)].schema,
+                                    bin->left.get(),
+                                    *current_block[static_cast<std::size_t>(rnode)].schema,
+                                    bin->right.get());
+                                edges.push_back(JoinEdge{static_cast<std::size_t>(lnode),
+                                                         static_cast<std::size_t>(rnode), sel,
+                                                         true});
+                            }
+                        }
+                    }
+                    order = opt.order_inner_joins_dp(nodes, edges);
+                } else {
+                    for (std::size_t i = 0; i < current_block.size(); ++i) {
+                        order.push_back(i);
+                    }
+                }
+
+                std::vector<const Expr*> remaining_conds = block_on_conds;
+                double cur_rows = 1.0;
+                for (std::size_t pos = 0; pos < order.size(); ++pos) {
+                    auto& right_item = current_block[order[pos]];
+                    if (plan == nullptr) {
+                        plan = std::move(right_item.exec);
+                        current_schema = std::move(right_item.schema);
+                        cur_rows = right_item.est_rows;
+                        continue;
+                    }
+                    auto combined_schema = merge_schemas(*current_schema, *right_item.schema);
+
+                    // Pick an applicable ON condition connecting current_schema & right_item.schema.
+                    const Expr* chosen_on = nullptr;
+                    std::size_t chosen_idx = remaining_conds.size();
+                    for (std::size_t ci = 0; ci < remaining_conds.size(); ++ci) {
+                        const Expr* c = remaining_conds[ci];
+                        if (c == nullptr) continue;
+                        if (const auto* bin = std::get_if<BinaryExpr>(&c->node);
+                            bin != nullptr && bin->op == BinaryOp::EQ && bin->left && bin->right) {
+                            const bool match_lr =
+                                expr_belongs_to_schema(*bin->left, *current_schema) &&
+                                expr_belongs_to_schema(*bin->right, *right_item.schema);
+                            const bool match_rl =
+                                expr_belongs_to_schema(*bin->right, *current_schema) &&
+                                expr_belongs_to_schema(*bin->left, *right_item.schema);
+                            if (match_lr || match_rl) {
+                                chosen_on = c;
+                                chosen_idx = ci;
+                                break;
+                            }
+                        }
+                    }
+                    if (chosen_idx < remaining_conds.size()) {
+                        remaining_conds.erase(remaining_conds.begin() +
+                                              static_cast<std::ptrdiff_t>(chosen_idx));
+                    }
+
+                    const JoinType eff_type =
+                        (chosen_on != nullptr) ? JoinType::INNER : JoinType::CROSS;
+                    auto jchoice = opt.choose_join(eff_type, *current_schema, cur_rows,
+                                                   *right_item.schema, right_item.est_rows,
+                                                   chosen_on);
+                    if (jchoice.strategy == JoinStrategy::HASH_JOIN &&
+                        jchoice.left_key != nullptr && jchoice.right_key != nullptr) {
+                        plan = std::make_unique<HashJoinExecutor>(
+                            std::move(plan), std::move(right_item.exec), JoinType::INNER,
+                            current_schema, right_item.schema, combined_schema, jchoice.left_key,
+                            jchoice.right_key, nullptr, eff_params, sub_eval.get(),
+                            jchoice.swap_build_probe);
+                    } else {
+                        plan = std::make_unique<NestedLoopJoinExecutor>(
+                            std::move(plan), std::move(right_item.exec), eff_type, combined_schema,
+                            current_schema->columns.size(), right_item.schema->columns.size(),
+                            chosen_on, eff_params, sub_eval.get());
+                    }
+                    cur_rows = jchoice.cost.estimated_rows;
+                    current_schema = std::move(combined_schema);
+                }
+
+                // Apply any remaining block ON conditions as residual filters.
+                for (const Expr* rc : remaining_conds) {
+                    if (rc != nullptr) {
+                        plan = std::make_unique<FilterExecutor>(std::move(plan), current_schema, rc,
+                                                                eff_params, sub_eval.get());
+                    }
+                }
+                current_block.clear();
+                block_on_conds.clear();
+                return {};
+            };
+
+            while (j_idx < stmt.joins.size()) {
+                const auto& j = stmt.joins[j_idx++];
+                if (j.type == JoinType::INNER || j.type == JoinType::CROSS) {
+                    auto ro = open_ref_with_stats(j.right);
+                    if (!ro) return std::unexpected(ro.error());
+                    current_block.push_back(std::move(*ro));
+                    if (j.on_condition != nullptr) {
+                        block_on_conds.push_back(j.on_condition.get());
+                    }
+                } else {
+                    // Barrier: flush accumulated INNER/CROSS block, then execute LEFT/RIGHT join.
+                    if (auto fl = flush_inner_block(); !fl) return std::unexpected(fl.error());
+                    auto ro = open_ref_with_stats(j.right);
+                    if (!ro) return std::unexpected(ro.error());
+                    auto combined_schema = merge_schemas(*current_schema, *ro->schema);
+                    const double cur_rows = opt.estimate_table_rows(*current_schema);
+                    auto jchoice = opt.choose_join(j.type, *current_schema, cur_rows, *ro->schema,
+                                                   ro->est_rows, j.on_condition.get());
+                    if (jchoice.strategy == JoinStrategy::HASH_JOIN &&
+                        jchoice.left_key != nullptr && jchoice.right_key != nullptr) {
+                        plan = std::make_unique<HashJoinExecutor>(
+                            std::move(plan), std::move(ro->exec), j.type, current_schema,
+                            ro->schema, combined_schema, jchoice.left_key, jchoice.right_key,
+                            nullptr, eff_params, sub_eval.get(), false);
+                    } else {
+                        plan = std::make_unique<NestedLoopJoinExecutor>(
+                            std::move(plan), std::move(ro->exec), j.type, combined_schema,
+                            current_schema->columns.size(), ro->schema->columns.size(),
+                            j.on_condition.get(), eff_params, sub_eval.get());
+                    }
+                    current_schema = std::move(combined_schema);
+                }
+            }
+            if (auto fl = flush_inner_block(); !fl) return std::unexpected(fl.error());
+        }
+
+        if (!single_table && stmt.where_clause != nullptr) {
+            plan = std::make_unique<FilterExecutor>(std::move(plan), current_schema,
+                                                    stmt.where_clause.get(), eff_params,
+                                                    sub_eval.get());
+        }
+    }
+
+    if (has_agg) {
         auto agg_exec = std::make_unique<HashAggregateExecutor>(
             std::move(plan), current_schema, &stmt.group_by, std::move(aggregates),
-            stmt.having_clause.get(), params, &sub_eval);
+            stmt.having_clause.get(), eff_params, sub_eval.get());
         current_schema = agg_exec->output_schema();
         plan = std::move(agg_exec);
     }
 
-    // Apply ORDER BY before projection so ORDER BY can reference any table/group/aggregate expr
-    // as well as SELECT aliases.
-    if (!stmt.order_by.empty()) {
+    // Apply ORDER BY before projection unless already satisfied by an ordered IndexScan.
+    if (!stmt.order_by.empty() && !order_by_satisfied) {
         plan = std::make_unique<SortExecutor>(std::move(plan), current_schema, &stmt.order_by,
-                                              params, &sub_eval, &stmt.select_list);
+                                              eff_params, sub_eval.get(), &stmt.select_list,
+                                              work_mem_bytes_, temp_dir_);
     }
 
     plan = std::make_unique<ProjectExecutor>(std::move(plan), current_schema, stmt.select_list,
-                                             params, &sub_eval);
+                                             eff_params, sub_eval.get());
 
     if (stmt.distinct) {
         plan = std::make_unique<DistinctExecutor>(std::move(plan));
@@ -4501,12 +5122,31 @@ Result<QueryResult> QueryEngine::exec_select_with_ctes(const SelectStmt& stmt,
         return std::unexpected(r.error());
     }
 
+    BuiltSelectPlan built{};
+    built.plan = std::move(plan);
+    built.used_index = used_index;
+    built.ctes = std::move(local_ctes);
+    built.subquery_eval = std::move(sub_eval);
+    built.owned_params = std::move(owned_params);
+    return built;
+}
+
+Result<QueryResult> QueryEngine::exec_select_with_ctes(const SelectStmt& stmt,
+                                                       transaction::Transaction* txn,
+                                                       const std::vector<Value>* params,
+                                                       const CteMap* outer_ctes)
+{
+    auto built = build_select_executor(stmt, txn, params, outer_ctes);
+    if (!built) {
+        return std::unexpected(built.error());
+    }
+
     QueryResult res{};
-    res.columns = plan->output_columns();
-    res.used_index = used_index;
+    res.columns = built->plan->output_columns();
+    res.used_index = built->used_index;
 
     while (true) {
-        auto row = plan->next();
+        auto row = built->plan->next();
         if (!row) {
             return std::unexpected(row.error());
         }
@@ -4710,6 +5350,346 @@ Result<QueryResult> QueryEngine::exec_vacuum(const VacuumStmt& stmt)
     QueryResult res{};
     res.affected_rows = reclaimed;
     res.message = "VACUUM complete (reclaimed " + std::to_string(reclaimed) + " dead tuple(s))";
+    return res;
+}
+
+Result<void> QueryEngine::load_stats_from_storage()
+{
+    if (stats_catalog_ == nullptr) {
+        return {};
+    }
+    stats_catalog_->clear();
+    auto stats_tbl = catalog_->get_table(auth::kStatsTableName);
+    if (stats_tbl == nullptr) {
+        return {};
+    }
+
+    ExecutionContext ctx = make_exec_ctx(buffer_pool_, catalog_, txn_manager_, nullptr);
+    SeqScanExecutor scan(ctx, stats_tbl);
+    if (auto r = scan.init(); !r) {
+        return r;
+    }
+
+    std::unordered_map<std::string, TableStats> loaded;
+    while (true) {
+        auto row_opt = scan.next();
+        if (!row_opt) {
+            return std::unexpected(row_opt.error());
+        }
+        if (!row_opt->has_value()) {
+            break;
+        }
+        const auto& row = **row_opt;
+        if (row.size() < 10) {
+            continue;
+        }
+        const auto* tname = std::get_if<std::string>(&row[0]);
+        const auto* cname = std::get_if<std::string>(&row[1]);
+        const auto* rcount = std::get_if<int64_t>(&row[2]);
+        const auto* pcount = std::get_if<int64_t>(&row[3]);
+        const auto* ncount = std::get_if<int64_t>(&row[4]);
+        const auto* ndv = std::get_if<int64_t>(&row[5]);
+        if (!tname || !cname || !rcount || !pcount || !ncount || !ndv) {
+            continue;
+        }
+
+        const std::string tkey = to_lower_ascii(*tname);
+        auto& ts = loaded[tkey];
+        ts.table_name = tkey;
+        ts.row_count = static_cast<uint64_t>(std::max<int64_t>(0, *rcount));
+        ts.page_count = static_cast<uint64_t>(std::max<int64_t>(0, *pcount));
+        if (const auto* ts_val = std::get_if<TimestampValue>(&row[9])) {
+            ts.analyzed_at_micros = ts_val->micros_since_epoch;
+        }
+
+        if (*cname == "*") {
+            continue;
+        }
+        auto user_tbl = catalog_->get_table(*tname);
+        DataType col_type = DataType::VARCHAR;
+        if (user_tbl != nullptr) {
+            if (auto cidx = user_tbl->find_column(*cname); cidx.has_value()) {
+                col_type = user_tbl->columns[*cidx].type;
+            }
+        }
+
+        ColumnStats cs{};
+        cs.column_name = to_lower_ascii(*cname);
+        cs.null_count = static_cast<uint64_t>(std::max<int64_t>(0, *ncount));
+        cs.ndv = static_cast<uint64_t>(std::max<int64_t>(0, *ndv));
+
+        if (const auto* min_s = std::get_if<std::string>(&row[6])) {
+            if (col_type == DataType::TIMESTAMP) {
+                cs.min_val = parse_timestamp(*min_s).transform([](auto v) { return Value{v}; });
+            } else if (col_type == DataType::DATE) {
+                cs.min_val = parse_date(*min_s).transform([](auto v) { return Value{v}; });
+            } else {
+                cs.min_val = coerce_value(Value{*min_s}, col_type);
+            }
+            if (!cs.min_val.has_value()) cs.min_val = Value{*min_s};
+        }
+        if (const auto* max_s = std::get_if<std::string>(&row[7])) {
+            if (col_type == DataType::TIMESTAMP) {
+                cs.max_val = parse_timestamp(*max_s).transform([](auto v) { return Value{v}; });
+            } else if (col_type == DataType::DATE) {
+                cs.max_val = parse_date(*max_s).transform([](auto v) { return Value{v}; });
+            } else {
+                cs.max_val = coerce_value(Value{*max_s}, col_type);
+            }
+            if (!cs.max_val.has_value()) cs.max_val = Value{*max_s};
+        }
+        if (const auto* jv = std::get_if<JsonValue>(&row[8])) {
+            cs.histogram_bounds = StatsCatalog::decode_histogram_json(jv->json, col_type);
+        } else if (const auto* js = std::get_if<std::string>(&row[8])) {
+            cs.histogram_bounds = StatsCatalog::decode_histogram_json(*js, col_type);
+        }
+        ts.columns[cs.column_name] = std::move(cs);
+    }
+
+    for (auto& [_, ts] : loaded) {
+        stats_catalog_->put_table_stats(std::move(ts));
+    }
+    return {};
+}
+
+Result<QueryResult> QueryEngine::exec_analyze(const AnalyzeStmt& stmt,
+                                              transaction::Transaction* txn)
+{
+    std::vector<std::string> targets;
+    if (stmt.table_name.has_value()) {
+        auto tbl = catalog_->get_table(*stmt.table_name);
+        if (tbl == nullptr) {
+            return make_error(ErrorCode::SemanticError,
+                              "Table does not exist: " + *stmt.table_name);
+        }
+        targets.push_back(tbl->name);
+    } else {
+        for (const auto& tname : catalog_->list_tables()) {
+            if (!auth::is_internal_table(tname)) {
+                targets.push_back(tname);
+            }
+        }
+    }
+
+    // Ensure __tinydb_stats system table exists.
+    if (catalog_->get_table(auth::kStatsTableName) == nullptr) {
+        CreateTableStmt ct{};
+        ct.table_name = std::string(auth::kStatsTableName);
+        ct.if_not_exists = true;
+        ct.columns = {
+            ColumnDef{"table_name", DataType::VARCHAR, false, false, "", std::nullopt},
+            ColumnDef{"column_name", DataType::VARCHAR, false, false, "", std::nullopt},
+            ColumnDef{"row_count", DataType::INT64, false, false, "", std::nullopt},
+            ColumnDef{"page_count", DataType::INT64, false, false, "", std::nullopt},
+            ColumnDef{"null_count", DataType::INT64, false, false, "", std::nullopt},
+            ColumnDef{"ndv", DataType::INT64, false, false, "", std::nullopt},
+            ColumnDef{"min_val", DataType::VARCHAR, true, false, "", std::nullopt},
+            ColumnDef{"max_val", DataType::VARCHAR, true, false, "", std::nullopt},
+            ColumnDef{"histogram_json", DataType::JSON, true, false, "", std::nullopt},
+            ColumnDef{"analyzed_at", DataType::TIMESTAMP, false, false, "", std::nullopt},
+        };
+        ct.primary_key_columns = {"table_name", "column_name"};
+        if (auto cr = exec_create_table(ct, txn); !cr) {
+            return std::unexpected(cr.error());
+        }
+    }
+
+    auto stats_tbl = catalog_->get_table(auth::kStatsTableName);
+    if (stats_tbl == nullptr) {
+        return make_error(ErrorCode::IOError, "Failed to access __tinydb_stats table");
+    }
+
+    constexpr std::size_t kMaxSample = 16384;
+    const int64_t now_micros = std::chrono::duration_cast<std::chrono::microseconds>(
+                                   std::chrono::system_clock::now().time_since_epoch())
+                                   .count();
+
+    uint64_t analyzed_count = 0;
+    ExecutionContext ctx = make_exec_ctx(buffer_pool_, catalog_, txn_manager_, txn);
+
+    for (const auto& tname : targets) {
+        auto table = catalog_->get_table(tname);
+        if (table == nullptr) {
+            continue;
+        }
+
+        // Count distinct heap pages in the table's page chain.
+        uint64_t page_count = 0;
+        PageID pid = catalog_->get_table_first_heap_page(table->name);
+        std::unordered_set<PageID> seen_pages;
+        while (pid != INVALID_PAGE_ID && seen_pages.insert(pid).second) {
+            ++page_count;
+            auto g = buffer_pool_->fetch_page_read(pid);
+            if (!g) break;
+            storage::ConstSlottedPage sp(g->data());
+            pid = sp.next_page_id();
+        }
+
+        const std::size_t ncols = table->columns.size();
+        std::vector<uint64_t> null_counts(ncols, 0);
+        std::vector<std::vector<Value>> samples(ncols);
+        std::vector<uint64_t> non_null_seen(ncols, 0);
+        std::mt19937_64 rng(0x9E3779B97F4A7C15ULL);
+
+        SeqScanExecutor scan(ctx, table);
+        if (auto r = scan.init(); !r) {
+            return std::unexpected(r.error());
+        }
+
+        uint64_t row_count = 0;
+        while (true) {
+            auto row = scan.next();
+            if (!row) {
+                return std::unexpected(row.error());
+            }
+            if (!row->has_value()) {
+                break;
+            }
+            ++row_count;
+            for (std::size_t c = 0; c < ncols; ++c) {
+                if (c >= (*row)->size() || is_null((**row)[c])) {
+                    ++null_counts[c];
+                    continue;
+                }
+                const uint64_t idx_seen = non_null_seen[c]++;
+                if (samples[c].size() < kMaxSample) {
+                    samples[c].push_back((**row)[c]);
+                } else {
+                    std::uniform_int_distribution<uint64_t> dist(0, idx_seen);
+                    const uint64_t j = dist(rng);
+                    if (j < kMaxSample) {
+                        samples[c][j] = (**row)[c];
+                    }
+                }
+            }
+        }
+
+        TableStats ts{};
+        ts.table_name = to_lower_ascii(table->name);
+        ts.row_count = row_count;
+        ts.page_count = page_count;
+        ts.analyzed_at_micros = now_micros;
+
+        // Delete existing stats rows for this table inside txn.
+        {
+            auto eq_expr = std::make_unique<Expr>();
+            auto col_e = std::make_unique<Expr>();
+            col_e->node = ColumnRefExpr{"", "table_name"};
+            auto lit_e = std::make_unique<Expr>();
+            lit_e->node = LiteralExpr{Value{ts.table_name}};
+            eq_expr->node = BinaryExpr{BinaryOp::EQ, std::move(col_e), std::move(lit_e)};
+            DeleteStmt del{};
+            del.table_name = std::string(auth::kStatsTableName);
+            del.where_clause = std::move(eq_expr);
+            if (auto dr = exec_delete(del, txn, nullptr); !dr) {
+                return std::unexpected(dr.error());
+            }
+        }
+
+        auto insert_stat_row = [&](const std::string& col_name, uint64_t ncount, uint64_t ndv,
+                                   const std::optional<Value>& min_v,
+                                   const std::optional<Value>& max_v,
+                                   const std::string& hist_json) -> Result<void> {
+            InsertStmt ins{};
+            ins.table_name = std::string(auth::kStatsTableName);
+            std::vector<ExprPtr> row_exprs;
+            auto make_lit = [](Value v) {
+                auto e = std::make_unique<Expr>();
+                e->node = LiteralExpr{std::move(v)};
+                return e;
+            };
+            row_exprs.push_back(make_lit(Value{ts.table_name}));
+            row_exprs.push_back(make_lit(Value{col_name}));
+            row_exprs.push_back(make_lit(Value{static_cast<int64_t>(row_count)}));
+            row_exprs.push_back(make_lit(Value{static_cast<int64_t>(page_count)}));
+            row_exprs.push_back(make_lit(Value{static_cast<int64_t>(ncount)}));
+            row_exprs.push_back(make_lit(Value{static_cast<int64_t>(ndv)}));
+            row_exprs.push_back(
+                make_lit(min_v.has_value() ? Value{value_to_string(*min_v)} : Value{std::monostate{}}));
+            row_exprs.push_back(
+                make_lit(max_v.has_value() ? Value{value_to_string(*max_v)} : Value{std::monostate{}}));
+            row_exprs.push_back(make_lit(Value{JsonValue{hist_json}}));
+            row_exprs.push_back(make_lit(Value{TimestampValue{now_micros}}));
+            ins.rows.push_back(std::move(row_exprs));
+            auto ir = exec_insert(ins, txn, nullptr);
+            if (!ir) return std::unexpected(ir.error());
+            return {};
+        };
+
+        if (ncols == 0) {
+            if (auto ir = insert_stat_row("*", 0, 0, std::nullopt, std::nullopt, "[]"); !ir) {
+                return std::unexpected(ir.error());
+            }
+        } else {
+            for (std::size_t c = 0; c < ncols; ++c) {
+                const ColumnDef& col = table->columns[c];
+                const std::string clower = to_lower_ascii(col.name);
+                ColumnStats cs{};
+                cs.column_name = clower;
+                cs.null_count = null_counts[c];
+
+                auto& vals = samples[c];
+                if (!vals.empty()) {
+                    std::sort(vals.begin(), vals.end(),
+                              [](const Value& a, const Value& b) {
+                                  return compare_keys(a, b) < 0;
+                              });
+                    cs.min_val = vals.front();
+                    cs.max_val = vals.back();
+
+                    uint64_t sample_ndv = 1;
+                    for (std::size_t i = 1; i < vals.size(); ++i) {
+                        if (compare_keys(vals[i - 1], vals[i]) != 0) {
+                            ++sample_ndv;
+                        }
+                    }
+                    const uint64_t total_non_null = non_null_seen[c];
+                    if (total_non_null > vals.size()) {
+                        const double scaled = static_cast<double>(sample_ndv) *
+                                              static_cast<double>(total_non_null) /
+                                              static_cast<double>(vals.size());
+                        cs.ndv = std::min<uint64_t>(total_non_null,
+                                                    static_cast<uint64_t>(std::llround(scaled)));
+                    } else {
+                        cs.ndv = sample_ndv;
+                    }
+
+                    const bool orderable =
+                        col.type == DataType::INT64 || col.type == DataType::DOUBLE ||
+                        col.type == DataType::VARCHAR || col.type == DataType::TIMESTAMP ||
+                        col.type == DataType::DATE;
+                    if (orderable && cs.ndv > 0) {
+                        const std::size_t bcount =
+                            std::min<std::size_t>(MAX_HISTOGRAM_BUCKETS, static_cast<std::size_t>(sample_ndv));
+                        cs.histogram_bounds.reserve(bcount);
+                        for (std::size_t b = 1; b <= bcount; ++b) {
+                            const std::size_t pos =
+                                (b * (vals.size() - 1)) / bcount;
+                            cs.histogram_bounds.push_back(vals[pos]);
+                        }
+                    }
+                }
+
+                const std::string hist_json =
+                    StatsCatalog::encode_histogram_json(cs.histogram_bounds);
+                if (auto ir = insert_stat_row(clower, cs.null_count, cs.ndv, cs.min_val,
+                                              cs.max_val, hist_json);
+                    !ir) {
+                    return std::unexpected(ir.error());
+                }
+                ts.columns[clower] = std::move(cs);
+            }
+        }
+
+        if (stats_catalog_ != nullptr) {
+            stats_catalog_->put_table_stats(std::move(ts));
+        }
+        ++analyzed_count;
+    }
+
+    QueryResult res{};
+    res.affected_rows = analyzed_count;
+    res.message = "ANALYZE complete (" + std::to_string(analyzed_count) + " table(s))";
     return res;
 }
 

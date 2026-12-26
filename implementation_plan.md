@@ -11,7 +11,7 @@ This plan addresses all four gap areas identified in [USP.md](./USP.md), ordered
 | **Phase 1** | Concurrency & Multi-Tenancy | Parallel reads/writes in C++, multi-DB `TinyDBServer`, cross-platform `DiskManager` | **Completed** |
 | **Phase 2** | Storage Limits & Throughput | >4 KB rows (overflow pages), space reclamation, WAL-safe `VACUUM`, physiological B+Tree WAL & group commit | **Completed** |
 | **Phase 3** | SQL & Data Types | `JOIN`, `GROUP BY`/aggregates, `ALTER TABLE`, `FK`, `BLOB`/`TIMESTAMP`/`JSON`, parameterized SQL | **Completed** |
-| **Phase 4** | Optimizer & Streaming | `ANALYZE` stats, cost-based plans, index-order `ORDER BY`, external sort, >16 MiB streaming | Pending |
+| **Phase 4** | Optimizer & Streaming | `ANALYZE` stats, cost-based plans, index-order `ORDER BY`, external sort, >16 MiB streaming | **Completed** |
 | **Phase 5** | JDBC & Ecosystem | `PreparedStatement`, `DatabaseMetaData`, JDBC auth, optional PostgreSQL wire v3 | Pending |
 | **Phase 6** | Security & Footprint | TLS 1.3 on TCP, AES-256-GCM encryption at rest, `jlink` slim image / native `tinydb serve` | Pending |
 
@@ -19,7 +19,7 @@ This plan addresses all four gap areas identified in [USP.md](./USP.md), ordered
 flowchart LR
     P1["Phase 1: Concurrency & Multi-Tenancy ✅"] --> P2["Phase 2: Storage, Overflow & WAL Speed ✅"]
     P2 --> P3["Phase 3: SQL, Types & Prepared Stmts ✅"]
-    P3 --> P4["Phase 4: Cost Optimizer & Streaming"]
+    P3 --> P4["Phase 4: Cost Optimizer & Streaming ✅"]
     P3 --> P5["Phase 5: Full JDBC & Ecosystem"]
     P1 --> P6["Phase 6: TLS, Encryption & Footprint"]
 ```
@@ -103,13 +103,13 @@ flowchart LR
 
 ---
 
-## Phase 4: Cost-Based Optimizer, External Merge Sort & Streaming Results (Pending)
+## Phase 4: Cost-Based Optimizer, External Merge Sort & Streaming Results (Completed)
 
 > **Goal:** Replace heuristic scan/join selection with statistics-driven cost optimization (`ANALYZE` + histograms + DP join ordering + index-order `ORDER BY ... LIMIT`), spill large sorts past `work_mem`, and lift the 16 MiB single-frame result ceiling with pull-based streaming cursors.
 
 ---
 
-### Sub-Task 4.1a: `ANALYZE` Statement, `__tinydb_stats` System Table & Equi-Depth Histograms
+### Sub-Task 4.1a: `ANALYZE` Statement, `__tinydb_stats` System Table & Equi-Depth Histograms — Done
 
 #### 1. Target Files & Exact Signatures
 - **Modify:**
@@ -200,7 +200,7 @@ private:
 
 ---
 
-### Sub-Task 4.1b: Cost Model, Selectivity Estimator & Scan/Join Operator Selection
+### Sub-Task 4.1b: Cost Model, Selectivity Estimator & Scan/Join Operator Selection — Done
 
 #### 1. Target Files & Exact Signatures
 - **Create:**
@@ -322,7 +322,7 @@ private:
 
 ---
 
-### Sub-Task 4.1c: Index-Order `ORDER BY ... LIMIT` Pushdown & DP Join Ordering
+### Sub-Task 4.1c: Index-Order `ORDER BY ... LIMIT` Pushdown & DP Join Ordering — Done
 
 #### 1. Target Files & Exact Signatures
 - **Modify:**
@@ -362,7 +362,7 @@ private:
 
 ---
 
-### Sub-Task 4.2a: External Merge Sort (`work_mem` Spill-to-Disk)
+### Sub-Task 4.2a: External Merge Sort (`work_mem` Spill-to-Disk) — Done
 
 #### 1. Target Files & Exact Signatures
 - **Modify:**
@@ -394,7 +394,7 @@ private:
 
 ---
 
-### Sub-Task 4.2b: Pull-Based Streaming Cursors (C++, C ABI v4, Java FFM, Wire & TS)
+### Sub-Task 4.2b: Pull-Based Streaming Cursors (C++, C ABI v4, Java FFM, Wire & TS) — Done
 
 #### 1. Target Files & Exact Signatures
 - **C++ Core (`include/tinydb/database.hpp`, `src/database.cpp`, `include/tinydb/query/executor.hpp`, `src/query/executor.cpp`):**

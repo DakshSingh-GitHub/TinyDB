@@ -581,6 +581,69 @@ class TinyDBServerTest {
         }
     }
 
+    @Test
+    void streamingCursorTransfersOver20MiBResultSet() throws Exception {
+        Path dbPath = tempDir.resolve("stream_20mb.db");
+        ServerConfig cfg = new ServerConfig("127.0.0.1", 0, 16, 30_000, 30_000L);
+
+        try (TinyDBServer server = TinyDBServer.open(dbPath, cfg)) {
+            server.start();
+            int port = server.port();
+
+            try (RawClient client = new RawClient("127.0.0.1", port)) {
+                assertInstanceOf(ProtocolMessage.UpdateOkResponse.class,
+                        client.send(new ProtocolMessage.QueryRequest(
+                                "CREATE TABLE big_stream (id INT PRIMARY KEY, payload VARCHAR)")));
+
+                String chunk = "A".repeat(100_000); // 100 KB per row
+                int totalRows = 220; // ~22 MiB total (> 16 MiB single frame limit)
+                assertInstanceOf(ProtocolMessage.UpdateOkResponse.class,
+                        client.send(new ProtocolMessage.QueryRequest("BEGIN;")));
+                ProtocolMessage.StmtPreparedResponse prep = assertInstanceOf(
+                        ProtocolMessage.StmtPreparedResponse.class,
+                        client.send(new ProtocolMessage.PrepareStmtRequest(
+                                "INSERT INTO big_stream VALUES (?, ?)")));
+                for (int i = 1; i <= totalRows; i++) {
+                    assertInstanceOf(ProtocolMessage.UpdateOkResponse.class,
+                            client.send(new ProtocolMessage.ExecPreparedRequest(
+                                    prep.stmtId(),
+                                    List.of(new WireValue.IntValue(i), new WireValue.StringValue(chunk)))));
+                }
+                assertInstanceOf(ProtocolMessage.StmtClosedResponse.class,
+                        client.send(new ProtocolMessage.CloseStmtRequest(prep.stmtId())));
+                assertInstanceOf(ProtocolMessage.UpdateOkResponse.class,
+                        client.send(new ProtocolMessage.QueryRequest("COMMIT;")));
+
+                // Stream via QUERY_STREAM + FETCH_BATCH
+                FrameCodec.writeFrame(client.out, ProtocolCodec.encode(
+                        new ProtocolMessage.QueryStreamRequest(
+                                "SELECT id, payload FROM big_stream ORDER BY id ASC", 1000)));
+                Frame openFrame = FrameCodec.readFrame(client.in);
+                ProtocolMessage.StreamOpenedResponse opened = assertInstanceOf(
+                        ProtocolMessage.StreamOpenedResponse.class,
+                        ProtocolCodec.decodeResponse(openFrame));
+                assertEquals(2, opened.columns().size());
+                assertTrue(opened.hasMore(), "Expected >20 MiB result to span multiple frames");
+
+                int received = opened.rows().size();
+                int batches = 1;
+                boolean hasMore = opened.hasMore();
+                while (hasMore) {
+                    FrameCodec.writeFrame(client.out, ProtocolCodec.encode(
+                            new ProtocolMessage.FetchBatchRequest(opened.cursorId(), 1000)));
+                    Frame batchFrame = FrameCodec.readFrame(client.in);
+                    ProtocolMessage.BatchDataResponse batch =
+                            ProtocolCodec.decodeBatchData(batchFrame, opened.columns().size());
+                    received += batch.rows().size();
+                    hasMore = batch.hasMore();
+                    batches++;
+                }
+                assertEquals(totalRows, received);
+                assertTrue(batches >= 5, "Expected server 4 MiB cap to split into >=5 batches, got " + batches);
+            }
+        }
+    }
+
     private static final class RawClient implements AutoCloseable {
         private final Socket socket;
         private final InputStream in;

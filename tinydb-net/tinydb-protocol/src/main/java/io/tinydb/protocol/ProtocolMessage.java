@@ -13,13 +13,15 @@ public sealed interface ProtocolMessage permits
             PingRequest, QueryRequest, CheckpointRequest, CloseRequest,
             AuthRequest, ListFolderRequest, OpenDbRequest, SaveAsRequest, SchemaInfoRequest,
             DbUserUpsertRequest, DbUserSwitchRequest, DbUserListRequest, ParentUserCreateRequest,
-            PrepareStmtRequest, ExecPreparedRequest, CloseStmtRequest {
+            PrepareStmtRequest, ExecPreparedRequest, CloseStmtRequest,
+            QueryStreamRequest, FetchBatchRequest, CloseCursorRequest {
     }
 
     sealed interface Response extends ProtocolMessage permits
             PongResponse, ResultSetResponse, UpdateOkResponse, ErrorResponse,
             AuthOkResponse, FolderListResponse, DbOpenedResponse, SchemaInfoResponse,
-            DbUsersResponse, StmtPreparedResponse, StmtClosedResponse {
+            DbUsersResponse, StmtPreparedResponse, StmtClosedResponse,
+            StreamOpenedResponse, BatchDataResponse, CursorClosedResponse {
     }
 
     record PingRequest() implements Request {
@@ -52,6 +54,45 @@ public sealed interface ProtocolMessage permits
 
     record StmtClosedResponse() implements Response {
         public static final StmtClosedResponse INSTANCE = new StmtClosedResponse();
+    }
+
+    record QueryStreamRequest(String sql, int batchSize) implements Request {
+        public QueryStreamRequest {
+            Objects.requireNonNull(sql, "sql must not be null");
+        }
+    }
+
+    record FetchBatchRequest(long cursorId, int batchSize) implements Request {
+    }
+
+    record CloseCursorRequest(long cursorId) implements Request {
+    }
+
+    record StreamOpenedResponse(
+            long cursorId,
+            boolean usedIndex,
+            double elapsedMs,
+            boolean hasMore,
+            List<String> columns,
+            List<List<WireValue>> rows
+    ) implements Response {
+        public StreamOpenedResponse {
+            columns = List.copyOf(columns);
+            rows = rows.stream().map(List::copyOf).toList();
+        }
+    }
+
+    record BatchDataResponse(
+            boolean hasMore,
+            List<List<WireValue>> rows
+    ) implements Response {
+        public BatchDataResponse {
+            rows = rows.stream().map(List::copyOf).toList();
+        }
+    }
+
+    record CursorClosedResponse() implements Response {
+        public static final CursorClosedResponse INSTANCE = new CursorClosedResponse();
     }
 
     record CheckpointRequest() implements Request {

@@ -718,3 +718,299 @@ TEST(SqlIntegration, Phase3AlterTableCompositeKeysConstraintsUpsertReturning)
     std::filesystem::remove(path);
     std::filesystem::remove(std::filesystem::path(path.string() + ".wal"));
 }
+
+TEST(SqlIntegrationTest, Phase4AnalyzeStatsAndHistograms)
+{
+    const auto path = temp_db_path("phase4_analyze");
+    {
+        auto db_res = Database::open(path);
+        ASSERT_TRUE(db_res.has_value()) << db_res.error().message;
+        auto& db = **db_res;
+
+        ASSERT_TRUE(db.execute(
+                          "CREATE TABLE metrics (id INT PRIMARY KEY, grp INT, note VARCHAR, "
+                          "meta JSON);")
+                        .has_value());
+        ASSERT_TRUE(db.execute("BEGIN;").has_value());
+        for (int i = 1; i <= 200; ++i) {
+            const std::string sql =
+                "INSERT INTO metrics VALUES (" + std::to_string(i) + ", " +
+                std::to_string(i % 5) + ", " +
+                ((i % 10 == 0) ? "NULL" : ("'n" + std::to_string(i) + "'")) +
+                ", '{\"k\":1}');";
+            ASSERT_TRUE(db.execute(sql).has_value());
+        }
+        ASSERT_TRUE(db.execute("COMMIT;").has_value());
+
+        auto an = db.execute("ANALYZE metrics;");
+        ASSERT_TRUE(an.has_value()) << an.error().message;
+        EXPECT_EQ(an->affected_rows, 1U);
+
+        // Non-admin viewer cannot run ANALYZE.
+        auto viewer = db.create_session();
+        AuthPrincipal vp{};
+        vp.username = "bob";
+        vp.role = UserRole::Viewer;
+        viewer->set_principal(vp);
+        auto denied = viewer->execute("ANALYZE metrics;");
+        ASSERT_FALSE(denied.has_value());
+        EXPECT_EQ(denied.error().code, ErrorCode::PermissionDenied);
+
+        // Verify EXPLAIN reflects analyzed row count and IndexOnlyScan on covering lookup.
+        auto ex_cov = db.explain("SELECT id FROM metrics WHERE id = 42;");
+        ASSERT_TRUE(ex_cov.has_value()) << ex_cov.error().message;
+        EXPECT_NE(ex_cov->find("IndexOnlyScan"), std::string::npos) << *ex_cov;
+        EXPECT_NE(ex_cov->find("cost="), std::string::npos) << *ex_cov;
+
+        // Verify unselective range chooses SeqScan after ANALYZE.
+        auto ex_wide = db.explain("SELECT id, note FROM metrics WHERE id > 0;");
+        ASSERT_TRUE(ex_wide.has_value()) << ex_wide.error().message;
+        EXPECT_NE(ex_wide->find("SeqScan"), std::string::npos) << *ex_wide;
+
+        // Aborted ANALYZE must not crash or corrupt stats.
+        ASSERT_TRUE(db.execute("BEGIN;").has_value());
+        ASSERT_TRUE(db.execute("ANALYZE;").has_value());
+        ASSERT_TRUE(db.execute("ROLLBACK;").has_value());
+    }
+
+    // Reopen and verify stats loaded from __tinydb_stats.
+    {
+        auto db_res = Database::open(path);
+        ASSERT_TRUE(db_res.has_value()) << db_res.error().message;
+        auto ex = (*db_res)->explain("SELECT id FROM metrics WHERE id = 10;");
+        ASSERT_TRUE(ex.has_value()) << ex.error().message;
+        EXPECT_NE(ex->find("IndexOnlyScan"), std::string::npos) << *ex;
+    }
+
+    std::filesystem::remove(path);
+    std::filesystem::remove(std::filesystem::path(path.string() + ".wal"));
+}
+
+TEST(SqlIntegrationTest, Phase4IndexOrderLimitPushdown)
+{
+    const auto path = temp_db_path("phase4_idx_order");
+    auto db_res = Database::open(path);
+    ASSERT_TRUE(db_res.has_value()) << db_res.error().message;
+    auto& db = **db_res;
+
+    ASSERT_TRUE(
+        db.execute("CREATE TABLE logs (id INT PRIMARY KEY, score INT, msg VARCHAR);").has_value());
+    ASSERT_TRUE(db.execute("CREATE INDEX idx_logs_score ON logs (score);").has_value());
+    ASSERT_TRUE(db.execute("BEGIN;").has_value());
+    const std::string wide_msg(300, 'm');
+    for (int i = 1; i <= 250; ++i) {
+        ASSERT_TRUE(db.execute("INSERT INTO logs VALUES (" + std::to_string(i) + ", " +
+                               (i % 25 == 0 ? std::string("NULL") : std::to_string(i * 10)) +
+                               ", '" + wide_msg + std::to_string(i) + "');")
+                        .has_value());
+    }
+    ASSERT_TRUE(db.execute("COMMIT;").has_value());
+    ASSERT_TRUE(db.execute("ANALYZE logs;").has_value());
+
+    // Descending ORDER BY id LIMIT 5 uses IndexScan DESC without Sort.
+    auto ex = db.explain("SELECT id, msg FROM logs ORDER BY id DESC LIMIT 5;");
+    ASSERT_TRUE(ex.has_value()) << ex.error().message;
+    EXPECT_NE(ex->find("DESC"), std::string::npos) << *ex;
+    EXPECT_EQ(ex->find("Sort ->"), std::string::npos) << *ex;
+
+    auto top5 = db.execute("SELECT id, msg FROM logs ORDER BY id DESC LIMIT 5;");
+    ASSERT_TRUE(top5.has_value()) << top5.error().message;
+    ASSERT_EQ(top5->rows.size(), 5U);
+    EXPECT_EQ(std::get<int64_t>(top5->rows[0][0]), 250);
+    EXPECT_EQ(std::get<int64_t>(top5->rows[4][0]), 246);
+
+    // Nullable column ORDER BY must NOT drop NULL rows!
+    auto score_asc = db.execute("SELECT id, score FROM logs ORDER BY score ASC LIMIT 12;");
+    ASSERT_TRUE(score_asc.has_value()) << score_asc.error().message;
+    ASSERT_EQ(score_asc->rows.size(), 12U);
+    int null_rows = 0;
+    for (const auto& r : score_asc->rows) {
+        if (is_null(r[1])) ++null_rows;
+    }
+    EXPECT_EQ(null_rows, 10);
+
+    std::filesystem::remove(path);
+    std::filesystem::remove(std::filesystem::path(path.string() + ".wal"));
+}
+
+TEST(SqlIntegrationTest, Phase4DpJoinOrderingAndExplain)
+{
+    const auto path = temp_db_path("phase4_dp_join");
+    auto db_res = Database::open(path);
+    ASSERT_TRUE(db_res.has_value()) << db_res.error().message;
+    auto& db = **db_res;
+
+    ASSERT_TRUE(db.execute("CREATE TABLE big_t (id INT PRIMARY KEY, s_id INT, v INT);").has_value());
+    ASSERT_TRUE(db.execute("CREATE TABLE small_t (id INT PRIMARY KEY, m_id INT);").has_value());
+    ASSERT_TRUE(db.execute("CREATE TABLE mid_t (id INT PRIMARY KEY, tag VARCHAR);").has_value());
+
+    ASSERT_TRUE(db.execute("BEGIN;").has_value());
+    for (int i = 1; i <= 5; ++i) {
+        ASSERT_TRUE(db.execute("INSERT INTO mid_t VALUES (" + std::to_string(i) + ", 't" +
+                               std::to_string(i) + "');")
+                        .has_value());
+    }
+    for (int i = 1; i <= 3; ++i) {
+        ASSERT_TRUE(db.execute("INSERT INTO small_t VALUES (" + std::to_string(i) + ", " +
+                               std::to_string(i) + ");")
+                        .has_value());
+    }
+    for (int i = 1; i <= 60; ++i) {
+        ASSERT_TRUE(db.execute("INSERT INTO big_t VALUES (" + std::to_string(i) + ", " +
+                               std::to_string((i % 3) + 1) + ", " + std::to_string(i * 2) + ");")
+                        .has_value());
+    }
+    ASSERT_TRUE(db.execute("COMMIT;").has_value());
+    ASSERT_TRUE(db.execute("ANALYZE;").has_value());
+
+    const std::string sql =
+        "SELECT big_t.id, mid_t.tag "
+        "FROM big_t "
+        "INNER JOIN small_t ON big_t.s_id = small_t.id "
+        "INNER JOIN mid_t ON small_t.m_id = mid_t.id;";
+    auto res = db.execute(sql);
+    ASSERT_TRUE(res.has_value()) << res.error().message;
+    EXPECT_EQ(res->rows.size(), 60U);
+
+    auto ex = db.explain(sql);
+    ASSERT_TRUE(ex.has_value()) << ex.error().message;
+    EXPECT_NE(ex->find("HashJoin"), std::string::npos) << *ex;
+    EXPECT_NE(ex->find("rows="), std::string::npos) << *ex;
+    EXPECT_NE(ex->find("cost="), std::string::npos) << *ex;
+
+    // LEFT JOIN barrier must preserve unmatched left rows.
+    ASSERT_TRUE(db.execute("INSERT INTO mid_t VALUES (99, 'orphan');").has_value());
+    auto left_j = db.execute(
+        "SELECT mid_t.id, small_t.id FROM mid_t "
+        "LEFT JOIN small_t ON mid_t.id = small_t.m_id "
+        "WHERE mid_t.id = 99;");
+    ASSERT_TRUE(left_j.has_value()) << left_j.error().message;
+    ASSERT_EQ(left_j->rows.size(), 1U);
+    EXPECT_TRUE(is_null(left_j->rows[0][1]));
+
+    std::filesystem::remove(path);
+    std::filesystem::remove(std::filesystem::path(path.string() + ".wal"));
+}
+
+TEST(SqlIntegrationTest, Phase4ExternalMergeSortSpillsAndCleansUpTempFiles)
+{
+    const auto path = temp_db_path("phase4_ext_sort");
+    const auto tmp_dir = path.parent_path() / ("sort_tmp_" + path.stem().string());
+    std::filesystem::create_directories(tmp_dir);
+
+    Config cfg{};
+    cfg.work_mem_bytes = 8192;
+    cfg.temp_dir = tmp_dir;
+
+    auto db_res = Database::open(path, cfg);
+    ASSERT_TRUE(db_res.has_value()) << db_res.error().message;
+    auto& db = **db_res;
+
+    ASSERT_TRUE(
+        db.execute("CREATE TABLE sort_items (id INT PRIMARY KEY, k INT, payload VARCHAR);")
+            .has_value());
+    ASSERT_TRUE(db.execute("BEGIN;").has_value());
+    const std::string pad(64, 'x');
+    for (int i = 1; i <= 500; ++i) {
+        const int key = (i * 37) % 500;
+        ASSERT_TRUE(db.execute("INSERT INTO sort_items VALUES (" + std::to_string(i) + ", " +
+                               std::to_string(key) + ", '" + pad + std::to_string(i) + "');")
+                        .has_value());
+    }
+    ASSERT_TRUE(db.execute("COMMIT;").has_value());
+
+    auto sorted = db.execute("SELECT k, id FROM sort_items ORDER BY k ASC, id ASC;");
+    ASSERT_TRUE(sorted.has_value()) << sorted.error().message;
+    ASSERT_EQ(sorted->rows.size(), 500U);
+    for (std::size_t i = 0; i < sorted->rows.size(); ++i) {
+        EXPECT_EQ(std::get<int64_t>(sorted->rows[i][0]), static_cast<int64_t>(i));
+    }
+
+    // Early LIMIT termination must also clean up temp run files.
+    auto top3 = db.execute("SELECT k FROM sort_items ORDER BY k DESC LIMIT 3;");
+    ASSERT_TRUE(top3.has_value()) << top3.error().message;
+    ASSERT_EQ(top3->rows.size(), 3U);
+    EXPECT_EQ(std::get<int64_t>(top3->rows[0][0]), 499);
+
+    int leftover = 0;
+    for (const auto& entry : std::filesystem::directory_iterator(tmp_dir)) {
+        if (entry.path().extension() == ".tmp") {
+            ++leftover;
+        }
+    }
+    EXPECT_EQ(leftover, 0);
+
+    std::filesystem::remove_all(tmp_dir);
+    std::filesystem::remove(path);
+    std::filesystem::remove(std::filesystem::path(path.string() + ".wal"));
+}
+
+TEST(SqlIntegrationTest, Phase4StreamingCursorLifecycleAndInvalidation)
+{
+    const auto path = temp_db_path("phase4_cursor");
+    auto db_res = Database::open(path);
+    ASSERT_TRUE(db_res.has_value()) << db_res.error().message;
+    auto& db = **db_res;
+
+    ASSERT_TRUE(db.execute("CREATE TABLE stream_t (id INT PRIMARY KEY, body VARCHAR);").has_value());
+    ASSERT_TRUE(db.execute("BEGIN;").has_value());
+    for (int i = 1; i <= 120; ++i) {
+        ASSERT_TRUE(db.execute("INSERT INTO stream_t VALUES (" + std::to_string(i) + ", 'row_" +
+                               std::to_string(i) + "');")
+                        .has_value());
+    }
+    ASSERT_TRUE(db.execute("COMMIT;").has_value());
+
+    auto sess = db.create_session();
+
+    // 0-row cursor auto-closes cleanly.
+    auto empty_cur = sess->open_cursor("SELECT id FROM stream_t WHERE id < 0;", 10);
+    ASSERT_TRUE(empty_cur.has_value()) << empty_cur.error().message;
+    EXPECT_EQ(empty_cur->cursor_id, 0U);
+    EXPECT_FALSE(empty_cur->initial_batch.has_more);
+    EXPECT_TRUE(empty_cur->initial_batch.rows.empty());
+
+    // Multi-batch streaming fetch.
+    auto cur = sess->open_cursor("SELECT id, body FROM stream_t ORDER BY id ASC;", 25);
+    ASSERT_TRUE(cur.has_value()) << cur.error().message;
+    std::size_t total = cur->initial_batch.rows.size();
+    bool has_more = cur->initial_batch.has_more;
+    uint64_t cid = cur->cursor_id;
+    EXPECT_TRUE(has_more);
+    while (has_more) {
+        auto b = sess->fetch_cursor(cid, 25);
+        ASSERT_TRUE(b.has_value()) << b.error().message;
+        total += b->rows.size();
+        has_more = b->has_more;
+    }
+    EXPECT_EQ(total, 120U);
+
+    // Concurrent DDL invalidates open cursor on next fetch.
+    auto cur2 = sess->open_cursor("SELECT id FROM stream_t ORDER BY id ASC;", 10);
+    ASSERT_TRUE(cur2.has_value());
+    ASSERT_TRUE(cur2->initial_batch.has_more);
+    ASSERT_TRUE(db.execute("CREATE TABLE unrelated_ddl (x INT);").has_value());
+    auto invalidated = sess->fetch_cursor(cur2->cursor_id, 10);
+    ASSERT_FALSE(invalidated.has_value());
+    EXPECT_EQ(invalidated.error().code, ErrorCode::TxAborted);
+
+    // Prepared cursor survives close_prepared().
+    auto ps = sess->prepare("SELECT id FROM stream_t WHERE id >= ? ORDER BY id ASC;");
+    ASSERT_TRUE(ps.has_value());
+    std::vector<Value> params = {Value{int64_t{100}}};
+    auto pcur = sess->open_cursor_prepared(ps->id, params, 5);
+    ASSERT_TRUE(pcur.has_value()) << pcur.error().message;
+    ASSERT_TRUE(sess->close_prepared(ps->id).has_value());
+    std::size_t ptotal = pcur->initial_batch.rows.size();
+    bool pmore = pcur->initial_batch.has_more;
+    while (pmore) {
+        auto b = sess->fetch_cursor(pcur->cursor_id, 5);
+        ASSERT_TRUE(b.has_value()) << b.error().message;
+        ptotal += b->rows.size();
+        pmore = b->has_more;
+    }
+    EXPECT_EQ(ptotal, 21U);
+
+    std::filesystem::remove(path);
+    std::filesystem::remove(std::filesystem::path(path.string() + ".wal"));
+}

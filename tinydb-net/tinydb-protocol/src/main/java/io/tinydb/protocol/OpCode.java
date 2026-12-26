@@ -22,6 +22,9 @@ public final class OpCode {
     public static final byte PREPARE_STMT = 0x0E;
     public static final byte EXEC_PREPARED = 0x0F;
     public static final byte CLOSE_STMT = 0x10;
+    public static final byte QUERY_STREAM = 0x11;
+    public static final byte FETCH_BATCH = 0x12;
+    public static final byte CLOSE_CURSOR = 0x13;
 
     // Responses
     public static final byte PONG = (byte) 0x81;
@@ -34,6 +37,9 @@ public final class OpCode {
     public static final byte DB_USERS_RESPONSE = (byte) 0x88;
     public static final byte STMT_PREPARED = (byte) 0x89;
     public static final byte STMT_CLOSED = (byte) 0x8A;
+    public static final byte STREAM_OPENED = (byte) 0x8B;
+    public static final byte BATCH_DATA = (byte) 0x8C;
+    public static final byte CURSOR_CLOSED = (byte) 0x8D;
     public static final byte ERROR = (byte) 0xFF;
 
     private OpCode() {

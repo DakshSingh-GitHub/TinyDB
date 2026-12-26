@@ -51,6 +51,7 @@ namespace auth {
 
 inline constexpr std::string_view kMasterUsername = "tdb";
 inline constexpr std::string_view kUsersTableName = "__tinydb_users";
+inline constexpr std::string_view kStatsTableName = "__tinydb_stats";
 inline constexpr std::string_view kInternalTablePrefix = "__tinydb_";
 
 [[nodiscard]] std::string to_lower_ascii(std::string_view text);
