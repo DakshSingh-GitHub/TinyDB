@@ -30,51 +30,87 @@ import {
   WorkbenchHeroPreview,
 } from "@/components/LandingVisuals";
 
-const BENCHMARKS = [
+type BenchmarkMode = "sql" | "prepared";
+
+const SQL_BENCHMARKS = [
   {
     workload: "Sequential Inserts (10k rows, batched)",
     ops: "10,000",
-    throughput: "979 ops/s",
-    p50: "987.2 µs",
-    p99: "1,586.4 µs",
+    throughput: "340,184 ops/s",
+    p50: "2.0 µs",
+    p99: "20.2 µs",
   },
   {
     workload: "Indexed Point Lookups (PK B+ Tree)",
     ops: "5,000",
-    throughput: "4,217 ops/s",
-    p50: "230.3 µs",
-    p99: "359.5 µs",
+    throughput: "359,077 ops/s",
+    p50: "2.6 µs",
+    p99: "4.2 µs",
   },
   {
     workload: "Indexed Range Scans (25-row windows)",
     ops: "1,000",
-    throughput: "2,523 ops/s",
-    p50: "371.5 µs",
-    p99: "574.0 µs",
+    throughput: "80,559 ops/s",
+    p50: "11.8 µs",
+    p99: "19.7 µs",
   },
   {
     workload: "Transactional Point Updates",
     ops: "2,000",
-    throughput: "3,979 ops/s",
-    p50: "244.2 µs",
-    p99: "395.5 µs",
+    throughput: "127,073 ops/s",
+    p50: "7.4 µs",
+    p99: "25.6 µs",
+  },
+];
+
+const PREPARED_BENCHMARKS = [
+  {
+    workload: "Prepared Inserts (10k rows, batched)",
+    ops: "10,000",
+    throughput: "225,943 ops/s",
+    p50: "3.5 µs",
+    p99: "21.2 µs",
+  },
+  {
+    workload: "Prepared Point Lookups (PK B+ Tree)",
+    ops: "5,000",
+    throughput: "232,398 ops/s",
+    p50: "4.1 µs",
+    p99: "5.8 µs",
+  },
+  {
+    workload: "Prepared Range Scans (25-row windows)",
+    ops: "1,000",
+    throughput: "72,606 ops/s",
+    p50: "13.4 µs",
+    p99: "21.2 µs",
+  },
+  {
+    workload: "Prepared Point Updates",
+    ops: "2,000",
+    throughput: "81,020 ops/s",
+    p50: "11.8 µs",
+    p99: "34.7 µs",
   },
 ];
 
 const SPECS = [
-  { label: "Storage & Query Engine", value: "TinyDB C++23 via Java FFM" },
-  { label: "Wire Protocol Server", value: "tinydb-server (TCP :9090)" },
-  { label: "Page & Buffer Pool", value: "4,096 B SlottedPage · Clock Eviction" },
-  { label: "Crash Recovery", value: "ARIES 3-Phase + IEEE 802.3 CRC32 WAL" },
-  { label: "Authentication Store", value: "~/.tinydb/master.auth (0600)" },
-  { label: "Workbench Frontend", value: "Next.js App Router + TypeScript" },
+  { label: "Engine & Native ABI", value: "C++23 · libtinydb · Java 25 FFM" },
+  { label: "Concurrency & Isolation", value: "MVCC · Cahill SSI · 2PC · Schema Latch" },
+  { label: "Wire Protocols", value: "TCP :9090 · TLS 1.3 · PG Wire (--pg-port)" },
+  { label: "Page & Buffer Pool", value: "4 KB Slotted · Sharded ARC/Clock · mmap" },
+  { label: "Durability & Checksums", value: "ARIES 3-Phase · Slice-by-8 CRC32 · Group Commit" },
+  { label: "Encryption & RBAC", value: "AES-256-GCM (TDBE/TWE1) · PBKDF2 Users" },
+  { label: "SQL Surface", value: "11 Types · Joins · Views · Windows · FTS" },
+  { label: "Studio & Footprint", value: "Next.js 15 · jlink JRE · tinydb serve" },
 ];
 
-const SERVER_CMD = "./tinydb-server --port 9090";
+const SERVER_CMD = "./tinydb serve sample.db --port 9090";
 
 export default function LandingPage() {
   const [copiedHeroCmd, setCopiedHeroCmd] = useState(false);
   const [copiedNavCmd, setCopiedNavCmd] = useState(false);
+  const [benchMode, setBenchMode] = useState<BenchmarkMode>("sql");
   const [session, setSession] = useState<ClientSessionState | null>(null);
 
   useEffect(() => {
@@ -147,6 +183,8 @@ export default function LandingPage() {
     }
   };
 
+  const activeBenchmarks = benchMode === "sql" ? SQL_BENCHMARKS : PREPARED_BENCHMARKS;
+
   return (
     <div
       className="flex h-full flex-col"
@@ -166,16 +204,6 @@ export default function LandingPage() {
             <div className="flex min-w-0 items-center gap-2">
               <TinyDBLogo size={22} />
               <span className="truncate text-[13px] font-semibold tracking-tight">Tdb Net</span>
-              <span
-                className="hidden rounded-[4px] px-1.5 py-0.5 font-mono text-[10px] font-medium sm:inline-block"
-                style={{
-                  backgroundColor: "var(--landing-surface-2)",
-                  color: "var(--text-secondary)",
-                  border: "1px solid var(--landing-border)",
-                }}
-              >
-                v1.0
-              </span>
             </div>
 
             <nav className="hidden items-center gap-1 md:flex" aria-label="Primary navigation">
@@ -268,7 +296,7 @@ export default function LandingPage() {
                   }}
                 >
                   <span className="h-1.5 w-1.5 rounded-full" style={{ backgroundColor: "var(--landing-emerald)" }} />
-                  ZERO-DEPENDENCY C++23 ENGINE • TCP WIRE v1
+                  C++23 ENGINE • TLS 1.3 &amp; AES-256-GCM
                 </div>
 
                 <h1 className="m-0 text-[30px] font-semibold leading-[1.12] tracking-[-0.03em] sm:text-[40px]">
@@ -279,9 +307,10 @@ export default function LandingPage() {
                   className="m-0 max-w-[540px] text-[14px] leading-relaxed"
                   style={{ color: "var(--text-secondary)" }}
                 >
-                  A desktop-grade SQL workbench paired with TinyDB&apos;s from-scratch C++23 storage engine, ARIES
-                  crash-recovery WAL, and Page-0 catalog inspection over port{" "}
-                  <code className="font-mono text-[12.5px]">9090</code>.
+                  A Next.js 15 SQL workbench paired with TinyDB&apos;s sharded C++23 engine — MVCC + SSI + 2PC
+                  transactions, cost-based DP joins, vectorized execution, 11 SQL types, views, triggers, BM25
+                  full-text search, and encrypted single-file storage over TCP{" "}
+                  <code className="font-mono text-[12.5px]">:9090</code>.
                 </p>
               </div>
 
@@ -325,29 +354,31 @@ export default function LandingPage() {
                 }}
               >
                 <div className="px-3.5 py-2.5" style={{ borderColor: "var(--landing-border)" }}>
-                  <div className="font-mono text-[12.5px] font-semibold">4,096 B</div>
-                  <div className="text-[11px]" style={{ color: "var(--text-muted)" }}>
-                    Slotted Pages
+                  <div className="font-mono text-[12.5px] font-semibold" style={{ color: "var(--landing-emerald)" }}>
+                    340,184/s
                   </div>
-                </div>
-                <div className="px-3.5 py-2.5" style={{ borderColor: "var(--landing-border)" }}>
-                  <div className="font-mono text-[12.5px] font-semibold">ARIES WAL</div>
                   <div className="text-[11px]" style={{ color: "var(--text-muted)" }}>
-                    CRC32 Recovery
-                  </div>
-                </div>
-                <div className="px-3.5 py-2.5" style={{ borderColor: "var(--landing-border)" }}>
-                  <div className="font-mono text-[12.5px] font-semibold">B+ Tree</div>
-                  <div className="text-[11px]" style={{ color: "var(--text-muted)" }}>
-                    O(log N) Indexes
+                    Inserts · p50 2.0 µs
                   </div>
                 </div>
                 <div className="px-3.5 py-2.5" style={{ borderColor: "var(--landing-border)" }}>
                   <div className="font-mono text-[12.5px] font-semibold" style={{ color: "var(--landing-emerald)" }}>
-                    4,217 ops/s
+                    359,077/s
                   </div>
                   <div className="text-[11px]" style={{ color: "var(--text-muted)" }}>
-                    PK Lookups
+                    PK Reads · p50 2.6 µs
+                  </div>
+                </div>
+                <div className="px-3.5 py-2.5" style={{ borderColor: "var(--landing-border)" }}>
+                  <div className="font-mono text-[12.5px] font-semibold">154,805/s</div>
+                  <div className="text-[11px]" style={{ color: "var(--text-muted)" }}>
+                    8-Thread Reads
+                  </div>
+                </div>
+                <div className="px-3.5 py-2.5" style={{ borderColor: "var(--landing-border)" }}>
+                  <div className="font-mono text-[12.5px] font-semibold">25.18 ms</div>
+                  <div className="text-[11px]" style={{ color: "var(--text-muted)" }}>
+                    50k Vec. GROUP BY
                   </div>
                 </div>
               </div>
@@ -371,11 +402,12 @@ export default function LandingPage() {
                   Workbench Capabilities
                 </div>
                 <h2 className="m-0 text-[24px] font-semibold tracking-[-0.03em]">
-                  Built for Tactile SQL &amp; Wire Debugging
+                  Full-Stack SQL Studio, Security &amp; Wire Debugging
                 </h2>
               </div>
-              <p className="m-0 max-w-[440px] text-[12.5px]" style={{ color: "var(--text-secondary)" }}>
-                Purpose-built for TinyDB&apos;s SQL dialect, Page-0 catalog, WAL checkpoints, and binary TCP protocol.
+              <p className="m-0 max-w-[460px] text-[12.5px]" style={{ color: "var(--text-secondary)" }}>
+                Built for TinyDB&apos;s expanded SQL dialect, persistent views, triggers, full-text search, RBAC, and
+                streaming binary TCP protocol.
               </p>
             </div>
 
@@ -398,12 +430,12 @@ export default function LandingPage() {
                   Under the Hood
                 </div>
                 <h2 className="m-0 text-[24px] font-semibold tracking-[-0.03em]">
-                  How TinyDB Actually Implements It
+                  Refreshed 5-Layer Architecture
                 </h2>
               </div>
               <p className="m-0 max-w-[480px] text-[12.5px]" style={{ color: "var(--text-secondary)" }}>
-                Click any layer in the strict acyclic 5-layer stack to inspect its C++23 / Page-0 memory layout and
-                wire boundary.
+                Click any layer to inspect the multi-DB server bridge, cost-based optimizer, sharded ARC buffer pool,
+                in-place B+ Trees, and AES-256-GCM disk format.
               </p>
             </div>
 
@@ -415,7 +447,7 @@ export default function LandingPage() {
             <div className="flex items-center gap-2">
               <Cpu className="h-4 w-4" style={{ color: "var(--landing-cobalt)" }} />
               <h3 className="m-0 text-[16px] font-semibold tracking-[-0.02em]">
-                Storage, Recovery, Indexing &amp; Execution Primitives
+                Storage, Recovery, Indexing &amp; Hybrid Execution Primitives
               </h3>
             </div>
 
@@ -437,21 +469,54 @@ export default function LandingPage() {
                 </h2>
               </div>
               <span className="font-mono text-[11px]" style={{ color: "var(--text-muted)" }}>
-                tinydb_bench · 10,000 rows · 512-frame BufferPool · Apple Silicon
+                tinydb_bench · Release -O3 · 512-frame pool · sync_on_commit = false · Apple Silicon
               </span>
             </div>
 
             <div className="grid grid-cols-1 gap-4 lg:grid-cols-[1.2fr_0.8fr]">
-              <div className="tdb-bento-card overflow-hidden">
+              <div className="tdb-bento-card flex flex-col overflow-hidden">
                 <div
-                  className="px-4 py-2.5 text-[12px] font-semibold"
+                  className="flex flex-wrap items-center justify-between gap-2 px-4 py-2 text-[12px] font-semibold"
                   style={{
                     backgroundColor: "var(--landing-surface-2)",
                     borderBottom: "1px solid var(--landing-border)",
                     color: "var(--text-secondary)",
                   }}
                 >
-                  Throughput &amp; Latency (Debug Build)
+                  <span>Throughput &amp; Latency (Release -O3)</span>
+                  <div
+                    className="inline-flex rounded-[6px] p-0.5 font-mono text-[10.5px]"
+                    style={{ backgroundColor: "var(--landing-bg)", border: "1px solid var(--landing-border)" }}
+                    role="tablist"
+                    aria-label="Benchmark workload mode"
+                  >
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={benchMode === "sql"}
+                      onClick={() => setBenchMode("sql")}
+                      className="cursor-pointer rounded-[4px] px-2 py-0.5 font-medium transition-colors duration-150"
+                      style={{
+                        backgroundColor: benchMode === "sql" ? "var(--landing-cobalt)" : "transparent",
+                        color: benchMode === "sql" ? "#ffffff" : "var(--text-secondary)",
+                      }}
+                    >
+                      Ad-Hoc SQL
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={benchMode === "prepared"}
+                      onClick={() => setBenchMode("prepared")}
+                      className="cursor-pointer rounded-[4px] px-2 py-0.5 font-medium transition-colors duration-150"
+                      style={{
+                        backgroundColor: benchMode === "prepared" ? "var(--landing-cobalt)" : "transparent",
+                        color: benchMode === "prepared" ? "#ffffff" : "var(--text-secondary)",
+                      }}
+                    >
+                      Prepared
+                    </button>
+                  </div>
                 </div>
                 <div className="overflow-x-auto">
                   <table className="w-full border-collapse text-left text-[12px]">
@@ -475,7 +540,7 @@ export default function LandingPage() {
                       </tr>
                     </thead>
                     <tbody>
-                      {BENCHMARKS.map((row) => (
+                      {activeBenchmarks.map((row) => (
                         <tr key={row.workload} style={{ borderBottom: "1px solid var(--landing-border)" }}>
                           <td className="px-4 py-2.5 font-medium">{row.workload}</td>
                           <td className="px-3 py-2.5 text-right font-mono" style={{ color: "var(--text-secondary)" }}>
@@ -492,6 +557,28 @@ export default function LandingPage() {
                       ))}
                     </tbody>
                   </table>
+                </div>
+
+                {/* Parallel & Vectorized Highlights */}
+                <div
+                  className="mt-auto grid grid-cols-1 divide-y border-t sm:grid-cols-2 sm:divide-x sm:divide-y-0"
+                  style={{
+                    backgroundColor: "var(--landing-surface-2)",
+                    borderColor: "var(--landing-border)",
+                  }}
+                >
+                  <div className="flex items-center justify-between gap-2 px-4 py-2.5 text-[11.5px]" style={{ borderColor: "var(--landing-border)" }}>
+                    <span style={{ color: "var(--text-secondary)" }}>Concurrent Reads (8 threads, 16k)</span>
+                    <span className="font-mono font-semibold" style={{ color: "var(--landing-cobalt)" }}>
+                      154,805 ops/s
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between gap-2 px-4 py-2.5 text-[11.5px]" style={{ borderColor: "var(--landing-border)" }}>
+                    <span style={{ color: "var(--text-secondary)" }}>50k Vec. Scan + Filter + GROUP BY</span>
+                    <span className="font-mono font-semibold" style={{ color: "var(--landing-emerald)" }}>
+                      25.18 ms
+                    </span>
+                  </div>
                 </div>
               </div>
 
@@ -527,10 +614,12 @@ export default function LandingPage() {
           <section className="tdb-bento-card flex flex-col items-start justify-between gap-4 p-6 sm:flex-row sm:items-center">
             <div className="space-y-1">
               <h2 className="m-0 text-[18px] font-semibold tracking-[-0.02em]">
-                Ready to connect to <code className="font-mono">tinydb-server</code>?
+                Ready to connect to <code className="font-mono">tinydb-server</code> or{" "}
+                <code className="font-mono">tinydb serve</code>?
               </h2>
               <p className="m-0 text-[12.5px]" style={{ color: "var(--text-secondary)" }}>
-                Start the TCP wire server on port 9090 and open the Tdb Net SQL workbench in seconds.
+                Start the TLS 1.3 TCP wire server on port 9090 (or optional PG wire via{" "}
+                <code className="font-mono">--pg-port</code>) and open the Tdb Net studio in seconds.
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-2.5">
@@ -571,12 +660,10 @@ export default function LandingPage() {
                 <div className="flex items-center gap-2">
                   <TinyDBLogo size={20} />
                   <span className="text-[13px] font-semibold">Tdb Net</span>
-                  <span className="font-mono text-[10.5px]" style={{ color: "var(--text-muted)" }}>
-                    v1.0
-                  </span>
                 </div>
                 <p className="m-0 text-[12px] leading-relaxed" style={{ color: "var(--text-secondary)" }}>
-                  Desktop-grade SQL workbench and binary TCP wire bridge for the TinyDB C++23 relational database engine.
+                  Next.js 15 SQL workbench, cloud-synced studio, and encrypted binary TCP wire bridge for the TinyDB
+                  C++23 relational database engine.
                 </p>
               </div>
 
@@ -615,12 +702,12 @@ export default function LandingPage() {
                   </li>
                   <li>
                     <a href="#internals" className="no-underline hover:underline" style={{ color: "var(--text-secondary)" }}>
-                      4KB SlottedPage &amp; ARIES WAL
+                      Sharded Pool, B+ Tree &amp; ARIES
                     </a>
                   </li>
                   <li>
                     <a href="#benchmarks" className="no-underline hover:underline" style={{ color: "var(--text-secondary)" }}>
-                      Benchmarks &amp; Specs
+                      Release Benchmarks &amp; Specs
                     </a>
                   </li>
                 </ul>
@@ -632,8 +719,9 @@ export default function LandingPage() {
                 </div>
                 <div className="space-y-1 font-mono text-[11px]" style={{ color: "var(--text-secondary)" }}>
                   <div>Core: C++23 (libtinydb)</div>
-                  <div>Bridge: Java 25 FFM · TCP :9090</div>
-                  <div>Auth: ~/.tinydb/master.auth</div>
+                  <div>Bridge: Java 25 FFM · TLS 1.3 :9090</div>
+                  <div>Native: tinydb serve · PG wire</div>
+                  <div>Security: AES-256-GCM · PBKDF2 RBAC</div>
                 </div>
               </div>
             </div>
@@ -645,7 +733,7 @@ export default function LandingPage() {
                 color: "var(--text-muted)",
               }}
             >
-              <span>Tdb Net · TinyDB Relational Database Engine</span>
+              <span>Tdb Net · TinyDB Relational Database Engine (99 C++ / 33 Java tests)</span>
               <a
                 href="#top"
                 className="inline-flex items-center gap-1 font-mono text-[11px] no-underline hover:underline"

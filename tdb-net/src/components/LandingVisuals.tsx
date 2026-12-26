@@ -14,6 +14,7 @@ import {
   GitCommitHorizontal,
   HardDrive,
   Layers,
+  Lock,
   Play,
   RotateCcw,
   Search,
@@ -78,7 +79,7 @@ export function WorkbenchHeroPreview() {
             }}
           >
             <span className="tdb-ping-dot h-1.5 w-1.5 rounded-full" style={{ backgroundColor: "var(--landing-emerald)" }} />
-            CONNECTED
+            TLS 1.3
           </span>
           <span
             className="rounded-[5px] px-2 py-0.5 font-mono text-[10px] font-medium"
@@ -88,7 +89,7 @@ export function WorkbenchHeroPreview() {
               border: "1px solid rgba(59, 130, 246, 0.28)",
             }}
           >
-            TX IDLE
+            MVCC · SSI
           </span>
         </div>
       </div>
@@ -163,7 +164,7 @@ export function WorkbenchHeroPreview() {
             </div>
             <div className="overflow-x-auto whitespace-pre">
               <div>
-                <span style={{ color: "var(--syn-comment)" }}>-- Point lookup routed via __pk_orders B+ Tree</span>
+                <span style={{ color: "var(--syn-comment)" }}>-- Exact NUMERIC(12,2) + packed PK B+ Tree lookup</span>
               </div>
               <div>
                 <span style={{ color: "var(--syn-keyword)" }}>SELECT</span> id, customer, total_usd, status
@@ -202,7 +203,7 @@ export function WorkbenchHeroPreview() {
               <span style={{ color: "var(--landing-emerald)" }}>INDEX SCAN (__pk_orders)</span>
             </div>
             <span style={{ color: isFlashing ? "var(--landing-emerald)" : "var(--text-secondary)" }}>
-              230.3 µs · LSN 4096 {runCount > 1 ? `· run #${runCount}` : ""}
+              2.6 µs p50 · LSN 4096 {runCount > 1 ? `· run #${runCount}` : ""}
             </span>
           </div>
 
@@ -218,7 +219,7 @@ export function WorkbenchHeroPreview() {
                     customer <span style={{ color: "var(--syn-type)" }}>VARCHAR</span>
                   </th>
                   <th className="px-3.5 py-2 font-semibold" style={{ color: "var(--text-secondary)" }}>
-                    total_usd <span style={{ color: "var(--syn-type)" }}>DOUBLE</span>
+                    total_usd <span style={{ color: "var(--syn-type)" }}>NUMERIC</span>
                   </th>
                   <th className="px-3.5 py-2 font-semibold" style={{ color: "var(--text-secondary)" }}>
                     status <span style={{ color: "var(--syn-type)" }}>VARCHAR</span>
@@ -251,9 +252,9 @@ export function WorkbenchHeroPreview() {
             style={{ backgroundColor: "var(--landing-surface-2)", border: "1px solid var(--landing-border)" }}
           >
             <div>
-              <div style={{ color: "var(--landing-cobalt)" }}>TX → OP_AUTH (0x01)</div>
+              <div style={{ color: "var(--landing-cobalt)" }}>TX → AUTH (0x05)</div>
               <div className="mt-0.5 text-[10px]" style={{ color: "var(--text-muted)" }}>
-                hdr: 0x54 0x44 0x42 0x01 · ~/.tinydb/master.auth (0600)
+                hdr: 0x54 0x01 0x05 [len:4B] · TLS 1.3 · master.auth
               </div>
             </div>
             <span style={{ color: "var(--text-secondary)" }}>38 B</span>
@@ -263,9 +264,9 @@ export function WorkbenchHeroPreview() {
             style={{ backgroundColor: "var(--landing-surface-2)", border: "1px solid var(--landing-border)" }}
           >
             <div>
-              <div style={{ color: "var(--syn-keyword)" }}>TX → OP_QUERY (0x03)</div>
+              <div style={{ color: "var(--syn-keyword)" }}>TX → QUERY_STREAM (0x11) / PREPARE (0x0E)</div>
               <div className="mt-0.5 text-[10px]" style={{ color: "var(--text-muted)" }}>
-                session #14 · MVCC snapshot · SQL payload
+                session #14 · MVCC SSI · 4 MiB batch cap
               </div>
             </div>
             <span style={{ color: "var(--text-secondary)" }}>74 B</span>
@@ -275,9 +276,9 @@ export function WorkbenchHeroPreview() {
             style={{ backgroundColor: "rgba(16, 185, 129, 0.1)", border: "1px solid rgba(16, 185, 129, 0.25)" }}
           >
             <div>
-              <div style={{ color: "var(--landing-emerald)" }}>RX ← FRAME_RESULT (0x81)</div>
+              <div style={{ color: "var(--landing-emerald)" }}>RX ← RESULT_SET (0x82) / BATCH_DATA (0x8C)</div>
               <div className="mt-0.5 text-[10px]" style={{ color: "var(--landing-emerald)" }}>
-                230.3 µs · LSN 4096 · CRC32 OK
+                2.6 µs p50 · LSN 4096 · Slice-by-8 CRC32 OK
               </div>
             </div>
             <span style={{ color: "var(--landing-emerald)" }}>128 B</span>
@@ -290,18 +291,18 @@ export function WorkbenchHeroPreview() {
           <div>
             <span style={{ color: "var(--landing-cobalt)" }}>tinydb&gt;</span> .tables
           </div>
-          <div style={{ color: "var(--text-secondary)" }}>orders  line_items  customers</div>
+          <div style={{ color: "var(--text-secondary)" }}>orders  line_items  customers  (views: v_settled)</div>
           <div>
-            <span style={{ color: "var(--landing-cobalt)" }}>tinydb&gt;</span> .schema orders
+            <span style={{ color: "var(--landing-cobalt)" }}>tinydb&gt;</span> /explain SELECT * FROM orders WHERE id = 42;
           </div>
           <div style={{ color: "var(--text-secondary)" }}>
-            CREATE TABLE orders (id INT64 PRIMARY KEY, customer VARCHAR, total_usd DOUBLE, status VARCHAR);
+            IndexScan(__pk_orders) [rows=1, cost=2.0] · plan_cache=HIT
           </div>
           <div>
-            <span style={{ color: "var(--landing-cobalt)" }}>tinydb&gt;</span> .ping
+            <span style={{ color: "var(--landing-cobalt)" }}>tinydb&gt;</span> .stats
           </div>
           <div style={{ color: "var(--landing-emerald)" }}>
-            PONG from 127.0.0.1:9090 (0.38 ms) · buffer_hit: 98.4%
+            ARC hit: 98.9% · shards: 16 · format: TDB1
           </div>
         </div>
       )}
@@ -314,7 +315,7 @@ export function BentoCapabilitiesGrid() {
 
   return (
     <div className="grid grid-cols-1 gap-4 lg:grid-cols-6">
-      {/* 1. Multi-Tab SQL Workbench (Wide 2-col -> lg:col-span-4) */}
+      {/* 1. Multi-Tab SQL Workbench & Phase 9 SQL (Wide 2-col -> lg:col-span-4) */}
       <div className="tdb-bento-card flex flex-col justify-between p-5 lg:col-span-4">
         <div className="flex flex-wrap items-start justify-between gap-2">
           <div className="flex items-center gap-2.5">
@@ -325,9 +326,9 @@ export function BentoCapabilitiesGrid() {
               <FileCode2 className="h-3.5 w-3.5" />
             </span>
             <div>
-              <h3 className="m-0 text-[14px] font-semibold">Multi-Tab SQL Workbench</h3>
+              <h3 className="m-0 text-[14px] font-semibold">Full-Surface SQL Workbench</h3>
               <p className="m-0 text-[12px]" style={{ color: "var(--text-secondary)" }}>
-                Syntax-highlighted scripts, schema-aware autocomplete, and active-line execution.
+                Syntax-highlighted tabs for JOINs, CTEs, set ops, window functions, triggers, and BM25 full-text search.
               </p>
             </div>
           </div>
@@ -352,50 +353,52 @@ export function BentoCapabilitiesGrid() {
           style={{ backgroundColor: "var(--landing-bg)", border: "1px solid var(--landing-border)" }}
         >
           <div
-            className="flex items-center justify-between px-3 py-1.5"
+            className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5"
             style={{ backgroundColor: "var(--landing-surface-2)", borderBottom: "1px solid var(--landing-border)" }}
           >
             <div className="flex items-center gap-2">
               <span className="font-medium" style={{ color: "var(--text-primary)" }}>
-                01_migrate.sql
+                01_analytics.sql
               </span>
-              <span style={{ color: "var(--text-muted)" }}>02_audit.sql</span>
+              <span style={{ color: "var(--text-muted)" }}>02_fts_search.sql</span>
             </div>
-            <div className="flex items-center gap-1.5">
+            <div className="flex items-center gap-1.5 text-[9.5px]">
               <span
-                className="rounded px-1.5 py-0.5 text-[9.5px]"
+                className="rounded px-1.5 py-0.5"
                 style={{ backgroundColor: "rgba(59, 130, 246, 0.12)", color: "var(--landing-cobalt)" }}
               >
-                BEGIN
+                11 TYPES
               </span>
               <span
-                className="rounded px-1.5 py-0.5 text-[9.5px]"
+                className="rounded px-1.5 py-0.5"
                 style={{ backgroundColor: "rgba(16, 185, 129, 0.12)", color: "var(--landing-emerald)" }}
               >
-                COMMIT
+                OVER() · FTS
               </span>
             </div>
           </div>
-          <div className="space-y-0.5 px-3 py-2.5 leading-relaxed">
+          <div className="space-y-0.5 overflow-x-auto whitespace-pre px-3 py-2.5 leading-relaxed">
             <div>
-              <span style={{ color: "var(--syn-keyword)" }}>BEGIN</span>;
+              <span style={{ color: "var(--syn-keyword)" }}>SELECT</span> customer, total_usd,{" "}
+              <span style={{ color: "var(--syn-keyword)" }}>RANK</span>(){" "}
+              <span style={{ color: "var(--syn-keyword)" }}>OVER</span> (
+              <span style={{ color: "var(--syn-keyword)" }}>ORDER BY</span> total_usd{" "}
+              <span style={{ color: "var(--syn-keyword)" }}>DESC</span>) <span style={{ color: "var(--syn-keyword)" }}>AS</span> rnk
             </div>
             <div>
-              <span style={{ color: "var(--syn-keyword)" }}>UPDATE</span> accounts{" "}
-              <span style={{ color: "var(--syn-keyword)" }}>SET</span> balance = balance -{" "}
-              <span style={{ color: "var(--syn-number)" }}>250</span>{" "}
-              <span style={{ color: "var(--syn-keyword)" }}>WHERE</span> id ={" "}
-              <span style={{ color: "var(--syn-number)" }}>101</span>;
+              <span style={{ color: "var(--syn-keyword)" }}>FROM</span> v_settled_orders{" "}
+              <span style={{ color: "var(--syn-keyword)" }}>WHERE</span> MATCH(notes,{" "}
+              <span style={{ color: "var(--syn-string)" }}>&apos;acid mvcc&apos;</span>) &gt;{" "}
+              <span style={{ color: "var(--syn-number)" }}>0</span>;
             </div>
             <div>
-              <span style={{ color: "var(--syn-keyword)" }}>COMMIT</span>;{" "}
-              <span style={{ color: "var(--syn-comment)" }}>-- fsync WAL LSN 4096</span>
+              <span style={{ color: "var(--syn-comment)" }}>-- Supports NUMERIC(p,s), UUID, JSON, BLOB, DATE, TIMESTAMP, SERIAL</span>
             </div>
           </div>
         </div>
       </div>
 
-      {/* 2. Explicit Transaction Control (1-col -> lg:col-span-2) */}
+      {/* 2. MVCC, SSI & 2PC Transaction Control (1-col -> lg:col-span-2) */}
       <div className="tdb-bento-card flex flex-col justify-between p-5 lg:col-span-2">
         <div className="space-y-1.5">
           <div className="flex items-center gap-2">
@@ -405,10 +408,10 @@ export function BentoCapabilitiesGrid() {
             >
               <GitCommitHorizontal className="h-3.5 w-3.5" />
             </span>
-            <h3 className="m-0 text-[14px] font-semibold">Explicit Transaction Control</h3>
+            <h3 className="m-0 text-[14px] font-semibold">MVCC, SSI &amp; 2PC Control</h3>
           </div>
           <p className="m-0 text-[12px] leading-relaxed" style={{ color: "var(--text-secondary)" }}>
-            Switch between Auto-commit and explicit BEGIN / COMMIT / ROLLBACK blocks with live LSN tracking.
+            Row-level snapshots, Cahill SSI write-skew detection, SAVEPOINTs, and crash-surviving 2PC.
           </p>
         </div>
 
@@ -442,7 +445,7 @@ export function BentoCapabilitiesGrid() {
           </div>
           <div className="flex items-center justify-between text-[10.5px]">
             <span style={{ color: txMode === "explicit" ? "var(--landing-emerald)" : "var(--text-secondary)" }}>
-              {txMode === "explicit" ? "● LSN 4096 → 4112" : "○ Immediate fsync"}
+              {txMode === "explicit" ? "● SIREAD · 2PC ready" : "○ Group fdatasync"}
             </span>
             <span className="inline-flex items-center gap-1" style={{ color: "var(--text-muted)" }}>
               <RotateCcw className="h-3 w-3" />
@@ -452,7 +455,7 @@ export function BentoCapabilitiesGrid() {
         </div>
       </div>
 
-      {/* 3. Binary TCP Wire Bridge (1-col -> lg:col-span-2) */}
+      {/* 3. Multi-DB TLS 1.3 Wire & PG Adapter (1-col -> lg:col-span-2) */}
       <div className="tdb-bento-card flex flex-col justify-between p-5 lg:col-span-2">
         <div className="space-y-1.5">
           <div className="flex items-center gap-2">
@@ -462,10 +465,10 @@ export function BentoCapabilitiesGrid() {
             >
               <Server className="h-3.5 w-3.5" />
             </span>
-            <h3 className="m-0 text-[14px] font-semibold">Binary TCP Wire Bridge</h3>
+            <h3 className="m-0 text-[14px] font-semibold">Multi-DB TLS 1.3 Wire</h3>
           </div>
           <p className="m-0 text-[12px] leading-relaxed" style={{ color: "var(--text-secondary)" }}>
-            Session-pooled connection to tinydb-server over port 9090 (localhost or ngrok/bore tunnel).
+            Concurrent per-DB multiplexing over :9090, optional PG wire (--pg-port), and native tinydb serve.
           </p>
         </div>
 
@@ -478,27 +481,27 @@ export function BentoCapabilitiesGrid() {
               className="rounded px-2 py-1"
               style={{ backgroundColor: "var(--landing-surface-2)", border: "1px solid var(--landing-border)" }}
             >
-              Client :3000
+              JDBC / Web
             </span>
             <span style={{ color: "var(--landing-cobalt)" }}>⇄</span>
             <span
               className="rounded px-2 py-1"
               style={{ backgroundColor: "var(--landing-surface-2)", border: "1px solid var(--landing-border)" }}
             >
-              TCP :9090
+              TLS :9090
             </span>
           </div>
           <div className="flex items-center justify-between pt-0.5">
             <span className="inline-flex items-center gap-1.5" style={{ color: "var(--landing-emerald)" }}>
               <span className="tdb-ping-dot h-1.5 w-1.5 rounded-full" style={{ backgroundColor: "var(--landing-emerald)" }} />
-              PING 0.38 ms
+              4 MiB Stream Cap
             </span>
-            <span style={{ color: "var(--text-muted)" }}>ngrok / bore</span>
+            <span style={{ color: "var(--text-muted)" }}>PG wire opt.</span>
           </div>
         </div>
       </div>
 
-      {/* 4. Schema & Index Inspection (Wide 2-col -> lg:col-span-4) */}
+      {/* 4. Catalog, Views & Index Inspection (Wide 2-col -> lg:col-span-4) */}
       <div className="tdb-bento-card flex flex-col justify-between p-5 lg:col-span-4">
         <div className="flex flex-wrap items-start justify-between gap-2">
           <div className="flex items-center gap-2.5">
@@ -509,9 +512,9 @@ export function BentoCapabilitiesGrid() {
               <Layers className="h-3.5 w-3.5" />
             </span>
             <div>
-              <h3 className="m-0 text-[14px] font-semibold">Schema &amp; Index Inspection</h3>
+              <h3 className="m-0 text-[14px] font-semibold">Catalog, Views &amp; Index Inspection</h3>
               <p className="m-0 text-[12px]" style={{ color: "var(--text-secondary)" }}>
-                Browse tables, primary keys, and B+ Tree indexes with ⌘K filtering and scan telemetry.
+                Browse tables, composite keys, B+ Tree &amp; FULLTEXT indexes, and persistent VIEWs with ⌘K filtering.
               </p>
             </div>
           </div>
@@ -520,13 +523,13 @@ export function BentoCapabilitiesGrid() {
               className="rounded px-2 py-0.5"
               style={{ backgroundColor: "rgba(16, 185, 129, 0.12)", color: "var(--landing-emerald)" }}
             >
-              INDEX SCAN
+              INDEX-ONLY
             </span>
             <span
               className="rounded px-2 py-0.5"
               style={{ backgroundColor: "var(--landing-surface-2)", color: "var(--text-secondary)" }}
             >
-              SEQ SCAN
+              SEQ / FTS
             </span>
           </div>
         </div>
@@ -541,7 +544,7 @@ export function BentoCapabilitiesGrid() {
           >
             <span className="inline-flex items-center gap-1.5" style={{ color: "var(--text-muted)" }}>
               <Search className="h-3 w-3" />
-              Filter catalog objects...
+              Filter tables, indexes &amp; views...
             </span>
             <kbd className="rounded px-1.5 py-0.5 text-[9.5px]" style={{ border: "1px solid var(--landing-border)" }}>
               ⌘K
@@ -550,21 +553,21 @@ export function BentoCapabilitiesGrid() {
           <div className="grid grid-cols-3 divide-x px-3 py-2 text-[10.5px]" style={{ borderColor: "var(--landing-border)" }}>
             <div className="pr-2">
               <div style={{ color: "var(--text-primary)" }}>orders.id</div>
-              <div style={{ color: "var(--syn-type)" }}>INT64 · PK</div>
+              <div style={{ color: "var(--syn-type)" }}>UUID · PK</div>
             </div>
             <div className="px-2">
-              <div style={{ color: "var(--text-primary)" }}>orders.customer</div>
-              <div style={{ color: "var(--syn-type)" }}>VARCHAR(64)</div>
+              <div style={{ color: "var(--text-primary)" }}>orders.total_usd</div>
+              <div style={{ color: "var(--syn-type)" }}>NUMERIC(12,2)</div>
             </div>
             <div className="pl-2">
-              <div style={{ color: "var(--text-primary)" }}>orders.total_usd</div>
-              <div style={{ color: "var(--syn-type)" }}>DOUBLE</div>
+              <div style={{ color: "var(--text-primary)" }}>v_settled</div>
+              <div style={{ color: "var(--landing-emerald)" }}>VIEW · TDB4</div>
             </div>
           </div>
         </div>
       </div>
 
-      {/* 5. Integrated CLI Terminal (1.5-col -> lg:col-span-3) */}
+      {/* 5. Built-In RBAC & Integrated CLI Terminal (1.5-col -> lg:col-span-3) */}
       <div className="tdb-bento-card flex flex-col justify-between p-5 lg:col-span-3">
         <div className="flex items-center gap-2.5">
           <span
@@ -574,9 +577,9 @@ export function BentoCapabilitiesGrid() {
             <Terminal className="h-3.5 w-3.5" />
           </span>
           <div>
-            <h3 className="m-0 text-[14px] font-semibold">Integrated CLI Terminal</h3>
+            <h3 className="m-0 text-[14px] font-semibold">CLI Parity &amp; Embedded RBAC</h3>
             <p className="m-0 text-[12px]" style={{ color: "var(--text-secondary)" }}>
-              Run dot-commands and ad-hoc SQL with persistent history.
+              25+ dot/slash commands plus PBKDF2-SHA256 users &amp; table allowlists inside the .db file.
             </p>
           </div>
         </div>
@@ -586,29 +589,29 @@ export function BentoCapabilitiesGrid() {
           style={{ backgroundColor: "var(--landing-bg)", border: "1px solid var(--landing-border)" }}
         >
           <div>
-            <span style={{ color: "var(--landing-cobalt)" }}>&gt;</span> .tables
+            <span style={{ color: "var(--landing-cobalt)" }}>&gt;</span> /create-user analyst editor orders
           </div>
-          <div style={{ color: "var(--text-secondary)" }}>orders  customers  line_items</div>
+          <div style={{ color: "var(--landing-emerald)" }}>Stored in __tinydb_users (PBKDF2-HMAC-SHA256)</div>
           <div>
             <span style={{ color: "var(--landing-cobalt)" }}>&gt;</span> .indexes orders
           </div>
-          <div style={{ color: "var(--landing-emerald)" }}>__pk_orders (UNIQUE B+Tree · root=page 3)</div>
+          <div style={{ color: "var(--text-secondary)" }}>__pk_orders (PACKED) · idx_notes_fts (BM25)</div>
         </div>
       </div>
 
-      {/* 6. Local & Temporary Databases (1.5-col -> lg:col-span-3) */}
+      {/* 6. Encryption at Rest, Compaction & Cloud Sync (1.5-col -> lg:col-span-3) */}
       <div className="tdb-bento-card flex flex-col justify-between p-5 lg:col-span-3">
         <div className="flex items-center gap-2.5">
           <span
             className="inline-flex h-7 w-7 items-center justify-center rounded-[6px]"
             style={{ backgroundColor: "rgba(59, 130, 246, 0.12)", color: "var(--landing-cobalt)" }}
           >
-            <Database className="h-3.5 w-3.5" />
+            <Lock className="h-3.5 w-3.5" />
           </span>
           <div>
-            <h3 className="m-0 text-[14px] font-semibold">Local &amp; Temporary Databases</h3>
+            <h3 className="m-0 text-[14px] font-semibold">Encrypted Files &amp; Cloud Sync</h3>
             <p className="m-0 text-[12px]" style={{ color: "var(--text-secondary)" }}>
-              Open .db files, checkpoint WAL state, or promote temp databases.
+              Optional AES-256-GCM at rest, VACUUM FULL compaction, Google Auth, and Cloud Storage sync.
             </p>
           </div>
         </div>
@@ -617,21 +620,21 @@ export function BentoCapabilitiesGrid() {
           className="mt-4 space-y-1.5 rounded-[7px] p-3 font-mono text-[11px]"
           style={{ backgroundColor: "var(--landing-bg)", border: "1px solid var(--landing-border)" }}
         >
-          <div className="flex items-center justify-between">
-            <span className="inline-flex items-center gap-1.5" style={{ color: "var(--text-secondary)" }}>
-              <FolderOpen className="h-3 w-3" style={{ color: "var(--landing-cobalt)" }} />
-              ~/.tinydb/tmp/scratch_01.db
+          <div className="flex items-center justify-between gap-2">
+            <span className="inline-flex items-center gap-1.5 truncate" style={{ color: "var(--text-secondary)" }}>
+              <FolderOpen className="h-3 w-3 shrink-0" style={{ color: "var(--landing-cobalt)" }} />
+              vault.db (TDBE / TWE1)
             </span>
             <span
-              className="rounded px-1.5 py-0.5 text-[9.5px]"
+              className="shrink-0 rounded px-1.5 py-0.5 text-[9.5px]"
               style={{ backgroundColor: "rgba(59, 130, 246, 0.12)", color: "var(--landing-cobalt)" }}
             >
-              Save As →
+              AES-256-GCM
             </span>
           </div>
           <div className="flex items-center justify-between text-[10.5px]" style={{ color: "var(--text-muted)" }}>
-            <span>sample.db + sample.db.wal</span>
-            <span style={{ color: "var(--landing-emerald)" }}>WAL Checkpointed</span>
+            <span>VACUUM FULL + free-page list</span>
+            <span style={{ color: "var(--landing-emerald)" }}>GCS Synced</span>
           </div>
         </div>
       </div>
@@ -642,23 +645,23 @@ export function BentoCapabilitiesGrid() {
 const PIPELINE_STEPS = [
   {
     step: "01",
-    title: "Authenticate & Pool",
-    detail: "TCP :9090 via ~/.tinydb/master.auth (0600) with MVCC sessions.",
+    title: "Authenticate & Multiplex",
+    detail: "TLS 1.3 TCP :9090 or PG wire routed to a per-DB ManagedEngine with RBAC.",
   },
   {
     step: "02",
-    title: "Inspect Page-0 Catalog",
-    detail: "Load table schemas, column types, and B+ Tree root pointers.",
+    title: "Inspect TDB3/TDB4 Catalog",
+    detail: "Load Page-0 schemas, constraints, composite keys, VIEWs, TRIGGERs, and FTS indexes.",
   },
   {
     step: "03",
-    title: "Execute & Profile SQL",
-    detail: "Route predicates to INDEX SCAN or SEQ SCAN with µs telemetry.",
+    title: "Optimize & Execute",
+    detail: "Cost-based DP joins, IndexOnlyScan, vectorized ColumnBatch, or streaming cursors.",
   },
   {
     step: "04",
-    title: "Checkpoint & Persist",
-    detail: "Force WAL fsync on COMMIT or promote ~/.tinydb/tmp/ via Save As.",
+    title: "Group Commit & Compact",
+    detail: "Dual-buffer WAL with fdatasync, ARIES CLR recovery, or VACUUM FULL file shrink.",
   },
 ];
 
@@ -670,7 +673,7 @@ export function ConnectedPipeline() {
           End-to-End Workbench Flow
         </span>
         <span className="font-mono text-[11px]" style={{ color: "var(--landing-emerald)" }}>
-          TCP Binary Wire v1 · Port 9090
+          TLS 1.3 Binary Wire (:9090) · PG Wire (--pg-port)
         </span>
       </div>
 
@@ -731,53 +734,53 @@ export function ConnectedPipeline() {
 const ARCHITECTURE_LAYERS = [
   {
     layer: "01",
-    name: "Tdb Net Workbench",
-    runtime: "Next.js App Router · TypeScript",
+    name: "Tdb Net Studio & Cloud Sync",
+    runtime: "Next.js 15 · React 19 · TypeScript · Firebase",
     icon: Layers,
     summary:
-      "Multi-tab SQL editor, schema catalog explorer, explicit BEGIN/COMMIT/ROLLBACK controls, and Wire Inspector.",
-    detail: "Communicates via Next.js API routes & persistent session pool to tinydb-server.",
-    memorySpec: "UI State: Tabs · Results Grid · Wire Frame Log · ~/.tinydb/tmp/ browser",
+      "Multi-tab SQL editor, SchemaExplorer (tables, indexes, views), CLI-parity terminal, and session-pooled binary wire client.",
+    detail: "Supports Google Sign-In, isolated device master.auth, upload/download of .db files, and debounced Cloud Storage sync.",
+    memorySpec: "Studio: tinydb-wire.ts (11 types, PREPARE, STREAM) · TLS 1.3 via session-pool.ts",
   },
   {
     layer: "02",
-    name: "TinyDB-Net Server & Native Bridge",
-    runtime: "Java 25+ Virtual Threads · FFM (libtinydb)",
+    name: "Multi-DB Server, JDBC & Native Wire",
+    runtime: "Java 25 FFM · jlink JRE · tinydb serve",
     icon: Server,
     summary:
-      "tinydb-server listens on TCP :9090 with binary framing (tinydb-protocol) and per-connection MVCC sessions.",
-    detail: "Calls the C++23 core directly over Java Foreign Function & Memory (FFM) with zero JNI boilerplate.",
-    memorySpec: "Wire: [MAGIC 4B][LEN 4B][OP 1B][PAYLOAD...] · Auth: ~/.tinydb/master.auth (0600)",
+      "ConcurrentHashMap<Path, ManagedEngine> isolates multiple live databases per server with TLS 1.3 on :9090 and optional PG wire.",
+    detail: "Ships a full JDBC driver (PreparedStatement, batch, generated keys, DatabaseMetaData) plus a headless zero-JVM C++23 tinydb serve.",
+    memorySpec: "Wire Header (7B): [0x54 'T'][0x01 VER][OP 1B][LEN 4B] · 4 MiB streaming batches",
   },
   {
     layer: "03",
-    name: "SQL Compiler & Volcano Executor",
-    runtime: "Lexer · Recursive-Descent Parser · Planner",
+    name: "Cost-Based Optimizer & Hybrid Executor",
+    runtime: "__tinydb_stats · DP Joins · Vectorized + Volcano",
     icon: Cpu,
     summary:
-      "Flattens AND predicates, selects IndexScanExecutor over SeqScanExecutor automatically, and streams pull iterators.",
-    detail: "Limit → Project → Sort → Filter → IndexScan | SeqScan, with Halloween-safe DML materialization.",
-    memorySpec: "AST → QueryEngine::build_scan_executor() → Volcano Tuple Pull (init/next)",
+      "Equi-depth histograms drive System-R bitmask DP join ordering, IndexOnlyScan, descending index-order LIMIT, and external merge sort.",
+    detail: "Pairs a 64-entry LRU plan cache and next_into() zero-copy Volcano operators with a 1,024-row vectorized ColumnBatch path.",
+    memorySpec: "SQL: JOIN · CTE · SetOps · Views · Windows · Correlated · Triggers · BM25 FTS",
   },
   {
     layer: "04",
-    name: "Disk-Backed B+ Tree & ARIES WAL",
-    runtime: "tinydb::index · tinydb::transaction",
+    name: "MVCC / SSI, In-Place B+ Trees & ARIES WAL",
+    runtime: "Per-Session Locks · tinydb::index · tinydb::transaction",
     icon: GitBranch,
     summary:
-      "Composite (Value, RID) separator keys for O(log N) lookups + CRC32-verified WAL with 3-phase crash recovery.",
-    detail: "No-Force commit fsync, inverse CLR undo chains on ROLLBACK, and Analysis/Redo/Undo startup recovery.",
-    memorySpec: "WAL Header (60B): [lsn(8)][prev_lsn(8)][txn_id(8)][undo_next(8)][crc32(4)]",
+      "Replaced global Database::mutex_ with schema_latch_ + session_mutex_ for true multi-core execution with SSI write-skew detection and 2PC.",
+    detail: "In-place slotted & packed fixed-width B+ Tree pages emit ~75 B physiological WAL records with dual-buffer fdatasync group commit.",
+    memorySpec: "WAL (60B overhead): [TWAL(4)][len(4)][lsn(8)][prev(8)][txn(8)][undo(8)][crc32(4)]",
   },
   {
     layer: "05",
-    name: "4KB Slotted Heap Pages & Clock Buffer Pool",
-    runtime: "SlottedPage · BufferPool (Clock) · DiskManager",
+    name: "Sharded Buffer Pool, Overflow & AES-256-GCM",
+    runtime: "ARC / Clock · FlatPageTable · mmap · DiskManager",
     icon: HardDrive,
     summary:
-      "Fixed 4096-byte pages with universal 8-byte LSN at offset 0..7, RAII read/write latches, and WAL-before-data eviction.",
-    detail: "In-place updates, tombstone compaction (0x8000), and second-chance Clock frame replacement.",
-    memorySpec: "Page 0..4095: [LSN 0..7][Header 28B][Slot Array →] ... [← Tuples]",
+      "Up to 16 cache-line-aligned shards with open-addressing FlatPageTable, 8-entry thread-local read cache, and optional read-only mmap.",
+    detail: "4 KB slotted pages spill large rows into overflow chains, reclaim dropped pages (TDB1), and verify Slice-by-8 CRC32 at I/O boundary.",
+    memorySpec: "Disk: TDB1 (TDB3/TDB4 tails) · Encrypted: TDBE (.db) + TWE1 (.wal) AES-256-GCM",
   },
 ];
 
@@ -896,7 +899,7 @@ export function LayeredArchitectureVisual() {
             color: "var(--text-muted)",
           }}
         >
-          <span>Error propagation: tinydb::Result&lt;T&gt;</span>
+          <span>Error model: std::expected&lt;T, Error&gt;</span>
           <span>Zero runtime deps</span>
         </div>
       </div>
@@ -907,7 +910,7 @@ export function LayeredArchitectureVisual() {
 export function EngineInternalsGrid() {
   return (
     <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-      {/* 1. 4KB Slotted Page Diagram */}
+      {/* 1. 4KB Slotted Page, Overflow & Sharded Pool */}
       <article className="tdb-bento-card overflow-hidden">
         <div
           className="flex items-center justify-between px-4 py-2.5"
@@ -918,17 +921,18 @@ export function EngineInternalsGrid() {
         >
           <div className="flex items-center gap-2">
             <Database className="h-3.5 w-3.5" style={{ color: "var(--landing-cobalt)" }} />
-            <span className="text-[12.5px] font-semibold">4KB Slotted Heap Page (SlottedPage)</span>
+            <span className="text-[12.5px] font-semibold">4KB Slotted Pages, Overflow &amp; Sharded Pool</span>
           </div>
           <span className="font-mono text-[10.5px]" style={{ color: "var(--text-muted)" }}>
-            PAGE_SIZE = 4,096 B
+            TDB1 · TDBE
           </span>
         </div>
         <div className="space-y-3 p-4">
           <p className="m-0 text-[12px] leading-relaxed" style={{ color: "var(--text-secondary)" }}>
-            Every page places its 8-byte little-endian <code className="font-mono">LSN</code> at offset{" "}
-            <code className="font-mono">0..7</code> so <code className="font-mono">BufferPool</code> enforces the WAL
-            rule uniformly without inspecting page schemas.
+            Up to 16 cache-line-aligned <code className="font-mono">BufferPool</code> shards pair{" "}
+            <code className="font-mono">ARC</code>/<code className="font-mono">Clock</code> eviction with an
+            open-addressing <code className="font-mono">FlatPageTable</code>, disk-boundary Slice-by-8 CRC32, and
+            optional <code className="font-mono">mmap</code> reads.
           </p>
 
           <div
@@ -947,7 +951,7 @@ export function EngineInternalsGrid() {
                   Header (28B)
                 </div>
                 <div className="mt-0.5 text-[9.5px]" style={{ color: "var(--text-secondary)" }}>
-                  lsn(8) pid(4) slots(2)
+                  lsn(8) pid(4) crc(2)
                 </div>
               </div>
               <div
@@ -973,15 +977,15 @@ export function EngineInternalsGrid() {
                   Free Space
                 </div>
                 <div className="mt-0.5 text-[9.5px]" style={{ color: "var(--text-muted)" }}>
-                  growable
+                  reclaimable
                 </div>
               </div>
               <div className="px-2 py-3" style={{ backgroundColor: "rgba(16, 185, 129, 0.1)" }}>
                 <div className="font-semibold" style={{ color: "var(--landing-emerald)" }}>
-                  ← Tuples
+                  ← Tuples / Stub
                 </div>
                 <div className="mt-0.5 text-[9.5px]" style={{ color: "var(--landing-emerald)" }}>
-                  packed backward
+                  overflow &gt;2 KB
                 </div>
               </div>
             </div>
@@ -995,13 +999,16 @@ export function EngineInternalsGrid() {
               0x4000 FORWARDED
             </span>
             <span className="rounded-[4px] px-2 py-0.5" style={{ backgroundColor: "var(--landing-bg)", border: "1px solid var(--landing-border)" }}>
-              On-demand compaction
+              0x0004 OVERFLOW
+            </span>
+            <span className="rounded-[4px] px-2 py-0.5" style={{ backgroundColor: "var(--landing-bg)", border: "1px solid var(--landing-border)" }}>
+              AES-256-GCM 4128B slot
             </span>
           </div>
         </div>
       </article>
 
-      {/* 2. Binary WAL & ARIES 3-Phase Recovery */}
+      {/* 2. Binary WAL, Group Commit & ARIES 3-Phase Recovery */}
       <article className="tdb-bento-card overflow-hidden">
         <div
           className="flex items-center justify-between px-4 py-2.5"
@@ -1012,17 +1019,17 @@ export function EngineInternalsGrid() {
         >
           <div className="flex items-center gap-2">
             <ShieldCheck className="h-3.5 w-3.5" style={{ color: "var(--landing-cobalt)" }} />
-            <span className="text-[12.5px] font-semibold">Binary WAL &amp; ARIES Crash Recovery</span>
+            <span className="text-[12.5px] font-semibold">Group-Commit WAL &amp; ARIES Recovery</span>
           </div>
           <span className="font-mono text-[10.5px]" style={{ color: "var(--text-muted)" }}>
-            IEEE 802.3 CRC32
+            Slice-by-8 CRC32
           </span>
         </div>
         <div className="space-y-3 p-4">
           <p className="m-0 text-[12px] leading-relaxed" style={{ color: "var(--text-secondary)" }}>
-            Mutations log physiological <code className="font-mono">(page_id, slot_id)</code> records or full-page
-            images for structural B+ Tree splits, with <code className="font-mono">fsync</code> on{" "}
-            <code className="font-mono">COMMIT</code> (No-Force policy).
+            Physiological B+ Tree leaf records (~75 B vs 8.2 KB full-page images) append into dual 256 KiB buffers with{" "}
+            <code className="font-mono">fdatasync</code> group commit and optional <code className="font-mono">TWE1</code>{" "}
+            authenticated encryption.
           </p>
 
           <div className="grid grid-cols-3 gap-2 font-mono text-[11px]">
@@ -1031,7 +1038,7 @@ export function EngineInternalsGrid() {
                 1. Analysis
               </div>
               <div className="mt-1 text-[10.5px]" style={{ color: "var(--text-secondary)" }}>
-                Builds dirty_page_table &amp; loser txns; skips torn tails.
+                Restores DPT, losers &amp; in-doubt 2PC locks; skips torn tails.
               </div>
             </div>
             <div className="rounded-[6px] p-2.5" style={{ backgroundColor: "var(--landing-bg)", border: "1px solid var(--landing-border)" }}>
@@ -1039,7 +1046,7 @@ export function EngineInternalsGrid() {
                 2. Redo
               </div>
               <div className="mt-1 text-[10.5px]" style={{ color: "var(--text-secondary)" }}>
-                Replays records from min(rec_lsn) where lsn &gt; page.lsn.
+                Replays heap, overflow &amp; B+ Tree deltas where lsn &gt; page.lsn.
               </div>
             </div>
             <div className="rounded-[6px] p-2.5" style={{ backgroundColor: "var(--landing-bg)", border: "1px solid var(--landing-border)" }}>
@@ -1047,7 +1054,7 @@ export function EngineInternalsGrid() {
                 3. Undo
               </div>
               <div className="mt-1 text-[10.5px]" style={{ color: "var(--text-secondary)" }}>
-                Max-heap reverse-LSN rollback emitting CLR records.
+                Reverse-LSN rollback emitting inverse CLR &amp; B+ Tree records.
               </div>
             </div>
           </div>
@@ -1056,12 +1063,12 @@ export function EngineInternalsGrid() {
             className="overflow-x-auto rounded-[5px] px-2.5 py-1.5 font-mono text-[10px]"
             style={{ backgroundColor: "var(--landing-bg)", border: "1px solid var(--landing-border)", color: "var(--text-secondary)" }}
           >
-            [MAGIC(4)][len(4)][lsn(8)][prev_lsn(8)][txn(8)][type(1)][clr(1)][undo_next(8)][pid(4)][slot(2)]...[crc32(4)]
+            [TWAL(4)][len(4)][lsn(8)][prev(8)][txn(8)][type(1)][clr(1)][undo(8)][pid(4)][slot(2)][blen/alen(8)][crc32(4)]
           </div>
         </div>
       </article>
 
-      {/* 3. Disk-Backed B+ Tree */}
+      {/* 3. In-Place B+ Trees & BM25 Full-Text Search */}
       <article className="tdb-bento-card overflow-hidden">
         <div
           className="flex items-center justify-between px-4 py-2.5"
@@ -1072,16 +1079,18 @@ export function EngineInternalsGrid() {
         >
           <div className="flex items-center gap-2">
             <GitBranch className="h-3.5 w-3.5" style={{ color: "var(--landing-cobalt)" }} />
-            <span className="text-[12.5px] font-semibold">Disk-Backed B+ Tree Indexes</span>
+            <span className="text-[12.5px] font-semibold">In-Place B+ Trees &amp; BM25 Full-Text</span>
           </div>
           <span className="font-mono text-[10.5px]" style={{ color: "var(--text-muted)" }}>
-            O(log N) Lookup
+            PACKED · SLOTTED
           </span>
         </div>
         <div className="space-y-3 p-4">
           <p className="m-0 text-[12px] leading-relaxed" style={{ color: "var(--text-secondary)" }}>
-            Internal routing nodes and doubly-linked leaf pages live inside 4KB buffer frames. Composite{" "}
-            <code className="font-mono">(Value key, RID rid)</code> separators keep non-unique indexes strictly ordered.
+            <code className="font-mono">PACKED_FIXED</code> (14 B leaf / 18 B internal) and zero-alloc{" "}
+            <code className="font-mono">SLOTTED</code> pages enable in-place splits, descending range scans,{" "}
+            <code className="font-mono">IndexOnlyScan</code>, and inverted <code className="font-mono">FULLTEXT</code>{" "}
+            BM25 indexes.
           </p>
           <div
             className="flex flex-col items-center gap-2 rounded-[6px] p-3 font-mono text-[10.5px]"
@@ -1091,7 +1100,7 @@ export function EngineInternalsGrid() {
               className="rounded-[5px] px-3 py-1 font-semibold"
               style={{ backgroundColor: "rgba(59, 130, 246, 0.12)", color: "var(--landing-cobalt)", border: "1px solid rgba(59, 130, 246, 0.25)" }}
             >
-              Root Internal Node [ (42, RID 1:3) | (108, RID 2:7) ]
+              Shared Latch Root [ (42, RID 1:3) | (108, RID 2:7) ]
             </div>
             <div className="flex w-full items-center justify-around text-[10px]" style={{ color: "var(--text-muted)" }}>
               <span>↙</span>
@@ -1106,14 +1115,14 @@ export function EngineInternalsGrid() {
                 Leaf B ↔
               </div>
               <div className="rounded-[5px] px-2 py-1.5" style={{ backgroundColor: "var(--landing-surface)", border: "1px solid var(--landing-border)" }}>
-                Leaf C
+                FTS (tok, RID)
               </div>
             </div>
           </div>
         </div>
       </article>
 
-      {/* 4. Volcano Pull Execution & Planner */}
+      {/* 4. Hybrid Execution: Cost-Based Volcano & Vectorized */}
       <article className="tdb-bento-card overflow-hidden">
         <div
           className="flex items-center justify-between px-4 py-2.5"
@@ -1124,41 +1133,37 @@ export function EngineInternalsGrid() {
         >
           <div className="flex items-center gap-2">
             <Activity className="h-3.5 w-3.5" style={{ color: "var(--landing-cobalt)" }} />
-            <span className="text-[12.5px] font-semibold">SQL Compiler &amp; Volcano Pipeline</span>
+            <span className="text-[12.5px] font-semibold">Cost-Based Planner &amp; Vectorized Path</span>
           </div>
           <span className="font-mono text-[10.5px]" style={{ color: "var(--text-muted)" }}>
-            Pull Iterators
+            1,024-row Batch
           </span>
         </div>
         <div className="space-y-3 p-4">
           <p className="m-0 text-[12px] leading-relaxed" style={{ color: "var(--text-secondary)" }}>
-            <code className="font-mono">QueryEngine::build_scan_executor</code> flattens <code className="font-mono">AND</code>{" "}
-            conjuncts, prefers equality over range bounds on indexed columns, and routes to{" "}
-            <code className="font-mono">IndexScanExecutor</code> automatically.
+            <code className="font-mono">ANALYZE</code> histograms power DP join ordering and compiled plan caching.
+            Analytical scans route to vectorized <code className="font-mono">ColumnBatch</code> (25.18 ms / 50k rows);
+            OLTP uses zero-copy <code className="font-mono">next_into()</code>.
           </p>
           <div
             className="space-y-1.5 rounded-[6px] p-3 font-mono text-[11px]"
             style={{ backgroundColor: "var(--landing-bg)", border: "1px solid var(--landing-border)" }}
           >
             <div>
-              <span style={{ color: "var(--syn-keyword)" }}>LimitExecutor</span>{" "}
-              <span style={{ color: "var(--text-muted)" }}>(LIMIT n)</span>
+              <span style={{ color: "var(--syn-keyword)" }}>Limit / Offset</span>{" "}
+              <span style={{ color: "var(--text-muted)" }}>(index-order DESC pushdown)</span>
             </div>
             <div className="pl-3">
-              └─ <span style={{ color: "var(--syn-keyword)" }}>ProjectExecutor</span>{" "}
-              <span style={{ color: "var(--text-muted)" }}>(expressions &amp; aliases)</span>
+              └─ <span style={{ color: "var(--syn-keyword)" }}>Window / SetOp / Distinct</span>{" "}
+              <span style={{ color: "var(--text-muted)" }}>(OVER, UNION, EXCEPT)</span>
             </div>
             <div className="pl-6">
-              └─ <span style={{ color: "var(--syn-type)" }}>SortExecutor</span>{" "}
-              <span style={{ color: "var(--text-muted)" }}>(ORDER BY ASC/DESC)</span>
+              └─ <span style={{ color: "var(--syn-type)" }}>HashAgg / HashJoin (DP)</span>{" "}
+              <span style={{ color: "var(--text-muted)" }}>(work_mem Sort spill)</span>
             </div>
             <div className="pl-9">
-              └─ <span style={{ color: "var(--syn-number)" }}>FilterExecutor</span>{" "}
-              <span style={{ color: "var(--text-muted)" }}>(3-valued NULL logic)</span>
-            </div>
-            <div className="pl-12">
-              └─ <span style={{ color: "var(--landing-emerald)" }}>IndexScanExecutor</span>{" "}
-              <span style={{ color: "var(--text-muted)" }}>| SeqScanExecutor</span>
+              └─ <span style={{ color: "var(--landing-emerald)" }}>IndexOnlyScan | IndexScan</span>{" "}
+              <span style={{ color: "var(--text-muted)" }}>| ColumnBatch (1,024 rows)</span>
             </div>
           </div>
         </div>

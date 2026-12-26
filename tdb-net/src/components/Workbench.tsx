@@ -3327,7 +3327,7 @@ export function Workbench({ session, onSessionChange, onLogout }: WorkbenchProps
               <div className="flex items-center gap-2.5">
                 <TinyDBLogo size={32} className="rounded-[7px]" />
                 <div>
-                  <div className="font-semibold">Tdb Net v1.0</div>
+                  <div className="font-semibold">Tdb Net</div>
                   <div className="font-mono text-[11px]" style={{ color: "var(--text-muted)" }}>
                     TinyDB C++23 Relational Engine
                   </div>

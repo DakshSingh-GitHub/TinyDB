@@ -303,7 +303,7 @@ export function LoginScreen({ onAuthenticated }: LoginScreenProps) {
             className="hidden font-mono text-[11px] sm:inline"
             style={{ color: "var(--text-muted)" }}
           >
-            TinyDB Workbench v1.0
+            TinyDB Workbench
           </span>
         </div>
         <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
@@ -339,7 +339,7 @@ export function LoginScreen({ onAuthenticated }: LoginScreenProps) {
                 ? "Cloud Workspace"
                 : isFirstTimeSetup
                   ? "First-Time Setup"
-                  : "TCP Binary Wire v1"}
+                  : "TCP Binary Wire"}
             </span>
           </div>
 
