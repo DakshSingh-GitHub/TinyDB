@@ -37,6 +37,10 @@ function inferColumnTypes(columns: string[], cells: WireCell[][]): WireDataType[
   });
 }
 
+function errorHttpStatus(errorCode: number): number {
+  return errorCode === 12 ? 403 : 400; // 12 = TDB_ERR_PERMISSION_DENIED
+}
+
 function toPlainRows(cells: WireCell[][]): Array<Array<string | number | boolean | null>> {
   return cells.map((row) => row.map((cell) => cell.value));
 }
@@ -109,7 +113,7 @@ export async function POST(req: Request) {
             message: prepResp.response.message,
             elapsedMs: wallMs(),
           },
-          { status: 400 }
+          { status: errorHttpStatus(prepResp.response.errorCode) }
         );
       }
       if (prepResp.response.type !== "STMT_PREPARED") {
@@ -166,7 +170,7 @@ export async function POST(req: Request) {
               message: r.message,
               elapsedMs: wallMs(),
             },
-            { status: 400 }
+            { status: errorHttpStatus(r.errorCode) }
           );
         }
         return NextResponse.json(
@@ -204,7 +208,7 @@ export async function POST(req: Request) {
                   message: batch.message,
                   elapsedMs: wallMs(),
                 },
-                { status: 400 }
+                { status: errorHttpStatus(batch.errorCode) }
               );
             }
             allCells.push(...batch.rows);
@@ -255,7 +259,7 @@ export async function POST(req: Request) {
             message: sr.message,
             elapsedMs: wallMs(),
           },
-          { status: 400 }
+          { status: errorHttpStatus(sr.errorCode) }
         );
       }
       return NextResponse.json(
@@ -309,7 +313,7 @@ export async function POST(req: Request) {
           message: response.message,
           elapsedMs: wallMs(),
         },
-        { status: 400 }
+        { status: errorHttpStatus(response.errorCode) }
       );
     }
     return NextResponse.json(

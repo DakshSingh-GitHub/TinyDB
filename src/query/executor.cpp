@@ -764,6 +764,127 @@ index::BPlusTree open_index_tree(ExecutionContext ctx, TableInfo* table, std::si
                             ctx.txn_manager, std::move(on_root), 0, info.tree_latch);
 }
 
+struct FtsEvalCache {
+    std::shared_ptr<TableInfo> table;
+    ExecutionContext ctx{};
+    std::optional<std::size_t> fts_index_pos;
+    std::optional<std::size_t> fts_col_idx;
+    std::size_t total_docs{1};
+    double avg_doc_len{1.0};
+    std::unordered_map<std::string, std::unordered_map<std::string, std::size_t>> df_by_query;
+
+    void init_corpus_stats()
+    {
+        if (table == nullptr) return;
+        std::size_t count = 0;
+        double total_len = 0.0;
+        SeqScanExecutor scan(ctx, table);
+        if (scan.init()) {
+            Tuple row;
+            while (true) {
+                auto step = scan.next_into(row);
+                if (!step || !*step) break;
+                ++count;
+                if (fts_col_idx.has_value() && *fts_col_idx < row.size() && !is_null(row[*fts_col_idx])) {
+                    total_len += static_cast<double>(
+                        index::FtsIndex::analyze_tokens(value_to_string(row[*fts_col_idx])).size());
+                }
+            }
+        }
+        total_docs = std::max<std::size_t>(count, 1);
+        avg_doc_len = (count > 0 && total_len > 0.0) ? (total_len / static_cast<double>(count)) : 1.0;
+    }
+
+    const std::unordered_map<std::string, std::size_t>& get_or_compute_df(
+        const std::string& query_text)
+    {
+        if (auto it = df_by_query.find(query_text); it != df_by_query.end()) {
+            return it->second;
+        }
+        std::unordered_map<std::string, std::size_t> df_map;
+        const auto fq = index::FtsIndex::parse_query(query_text);
+        if (table != nullptr && fts_index_pos.has_value()) {
+            auto tree = open_index_tree(ctx, table.get(), *fts_index_pos);
+            for (const auto& t : fq.terms) {
+                auto cnt = index::FtsIndex::doc_frequency(tree, t);
+                df_map[t] = (cnt && *cnt > 0) ? *cnt : 1;
+            }
+            for (const auto& p : fq.prefixes) {
+                auto cnt = index::FtsIndex::prefix_doc_frequency(tree, p);
+                df_map[p + "*"] = (cnt && *cnt > 0) ? *cnt : 1;
+            }
+        } else {
+            for (const auto& t : fq.terms) df_map[t] = 1;
+            for (const auto& p : fq.prefixes) df_map[p + "*"] = 1;
+        }
+        auto [ins, _] = df_by_query.emplace(query_text, std::move(df_map));
+        return ins->second;
+    }
+};
+
+thread_local FtsEvalCache* g_fts_eval_cache = nullptr;
+
+inline FtsEvalCache* current_fts_eval_cache() noexcept
+{
+    return g_fts_eval_cache;
+}
+
+struct ScopedFtsEvalCache {
+    FtsEvalCache* prev{nullptr};
+    explicit ScopedFtsEvalCache(FtsEvalCache* cur) noexcept : prev(g_fts_eval_cache)
+    {
+        g_fts_eval_cache = cur;
+    }
+    ~ScopedFtsEvalCache() noexcept { g_fts_eval_cache = prev; }
+};
+
+bool expr_has_match_call(const Expr& expr)
+{
+    return std::visit(
+        [](const auto& node) -> bool {
+            using N = std::decay_t<decltype(node)>;
+            if constexpr (std::is_same_v<N, FunctionCallExpr>) {
+                if (node.name == "match") return true;
+                for (const auto& a : node.args) {
+                    if (a && expr_has_match_call(*a)) return true;
+                }
+                return false;
+            } else if constexpr (std::is_same_v<N, UnaryExpr>) {
+                return node.operand && expr_has_match_call(*node.operand);
+            } else if constexpr (std::is_same_v<N, BinaryExpr>) {
+                return (node.left && expr_has_match_call(*node.left)) ||
+                       (node.right && expr_has_match_call(*node.right));
+            } else if constexpr (std::is_same_v<N, CastExpr>) {
+                return node.expr && expr_has_match_call(*node.expr);
+            } else if constexpr (std::is_same_v<N, CaseExpr>) {
+                if (node.operand && expr_has_match_call(*node.operand)) return true;
+                for (const auto& b : node.branches) {
+                    if ((b.when_expr && expr_has_match_call(*b.when_expr)) ||
+                        (b.then_expr && expr_has_match_call(*b.then_expr))) {
+                        return true;
+                    }
+                }
+                return node.else_expr && expr_has_match_call(*node.else_expr);
+            } else {
+                return false;
+            }
+        },
+        expr.node);
+}
+
+bool expr_tree_has_match_call(const SelectStmt& stmt)
+{
+    for (const auto& item : stmt.select_list) {
+        if (item.expr && expr_has_match_call(*item.expr)) return true;
+    }
+    if (stmt.where_clause && expr_has_match_call(*stmt.where_clause)) return true;
+    if (stmt.having_clause && expr_has_match_call(*stmt.having_clause)) return true;
+    for (const auto& ob : stmt.order_by) {
+        if (ob.expr && expr_has_match_call(*ob.expr)) return true;
+    }
+    return false;
+}
+
 Result<std::optional<RID>> resolve_forwarded_rid(ExecutionContext ctx, RID rid)
 {
     constexpr int kMaxForwardHops = 64;
@@ -1743,13 +1864,18 @@ Result<Value> evaluate_expr(const Expr& expr, const TableInfo* schema, const Tup
             }
             const std::string doc_text = value_to_string(args[0]);
             const std::string query_text = value_to_string(args[1]);
-            const auto doc_toks = index::FtsIndex::tokenize(doc_text);
-            std::unordered_map<std::string, std::size_t> df_map;
-            for (const auto& t : index::FtsIndex::unique_terms(query_text)) {
-                df_map[t] = 1;
+            if (auto* fts_cache = current_fts_eval_cache(); fts_cache != nullptr) {
+                const auto& df_map = fts_cache->get_or_compute_df(query_text);
+                return Value{index::FtsIndex::compute_bm25(
+                    doc_text, query_text, fts_cache->total_docs, fts_cache->avg_doc_len, df_map)};
             }
-            const double avgdl = doc_toks.empty() ? 1.0 : static_cast<double>(doc_toks.size());
-            return Value{index::FtsIndex::compute_bm25(doc_text, query_text, 4, avgdl, df_map)};
+            const auto analyzed = index::FtsIndex::analyze_tokens(doc_text);
+            const auto fq = index::FtsIndex::parse_query(query_text);
+            std::unordered_map<std::string, std::size_t> df_map;
+            for (const auto& t : fq.terms) df_map[t] = 1;
+            for (const auto& p : fq.prefixes) df_map[p + "*"] = 1;
+            const double avgdl = analyzed.empty() ? 1.0 : static_cast<double>(analyzed.size());
+            return Value{index::FtsIndex::compute_bm25(doc_text, query_text, 1, avgdl, df_map)};
         }
         if (fn->name == "nullif") {
             if (args.size() != 2) {
@@ -5768,6 +5894,43 @@ Result<QueryResult> QueryEngine::exec_select(const SelectStmt& stmt,
                                              const std::vector<Value>* params,
                                              const OuterRowContext* outer_ctx)
 {
+    if (expr_tree_has_match_call(stmt)) {
+        const std::string tbl_name =
+            stmt.from_table.has_value() ? stmt.from_table->table_name : stmt.table_name;
+        if (!tbl_name.empty()) {
+            if (auto tbl = catalog_->get_table(tbl_name); tbl != nullptr) {
+                FtsEvalCache cache;
+                cache.table = tbl;
+                cache.ctx.buffer_pool = buffer_pool_;
+                cache.ctx.catalog = catalog_;
+                cache.ctx.txn_manager = txn_manager_;
+                cache.ctx.txn = txn;
+                if (txn_manager_ != nullptr) {
+                    cache.ctx.snapshot = (txn != nullptr) ? txn_manager_->refresh_snapshot(*txn)
+                                                          : txn_manager_->current_snapshot();
+                }
+                cache.ctx.params = params;
+                cache.ctx.outer_ctx = outer_ctx;
+                cache.ctx.work_mem_bytes = work_mem_bytes_;
+                cache.ctx.temp_dir = temp_dir_;
+                for (std::size_t i = 0; i < tbl->indexes.size(); ++i) {
+                    if (tbl->indexes[i].is_fulltext) {
+                        cache.fts_index_pos = i;
+                        if (!tbl->indexes[i].column_indices.empty()) {
+                            cache.fts_col_idx = tbl->indexes[i].column_indices[0];
+                        } else if (auto cidx = tbl->find_column(tbl->indexes[i].column_name);
+                                   cidx.has_value()) {
+                            cache.fts_col_idx = *cidx;
+                        }
+                        break;
+                    }
+                }
+                cache.init_corpus_stats();
+                ScopedFtsEvalCache guard(&cache);
+                return exec_select_with_ctes(stmt, txn, params, nullptr, nullptr, outer_ctx);
+            }
+        }
+    }
     return exec_select_with_ctes(stmt, txn, params, nullptr, nullptr, outer_ctx);
 }
 

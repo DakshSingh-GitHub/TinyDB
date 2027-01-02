@@ -1893,3 +1893,293 @@ TEST(SqlIntegration, Phase9FullTextSearchIndexAndBm25Ranking)
     std::filesystem::remove(path);
     std::filesystem::remove(std::filesystem::path(path.string() + ".wal"));
 }
+
+TEST(SqlIntegration, Phase10FtsStemmingPhrasePrefixNegationAndRealBm25)
+{
+    const auto path = temp_db_path("phase10_fts_lite");
+    std::filesystem::remove(path);
+    std::filesystem::remove(std::filesystem::path(path.string() + ".wal"));
+
+    {
+        auto db_res = Database::open(path);
+        ASSERT_TRUE(db_res.has_value()) << db_res.error().message;
+        Database& db = **db_res;
+
+        ASSERT_TRUE(db.execute("CREATE TABLE corpus (id INT PRIMARY KEY, body VARCHAR);").has_value());
+        for (int i = 1; i <= 20; ++i) {
+            const std::string body =
+                (i == 1)
+                    ? "database engine supports ACID transactions and rareword"
+                : (i == 2)
+                    ? "transactions are ACID in this database"
+                : (i == 3)
+                    ? "nosql database for documents"
+                    : "general database storage notes row " + std::to_string(i);
+            ASSERT_TRUE(db.execute("INSERT INTO corpus VALUES (" + std::to_string(i) + ", '" +
+                                   body + "');")
+                            .has_value());
+        }
+        ASSERT_TRUE(db.execute("CREATE FULLTEXT INDEX idx_corpus_body ON corpus (body);").has_value());
+
+        // Real BM25 IDF: rareword (df=1/20) scores strictly higher than database (df=20/20)
+        auto s_rare = db.execute("SELECT MATCH(body, 'rareword') FROM corpus WHERE id = 1;");
+        auto s_common = db.execute("SELECT MATCH(body, 'database') FROM corpus WHERE id = 1;");
+        ASSERT_TRUE(s_rare.has_value() && s_common.has_value());
+        ASSERT_EQ(s_rare->rows.size(), 1u);
+        ASSERT_EQ(s_common->rows.size(), 1u);
+        EXPECT_GT(std::get<double>(s_rare->rows[0][0]), std::get<double>(s_common->rows[0][0]));
+
+        // Exact phrase matches id=1 only, not id=2
+        auto phr = db.execute(
+            "SELECT id FROM corpus WHERE MATCH(body, '\"acid transactions\"') > 0;");
+        ASSERT_TRUE(phr.has_value()) << phr.error().message;
+        ASSERT_EQ(phr->rows.size(), 1u);
+        EXPECT_EQ(std::get<int64_t>(phr->rows[0][0]), 1);
+
+        // Negation excludes id=3 (nosql)
+        auto neg = db.execute(
+            "SELECT id FROM corpus WHERE MATCH(body, 'database -nosql') > 0;");
+        ASSERT_TRUE(neg.has_value()) << neg.error().message;
+        EXPECT_EQ(neg->rows.size(), 19u);
+
+        // Stemming: 'running' query matches 'runs' — test via inline literal
+        auto stem_q = db.execute("SELECT MATCH('she runs fast', 'running') FROM corpus WHERE id = 1;");
+        ASSERT_TRUE(stem_q.has_value());
+        EXPECT_GT(std::get<double>(stem_q->rows[0][0]), 0.0);
+
+        // Prefix: 'datab*' matches all 20 rows
+        auto pref = db.execute("SELECT id FROM corpus WHERE MATCH(body, 'datab*') > 0;");
+        ASSERT_TRUE(pref.has_value());
+        EXPECT_EQ(pref->rows.size(), 20u);
+    }
+
+    std::filesystem::remove(path);
+    std::filesystem::remove(std::filesystem::path(path.string() + ".wal"));
+}
+
+TEST(SqlIntegration, Phase10NativeWireServerEnforcesAuthAndDbUserRbac)
+{
+    const auto path = temp_db_path("phase10_wire_auth");
+    std::filesystem::remove(path);
+    std::filesystem::remove(std::filesystem::path(path.string() + ".wal"));
+
+    auto db_res = Database::open(path);
+    ASSERT_TRUE(db_res.has_value()) << db_res.error().message;
+    auto shared_db = std::shared_ptr<Database>(std::move(*db_res));
+    ASSERT_TRUE(shared_db->execute("CREATE TABLE public_tbl (id INT PRIMARY KEY, v VARCHAR);")
+                    .has_value());
+    ASSERT_TRUE(shared_db->execute("INSERT INTO public_tbl VALUES (1, 'hello');").has_value());
+    ASSERT_TRUE(shared_db->execute("CREATE TABLE secret_tbl (id INT PRIMARY KEY, s VARCHAR);")
+                    .has_value());
+    ASSERT_TRUE(shared_db->execute("INSERT INTO secret_tbl VALUES (1, 'top_secret');").has_value());
+
+    auto admin_sess = shared_db->create_session();
+    ASSERT_TRUE(shared_db->upsert_user(*admin_sess, "reader", "pw123", UserRole::Viewer,
+                                       {"public_tbl"})
+                    .has_value());
+
+    server::WireServerConfig cfg{};
+    cfg.host = "127.0.0.1";
+    cfg.port = 0;
+    cfg.require_auth = true;
+    server::WireServer srv(shared_db, cfg);
+    ASSERT_TRUE(srv.start().has_value());
+    const uint16_t port = srv.bound_port();
+
+    int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    ASSERT_GE(fd, 0);
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    ::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+    ASSERT_EQ(::connect(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)), 0);
+
+    auto put_u32_be = [](std::vector<uint8_t>& b, uint32_t v) {
+        b.push_back(static_cast<uint8_t>((v >> 24) & 0xffu));
+        b.push_back(static_cast<uint8_t>((v >> 16) & 0xffu));
+        b.push_back(static_cast<uint8_t>((v >> 8) & 0xffu));
+        b.push_back(static_cast<uint8_t>(v & 0xffu));
+    };
+    auto put_str = [&](std::vector<uint8_t>& b, std::string_view s) {
+        put_u32_be(b, static_cast<uint32_t>(s.size()));
+        b.insert(b.end(), s.begin(), s.end());
+    };
+    auto read_i32_be = [](const uint8_t* p) -> int32_t {
+        return static_cast<int32_t>((static_cast<uint32_t>(p[0]) << 24) |
+                                    (static_cast<uint32_t>(p[1]) << 16) |
+                                    (static_cast<uint32_t>(p[2]) << 8) |
+                                    static_cast<uint32_t>(p[3]));
+    };
+    auto rpc = [&](uint8_t op, const std::vector<uint8_t>& payload,
+                   uint8_t& resp_op, std::vector<uint8_t>& resp_payload) -> bool {
+        std::vector<uint8_t> frame = {0x54, 0x01, op};
+        put_u32_be(frame, static_cast<uint32_t>(payload.size()));
+        frame.insert(frame.end(), payload.begin(), payload.end());
+        std::size_t sent = 0;
+        while (sent < frame.size()) {
+            ssize_t r = ::send(fd, frame.data() + sent, frame.size() - sent, 0);
+            if (r <= 0) return false;
+            sent += static_cast<std::size_t>(r);
+        }
+        std::array<uint8_t, 7> hdr{};
+        std::size_t got = 0;
+        while (got < hdr.size()) {
+            ssize_t r = ::recv(fd, hdr.data() + got, hdr.size() - got, 0);
+            if (r <= 0) return false;
+            got += static_cast<std::size_t>(r);
+        }
+        resp_op = hdr[2];
+        const auto rlen = static_cast<uint32_t>(read_i32_be(hdr.data() + 3));
+        resp_payload.resize(rlen);
+        got = 0;
+        while (got < rlen) {
+            ssize_t r = ::recv(fd, resp_payload.data() + got, rlen - got, 0);
+            if (r <= 0) return false;
+            got += static_cast<std::size_t>(r);
+        }
+        return true;
+    };
+
+    uint8_t rop = 0;
+    std::vector<uint8_t> rp;
+
+    // 1. PING allowed before auth
+    ASSERT_TRUE(rpc(0x01, {}, rop, rp));
+    EXPECT_EQ(rop, 0x81);
+
+    // 2. QUERY rejected before auth with PermissionDenied
+    std::vector<uint8_t> q_pub;
+    put_str(q_pub, "SELECT * FROM public_tbl;");
+    ASSERT_TRUE(rpc(0x02, q_pub, rop, rp));
+    EXPECT_EQ(rop, 0xFF);
+    ASSERT_GE(rp.size(), 4u);
+    EXPECT_EQ(read_i32_be(rp.data()), static_cast<int32_t>(ErrorCode::PermissionDenied));
+
+    // 3. Invalid credentials fail without closing socket
+    std::vector<uint8_t> bad_auth;
+    put_str(bad_auth, "reader");
+    put_str(bad_auth, "wrong");
+    ASSERT_TRUE(rpc(0x05, bad_auth, rop, rp));
+    EXPECT_EQ(rop, 0xFF);
+    EXPECT_EQ(read_i32_be(rp.data()), static_cast<int32_t>(ErrorCode::PermissionDenied));
+
+    // 4. Valid DB viewer auth succeeds
+    std::vector<uint8_t> good_auth;
+    put_str(good_auth, "reader");
+    put_str(good_auth, "pw123");
+    ASSERT_TRUE(rpc(0x05, good_auth, rop, rp));
+    EXPECT_EQ(rop, 0x84); // AUTH_OK
+
+    // 5. SELECT on allowed table succeeds
+    ASSERT_TRUE(rpc(0x02, q_pub, rop, rp));
+    EXPECT_EQ(rop, 0x82); // RESULT_SET
+
+    // 6. SELECT on disallowed table fails
+    std::vector<uint8_t> q_sec;
+    put_str(q_sec, "SELECT * FROM secret_tbl;");
+    ASSERT_TRUE(rpc(0x02, q_sec, rop, rp));
+    EXPECT_EQ(rop, 0xFF);
+    EXPECT_EQ(read_i32_be(rp.data()), static_cast<int32_t>(ErrorCode::PermissionDenied));
+
+    // 7. INSERT as viewer fails
+    std::vector<uint8_t> q_ins;
+    put_str(q_ins, "INSERT INTO public_tbl VALUES (2, 'nope');");
+    ASSERT_TRUE(rpc(0x02, q_ins, rop, rp));
+    EXPECT_EQ(rop, 0xFF);
+    EXPECT_EQ(read_i32_be(rp.data()), static_cast<int32_t>(ErrorCode::PermissionDenied));
+
+    ::close(fd);
+    srv.stop();
+    std::filesystem::remove(path);
+    std::filesystem::remove(std::filesystem::path(path.string() + ".wal"));
+}
+
+TEST(SqlIntegration, Phase10NativeWireServerFailClosedNonLoopbackAndTlsWithoutOpenSSL)
+{
+    EXPECT_TRUE(server::is_loopback_host("127.0.0.1"));
+    EXPECT_TRUE(server::is_loopback_host("::1"));
+    EXPECT_TRUE(server::is_loopback_host("localhost"));
+    EXPECT_FALSE(server::is_loopback_host("0.0.0.0"));
+    EXPECT_FALSE(server::is_loopback_host("192.168.1.10"));
+
+#if !defined(TDB_WITH_OPENSSL)
+    const auto path = temp_db_path("phase10_wire_tls");
+    std::filesystem::remove(path);
+    std::filesystem::remove(std::filesystem::path(path.string() + ".wal"));
+    auto db_res = Database::open(path);
+    ASSERT_TRUE(db_res.has_value()) << db_res.error().message;
+    auto shared_db = std::shared_ptr<Database>(std::move(*db_res));
+
+    server::WireServerConfig cfg{};
+    cfg.host = "127.0.0.1";
+    cfg.port = 0;
+    cfg.require_tls = true;
+    server::WireServer srv(shared_db, cfg);
+    auto sr = srv.start();
+    EXPECT_FALSE(sr.has_value());
+    EXPECT_EQ(sr.error().code, ErrorCode::InvalidArgument);
+
+    std::filesystem::remove(path);
+    std::filesystem::remove(std::filesystem::path(path.string() + ".wal"));
+#endif
+}
+
+TEST(SqlIntegration, Phase10OnlineBackupToSingleFilePlainAndEncrypted)
+{
+    for (const std::string& enc_key : {std::string(""), std::string("backup-secret-256")}) {
+        const std::string label = enc_key.empty() ? "plain" : "enc";
+        const auto src_path = temp_db_path("phase10_bkp_src_" + label);
+        const auto dst_path = temp_db_path("phase10_bkp_dst_" + label);
+        std::filesystem::remove(src_path);
+        std::filesystem::remove(std::filesystem::path(src_path.string() + ".wal"));
+        std::filesystem::remove(dst_path);
+        std::filesystem::remove(std::filesystem::path(dst_path.string() + ".wal"));
+
+        {
+            Config cfg{};
+            cfg.encryption_key = enc_key;
+            auto db_res = Database::open(src_path, cfg);
+            ASSERT_TRUE(db_res.has_value()) << label << ": " << db_res.error().message;
+            Database& db = **db_res;
+
+            ASSERT_TRUE(db.execute("CREATE TABLE accounts (id INT PRIMARY KEY, bal INT);")
+                            .has_value());
+            ASSERT_TRUE(db.execute("INSERT INTO accounts VALUES (1, 100), (2, 250);").has_value());
+
+            // Non-admin roles must be rejected
+            auto sess = db.create_session();
+            AuthPrincipal editor;
+            editor.username = "ed";
+            editor.role = UserRole::Editor;
+            sess->set_principal(editor);
+            auto denied = sess->execute("BACKUP TO '" + dst_path.string() + "';");
+            ASSERT_FALSE(denied.has_value()) << label;
+            EXPECT_EQ(denied.error().code, ErrorCode::PermissionDenied) << label;
+
+            // Admin BACKUP TO succeeds while source DB remains open
+            auto ok = db.execute("BACKUP TO '" + dst_path.string() + "';");
+            ASSERT_TRUE(ok.has_value()) << label << ": " << ok.error().message;
+
+            // Subsequent mutation to source does not affect snapshot backup
+            ASSERT_TRUE(db.execute("INSERT INTO accounts VALUES (3, 999);").has_value());
+        }
+
+        EXPECT_FALSE(std::filesystem::exists(std::filesystem::path(dst_path.string() + ".wal")));
+        {
+            Config rcfg{};
+            rcfg.encryption_key = enc_key;
+            auto bkp = Database::open(dst_path, rcfg);
+            ASSERT_TRUE(bkp.has_value()) << label << ": " << bkp.error().message;
+            auto q = (*bkp)->execute("SELECT id, bal FROM accounts ORDER BY id ASC;");
+            ASSERT_TRUE(q.has_value()) << label << ": " << q.error().message;
+            ASSERT_EQ(q->rows.size(), 2u) << label;
+            EXPECT_EQ(std::get<int64_t>(q->rows[0][1]), 100);
+            EXPECT_EQ(std::get<int64_t>(q->rows[1][1]), 250);
+        }
+
+        std::filesystem::remove(src_path);
+        std::filesystem::remove(std::filesystem::path(src_path.string() + ".wal"));
+        std::filesystem::remove(dst_path);
+        std::filesystem::remove(std::filesystem::path(dst_path.string() + ".wal"));
+    }
+}

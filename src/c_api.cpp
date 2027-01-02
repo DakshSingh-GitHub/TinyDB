@@ -1392,4 +1392,89 @@ int32_t tdb_session_list_users_json(tdb_session_t* session,
     }
 }
 
+int32_t tdb_session_set_scoped_principal(tdb_session_t* session,
+                                         const char* username,
+                                         const char* role,
+                                         const char* allowed_tables_csv,
+                                         char** out_err)
+{
+    try {
+        if (out_err != nullptr) {
+            *out_err = nullptr;
+        }
+        if (session == nullptr || session->session == nullptr) {
+            write_out_err(out_err, "session must not be NULL");
+            return encode_status_error(tdb::ErrorCode::InvalidArgument);
+        }
+        if (username == nullptr || username[0] == '\0') {
+            write_out_err(out_err, "username must not be NULL or empty");
+            return encode_status_error(tdb::ErrorCode::InvalidArgument);
+        }
+        if (role == nullptr || role[0] == '\0') {
+            write_out_err(out_err, "role must not be NULL or empty");
+            return encode_status_error(tdb::ErrorCode::InvalidArgument);
+        }
+        const auto parsed_role = tdb::auth::parse_user_role(role);
+        if (!parsed_role.has_value() ||
+            (*parsed_role != tdb::UserRole::Admin && *parsed_role != tdb::UserRole::Editor &&
+             *parsed_role != tdb::UserRole::Viewer)) {
+            write_out_err(out_err, "role must be 'admin', 'editor', or 'viewer'");
+            return encode_status_error(tdb::ErrorCode::InvalidArgument);
+        }
+
+        tdb::AuthPrincipal principal;
+        principal.username = username;
+        principal.role = *parsed_role;
+        principal.is_parent = false;
+        if (allowed_tables_csv != nullptr && allowed_tables_csv[0] != '\0') {
+            for (auto& tbl : tdb::auth::parse_allowed_tables(allowed_tables_csv)) {
+                principal.allowed_tables.insert(tdb::auth::to_lower_ascii(tbl));
+            }
+        }
+        session->session->set_principal(std::move(principal));
+        return 0;
+    } catch (const std::bad_alloc&) {
+        write_out_err(out_err, "Out of memory setting scoped principal");
+        return encode_status_error(tdb::ErrorCode::OutOfMemory);
+    } catch (const std::exception& e) {
+        write_out_err(out_err, e.what());
+        return encode_status_error(tdb::ErrorCode::IOError);
+    } catch (...) {
+        write_out_err(out_err, "Unknown native exception in tdb_session_set_scoped_principal");
+        return encode_status_error(tdb::ErrorCode::IOError);
+    }
+}
+
+int32_t tdb_backup_to(tdb_handle_t* handle, const char* dest_path, char** out_err)
+{
+    try {
+        if (out_err != nullptr) {
+            *out_err = nullptr;
+        }
+        if (handle == nullptr || handle->db == nullptr) {
+            write_out_err(out_err, "handle must not be NULL");
+            return encode_status_error(tdb::ErrorCode::InvalidArgument);
+        }
+        if (dest_path == nullptr || dest_path[0] == '\0') {
+            write_out_err(out_err, "dest_path must not be NULL or empty");
+            return encode_status_error(tdb::ErrorCode::InvalidArgument);
+        }
+        auto res = handle->db->backup_to(dest_path);
+        if (!res) {
+            write_out_err(out_err, res.error().message);
+            return encode_status_error(res.error().code);
+        }
+        return 0;
+    } catch (const std::bad_alloc&) {
+        write_out_err(out_err, "Out of memory during backup");
+        return encode_status_error(tdb::ErrorCode::OutOfMemory);
+    } catch (const std::exception& e) {
+        write_out_err(out_err, e.what());
+        return encode_status_error(tdb::ErrorCode::IOError);
+    } catch (...) {
+        write_out_err(out_err, "Unknown native exception in tdb_backup_to");
+        return encode_status_error(tdb::ErrorCode::IOError);
+    }
+}
+
 } // extern "C"

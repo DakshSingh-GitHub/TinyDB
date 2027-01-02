@@ -5,6 +5,11 @@
 #include <chrono>
 #include <memory>
 
+#if !defined(_WIN32)
+#include <fcntl.h>
+#include <unistd.h>
+#endif
+
 #include "tdb/common/crypto.hpp"
 #include "tdb/query/parser.hpp"
 
@@ -681,6 +686,7 @@ Result<QueryResult> Database::execute_statement_on_session(Session& session,
         is_ddl_stmt ||
         std::holds_alternative<query::VacuumStmt>(stmt) ||
         std::holds_alternative<query::AnalyzeStmt>(stmt) ||
+        std::holds_alternative<query::BackupStmt>(stmt) ||
         std::holds_alternative<query::RollbackPreparedStmt>(stmt);
     const bool is_catalog_tcl =
         session.active_txn_ != nullptr && session.active_txn_->touched_catalog &&
@@ -694,6 +700,20 @@ Result<QueryResult> Database::execute_statement_on_session(Session& session,
         exclusive_lk.lock();
     } else {
         shared_lk.lock();
+    }
+
+    if (const auto* backup_stmt = std::get_if<query::BackupStmt>(&stmt)) {
+        if (session.active_txn_ != nullptr) {
+            return make_error(ErrorCode::InvalidArgument,
+                              "BACKUP TO cannot run inside a transaction");
+        }
+        exclusive_lk.unlock();
+        if (auto br = backup_to(backup_stmt->dest_path); !br) {
+            return std::unexpected(br.error());
+        }
+        QueryResult r{};
+        r.message = "Backup written to " + backup_stmt->dest_path;
+        return r;
     }
 
     if (const auto* begin_stmt = std::get_if<query::BeginStmt>(&stmt)) {
@@ -1095,6 +1115,64 @@ Result<void> Database::checkpoint()
 {
     std::unique_lock<std::shared_mutex> lock(schema_latch_);
     return txn_manager_->checkpoint();
+}
+
+Result<void> Database::backup_to(const std::filesystem::path& dest_path)
+{
+    if (dest_path.empty()) {
+        return make_error(ErrorCode::InvalidArgument, "Backup destination path cannot be empty");
+    }
+    std::error_code ec;
+    const auto src_canon = std::filesystem::weakly_canonical(db_path_, ec);
+    const auto dst_canon = std::filesystem::weakly_canonical(dest_path, ec);
+    if (!src_canon.empty() && !dst_canon.empty() && src_canon == dst_canon) {
+        return make_error(ErrorCode::InvalidArgument,
+                          "Backup destination cannot be the active database file");
+    }
+
+    std::unique_lock<std::shared_mutex> lock(schema_latch_);
+    if (auto ck = txn_manager_->checkpoint(); !ck) {
+        return std::unexpected(ck.error());
+    }
+    if (auto fl = buffer_pool_->flush_all(); !fl) {
+        return std::unexpected(fl.error());
+    }
+    if (auto wf = wal_manager_->flush_all(); !wf) {
+        return std::unexpected(wf.error());
+    }
+
+    if (dest_path.has_parent_path()) {
+        std::filesystem::create_directories(dest_path.parent_path(), ec);
+    }
+
+    const std::filesystem::path tmp_path = dest_path.string() + ".tmp";
+    std::filesystem::remove(tmp_path, ec);
+    ec.clear();
+    std::filesystem::copy_file(db_path_, tmp_path,
+                               std::filesystem::copy_options::overwrite_existing, ec);
+    if (ec) {
+        std::filesystem::remove(tmp_path, ec);
+        return make_error(ErrorCode::IOError, "Failed to copy database file for backup: " + ec.message());
+    }
+
+#if !defined(_WIN32)
+    if (const int fd = ::open(tmp_path.c_str(), O_RDONLY); fd >= 0) {
+        (void)::fsync(fd);
+        ::close(fd);
+    }
+#endif
+
+    ec.clear();
+    std::filesystem::rename(tmp_path, dest_path, ec);
+    if (ec) {
+        std::error_code rm_ec;
+        std::filesystem::remove(tmp_path, rm_ec);
+        return make_error(ErrorCode::IOError, "Failed to finalize backup file: " + ec.message());
+    }
+
+    std::error_code wal_ec;
+    std::filesystem::remove(std::filesystem::path(dest_path.string() + ".wal"), wal_ec);
+    return {};
 }
 
 DatabaseStats Database::stats() const

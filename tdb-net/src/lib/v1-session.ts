@@ -17,6 +17,7 @@ import {
   buildFetchBatchFrame,
   buildOpenDbFrame,
   buildPingFrame,
+  buildSessionSetScopeFrame,
   decodeBatchDataFrame,
   decodeResponseFrame,
   OpCode,
@@ -49,6 +50,17 @@ export async function allocateV1Session(
     }
     if (openResp.response.type !== "DB_OPENED") {
       throw new Error(`Unexpected OPEN_DB response: ${openResp.response.type}`);
+    }
+    const allowedTablesCsv = (pat.allowedTables ?? []).join(",");
+    const scopeResp = await sendFrameOnSocket(
+      socket,
+      buildSessionSetScopeFrame(`pat:${pat.id}`, pat.role, allowedTablesCsv)
+    );
+    if (scopeResp.response.type === "ERROR") {
+      throw new Error(scopeResp.response.message);
+    }
+    if (scopeResp.response.type !== "SCOPE_SET") {
+      throw new Error(`Unexpected SESSION_SET_SCOPE response: ${scopeResp.response.type}`);
     }
     const session = registerSession({
       socket,
@@ -83,6 +95,7 @@ export async function getOrOpenV1Session(
       existing.host === target.host &&
       existing.port === target.port &&
       existing.uid === pat.uid &&
+      existing.user === `pat:${pat.id}` &&
       existing.activeDb === localPath
     ) {
       return { session: existing, fileName, reused: true };

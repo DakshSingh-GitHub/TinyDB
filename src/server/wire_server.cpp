@@ -24,6 +24,11 @@
 #include <unistd.h>
 #endif
 
+#if defined(TDB_WITH_OPENSSL)
+#include <openssl/err.h>
+#include <openssl/ssl.h>
+#endif
+
 #include "tdb/common/auth.hpp"
 #include "tdb/common/types.hpp"
 
@@ -41,7 +46,11 @@ inline constexpr uint8_t kOpPing = 0x01;
 inline constexpr uint8_t kOpQuery = 0x02;
 inline constexpr uint8_t kOpCheckpoint = 0x03;
 inline constexpr uint8_t kOpClose = 0x04;
+inline constexpr uint8_t kOpAuth = 0x05;
 inline constexpr uint8_t kOpSchemaInfo = 0x09;
+inline constexpr uint8_t kOpDbUserUpsert = 0x0A;
+inline constexpr uint8_t kOpDbUserSwitch = 0x0B;
+inline constexpr uint8_t kOpDbUserList = 0x0C;
 inline constexpr uint8_t kOpPrepareStmt = 0x0E;
 inline constexpr uint8_t kOpExecPrepared = 0x0F;
 inline constexpr uint8_t kOpCloseStmt = 0x10;
@@ -53,13 +62,43 @@ inline constexpr uint8_t kOpCloseCursor = 0x13;
 inline constexpr uint8_t kRespPong = 0x81;
 inline constexpr uint8_t kRespResultSet = 0x82;
 inline constexpr uint8_t kRespUpdateOk = 0x83;
+inline constexpr uint8_t kRespAuthOk = 0x84;
 inline constexpr uint8_t kRespSchemaInfo = 0x87;
+inline constexpr uint8_t kRespDbUsersResponse = 0x88;
 inline constexpr uint8_t kRespStmtPrepared = 0x89;
 inline constexpr uint8_t kRespStmtClosed = 0x8A;
 inline constexpr uint8_t kRespStreamOpened = 0x8B;
 inline constexpr uint8_t kRespBatchData = 0x8C;
 inline constexpr uint8_t kRespCursorClosed = 0x8D;
 inline constexpr uint8_t kRespError = 0xFF;
+
+void append_json_string(std::string& out, std::string_view sv)
+{
+    out.push_back('"');
+    for (char c : sv) {
+        const auto ch = static_cast<unsigned char>(c);
+        switch (ch) {
+        case '"': out += "\\\""; break;
+        case '\\': out += "\\\\"; break;
+        case '\b': out += "\\b"; break;
+        case '\f': out += "\\f"; break;
+        case '\n': out += "\\n"; break;
+        case '\r': out += "\\r"; break;
+        case '\t': out += "\\t"; break;
+        default:
+            if (ch < 0x20u) {
+                static constexpr char kHex[] = "0123456789abcdef";
+                out += "\\u00";
+                out.push_back(kHex[(ch >> 4) & 0x0fu]);
+                out.push_back(kHex[ch & 0x0fu]);
+            } else {
+                out.push_back(static_cast<char>(ch));
+            }
+            break;
+        }
+    }
+    out.push_back('"');
+}
 
 void close_socket(int fd) noexcept
 {
@@ -83,7 +122,7 @@ void shutdown_socket(int fd) noexcept
     }
 }
 
-bool read_exact(int fd, uint8_t* dst, std::size_t n)
+bool read_exact_raw(int fd, uint8_t* dst, std::size_t n)
 {
     std::size_t got = 0;
     while (got < n) {
@@ -109,7 +148,7 @@ bool read_exact(int fd, uint8_t* dst, std::size_t n)
     return true;
 }
 
-bool write_exact(int fd, const uint8_t* src, std::size_t n)
+bool write_exact_raw(int fd, const uint8_t* src, std::size_t n)
 {
     std::size_t sent = 0;
     while (sent < n) {
@@ -138,6 +177,64 @@ bool write_exact(int fd, const uint8_t* src, std::size_t n)
     }
     return true;
 }
+
+struct ClientTransport {
+    int fd{-1};
+#if defined(TDB_WITH_OPENSSL)
+    SSL* ssl{nullptr};
+#endif
+
+    [[nodiscard]] bool read_exact(uint8_t* dst, std::size_t n) const
+    {
+#if defined(TDB_WITH_OPENSSL)
+        if (ssl != nullptr) {
+            std::size_t got = 0;
+            while (got < n) {
+                const int chunk = static_cast<int>(
+                    std::min<std::size_t>(n - got, static_cast<std::size_t>(std::numeric_limits<int>::max())));
+                const int r = ::SSL_read(ssl, dst + got, chunk);
+                if (r <= 0) {
+                    return false;
+                }
+                got += static_cast<std::size_t>(r);
+            }
+            return true;
+        }
+#endif
+        return read_exact_raw(fd, dst, n);
+    }
+
+    [[nodiscard]] bool write_exact(const uint8_t* src, std::size_t n) const
+    {
+#if defined(TDB_WITH_OPENSSL)
+        if (ssl != nullptr) {
+            std::size_t sent = 0;
+            while (sent < n) {
+                const int chunk = static_cast<int>(
+                    std::min<std::size_t>(n - sent, static_cast<std::size_t>(std::numeric_limits<int>::max())));
+                const int r = ::SSL_write(ssl, src + sent, chunk);
+                if (r <= 0) {
+                    return false;
+                }
+                sent += static_cast<std::size_t>(r);
+            }
+            return true;
+        }
+#endif
+        return write_exact_raw(fd, src, n);
+    }
+
+    void close_tls() noexcept
+    {
+#if defined(TDB_WITH_OPENSSL)
+        if (ssl != nullptr) {
+            (void)::SSL_shutdown(ssl);
+            ::SSL_free(ssl);
+            ssl = nullptr;
+        }
+#endif
+    }
+};
 
 struct BeWriter {
     std::vector<uint8_t> buf;
@@ -385,7 +482,7 @@ std::size_t estimate_row_wire_bytes(const Tuple& row) noexcept
     return total;
 }
 
-bool send_frame(int fd, uint8_t opcode, const std::vector<uint8_t>& payload)
+bool send_frame(const ClientTransport& tx, uint8_t opcode, const std::vector<uint8_t>& payload)
 {
     if (payload.size() > kMaxPayloadLen) {
         return false;
@@ -400,27 +497,27 @@ bool send_frame(int fd, uint8_t opcode, const std::vector<uint8_t>& payload)
         static_cast<uint8_t>((len >> 8) & 0xffu),
         static_cast<uint8_t>(len & 0xffu),
     };
-    if (!write_exact(fd, hdr.data(), hdr.size())) {
+    if (!tx.write_exact(hdr.data(), hdr.size())) {
         return false;
     }
     if (!payload.empty()) {
-        return write_exact(fd, payload.data(), payload.size());
+        return tx.write_exact(payload.data(), payload.size());
     }
     return true;
 }
 
-bool send_error(int fd, ErrorCode code, std::string_view message)
+bool send_error(const ClientTransport& tx, ErrorCode code, std::string_view message)
 {
     BeWriter w;
     w.i32(static_cast<int32_t>(code));
     w.str(message);
-    return send_frame(fd, kRespError, w.buf);
+    return send_frame(tx, kRespError, w.buf);
 }
 
-bool send_query_result(int fd, const Result<QueryResult>& res)
+bool send_query_result(const ClientTransport& tx, const Result<QueryResult>& res)
 {
     if (!res) {
-        return send_error(fd, res.error().code, res.error().message);
+        return send_error(tx, res.error().code, res.error().message);
     }
     const auto& qr = *res;
     if (!qr.columns.empty()) {
@@ -437,13 +534,13 @@ bool send_query_result(int fd, const Result<QueryResult>& res)
                 w.value(cell);
             }
         }
-        return send_frame(fd, kRespResultSet, w.buf);
+        return send_frame(tx, kRespResultSet, w.buf);
     }
     BeWriter w;
     w.i64(static_cast<int64_t>(qr.affected_rows));
     w.f64(qr.elapsed_ms);
     w.str(qr.message);
-    return send_frame(fd, kRespUpdateOk, w.buf);
+    return send_frame(tx, kRespUpdateOk, w.buf);
 }
 
 void apply_socket_options(int fd, uint32_t timeout_ms)
@@ -469,6 +566,11 @@ struct PendingCursor {
 
 } // namespace
 
+bool is_loopback_host(std::string_view host) noexcept
+{
+    return host == "127.0.0.1" || host == "::1" || host == "localhost";
+}
+
 WireServer::WireServer(std::shared_ptr<Database> db, WireServerConfig config)
     : db_(std::move(db)), config_(std::move(config))
 {}
@@ -485,6 +587,38 @@ Result<void> WireServer::start()
     }
     if (db_ == nullptr) {
         return make_error(ErrorCode::InvalidArgument, "Database must not be null");
+    }
+
+    effective_require_auth_ =
+        config_.require_auth ||
+        (!is_loopback_host(config_.host) && !config_.allow_insecure_no_auth);
+
+    const bool wants_tls = config_.require_tls || !config_.tls_cert_path.empty() ||
+                           !config_.tls_key_path.empty();
+    if (wants_tls) {
+#if !defined(TDB_WITH_OPENSSL)
+        return make_error(
+            ErrorCode::InvalidArgument,
+            "TLS requested but tdb was built without -DTDB_ENABLE_TLS=ON");
+#else
+        if (config_.tls_cert_path.empty() || config_.tls_key_path.empty()) {
+            return make_error(ErrorCode::InvalidArgument,
+                              "Both --tls-cert and --tls-key are required for TLS");
+        }
+        SSL_CTX* ctx = ::SSL_CTX_new(::TLS_server_method());
+        if (ctx == nullptr) {
+            return make_error(ErrorCode::IOError, "Failed to allocate OpenSSL SSL_CTX");
+        }
+        if (::SSL_CTX_set_min_proto_version(ctx, TLS1_3_VERSION) != 1 ||
+            ::SSL_CTX_use_certificate_chain_file(ctx, config_.tls_cert_path.c_str()) != 1 ||
+            ::SSL_CTX_use_PrivateKey_file(ctx, config_.tls_key_path.c_str(), SSL_FILETYPE_PEM) != 1 ||
+            ::SSL_CTX_check_private_key(ctx) != 1) {
+            ::SSL_CTX_free(ctx);
+            return make_error(ErrorCode::InvalidArgument,
+                              "Failed to configure TLS 1.3 certificate or private key");
+        }
+        ssl_ctx_ = ctx;
+#endif
     }
 
     struct addrinfo hints {};
@@ -564,6 +698,12 @@ void WireServer::stop()
     for (int i = 0; i < 200 && active_connections_.load() > 0; ++i) {
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
+#if defined(TDB_WITH_OPENSSL)
+    if (ssl_ctx_ != nullptr) {
+        ::SSL_CTX_free(static_cast<SSL_CTX*>(ssl_ctx_));
+        ssl_ctx_ = nullptr;
+    }
+#endif
 }
 
 void WireServer::accept_loop()
@@ -584,7 +724,8 @@ void WireServer::accept_loop()
         }
 
         if (active_connections_.load() >= config_.max_connections) {
-            (void)send_error(cfd, ErrorCode::InvalidArgument, "Maximum connections exceeded");
+            ClientTransport reject_tx{cfd};
+            (void)send_error(reject_tx, ErrorCode::InvalidArgument, "Maximum connections exceeded");
             close_socket(cfd);
             continue;
         }
@@ -609,16 +750,36 @@ void WireServer::accept_loop()
 void WireServer::handle_client(int client_fd)
 {
     apply_socket_options(client_fd, config_.socket_timeout_ms);
+    ClientTransport tx{client_fd};
+#if defined(TDB_WITH_OPENSSL)
+    if (ssl_ctx_ != nullptr) {
+        tx.ssl = ::SSL_new(static_cast<SSL_CTX*>(ssl_ctx_));
+        if (tx.ssl == nullptr) {
+            return;
+        }
+        ::SSL_set_fd(tx.ssl, client_fd);
+        if (::SSL_accept(tx.ssl) != 1) {
+            tx.close_tls();
+            return;
+        }
+    }
+    struct TlsGuard {
+        ClientTransport& t;
+        ~TlsGuard() { t.close_tls(); }
+    } tls_guard{tx};
+#endif
+
     auto session = db_->create_session();
     std::unordered_map<uint64_t, PendingCursor> cursors;
+    bool authenticated = !effective_require_auth_;
 
     std::array<uint8_t, kHeaderSize> hdr{};
     while (running_.load()) {
-        if (!read_exact(client_fd, hdr.data(), hdr.size())) {
+        if (!tx.read_exact(hdr.data(), hdr.size())) {
             break;
         }
         if (hdr[0] != kWireMagic || hdr[1] != kWireVersion) {
-            (void)send_error(client_fd, ErrorCode::InvalidArgument,
+            (void)send_error(tx, ErrorCode::InvalidArgument,
                              "Invalid wire protocol magic or version");
             break;
         }
@@ -628,31 +789,181 @@ void WireServer::handle_client(int client_fd)
                                      (static_cast<uint32_t>(hdr[5]) << 8) |
                                      static_cast<uint32_t>(hdr[6]);
         if (payload_len > kMaxPayloadLen) {
-            (void)send_error(client_fd, ErrorCode::InvalidArgument,
+            (void)send_error(tx, ErrorCode::InvalidArgument,
                              "Payload exceeds 16 MiB maximum");
             break;
         }
 
         std::vector<uint8_t> payload(payload_len);
-        if (payload_len > 0 && !read_exact(client_fd, payload.data(), payload.size())) {
+        if (payload_len > 0 && !tx.read_exact(payload.data(), payload.size())) {
             break;
+        }
+
+        const bool is_public_op =
+            (opcode == kOpPing || opcode == kOpAuth || opcode == kOpClose);
+        if (!authenticated && !is_public_op) {
+            if (!send_error(tx, ErrorCode::PermissionDenied, "Authentication required")) {
+                return;
+            }
+            continue;
         }
 
         BeReader r{payload.data(), payload.size(), 0};
         switch (opcode) {
         case kOpPing:
-            if (!send_frame(client_fd, kRespPong, {})) {
+            if (!send_frame(tx, kRespPong, {})) {
                 return;
             }
             break;
 
+        case kOpAuth: {
+            std::string username;
+            std::string password;
+            if (!r.str(username) || !r.str(password) || r.rem() != 0) {
+                if (!send_error(tx, ErrorCode::InvalidArgument, "Malformed AUTH frame")) return;
+                break;
+            }
+            // 1. Check parent/device superuser credentials first.
+            if (auto p_res = auth::authenticate_parent_user(username, password);
+                p_res && p_res->has_value()) {
+                session->set_principal(**p_res);
+                authenticated = true;
+                BeWriter w;
+                w.str(auth::role_to_string((*p_res)->role));
+                if (!send_frame(tx, kRespAuthOk, w.buf)) return;
+                break;
+            }
+            // 2. Fallback to per-database __tinydb_users credentials.
+            if (auto db_auth = session->authenticate(username, password); db_auth) {
+                authenticated = true;
+                BeWriter w;
+                w.str(auth::role_to_string(session->principal_copy().role));
+                if (!send_frame(tx, kRespAuthOk, w.buf)) return;
+                break;
+            }
+            if (!send_error(tx, ErrorCode::PermissionDenied, "Invalid credentials")) return;
+            break;
+        }
+
+        case kOpDbUserUpsert: {
+            std::string username;
+            std::string password;
+            std::string role_str;
+            std::string allowed_csv;
+            if (!r.str(username) || !r.str(password) || !r.str(role_str) ||
+                !r.str(allowed_csv) || r.rem() != 0) {
+                if (!send_error(tx, ErrorCode::InvalidArgument, "Malformed DB_USER_UPSERT frame"))
+                    return;
+                break;
+            }
+            auto parsed_role = auth::parse_user_role(role_str);
+            if (!parsed_role) {
+                if (!send_error(tx, ErrorCode::InvalidArgument, "Invalid role: " + role_str))
+                    return;
+                break;
+            }
+            auto allowed_tables = auth::parse_allowed_tables(allowed_csv);
+            auto up = db_->upsert_user(*session, username, password, *parsed_role,
+                                       std::move(allowed_tables));
+            if (!up) {
+                if (!send_error(tx, up.error().code, up.error().message)) return;
+                break;
+            }
+            BeWriter w;
+            w.i64(1);
+            w.f64(0.0);
+            w.str("Saved database user '" + username + "' (" + role_str + ")");
+            if (!send_frame(tx, kRespUpdateOk, w.buf)) return;
+            break;
+        }
+
+        case kOpDbUserSwitch: {
+            std::string username;
+            std::string password;
+            uint8_t reset_to_parent = 0;
+            std::string parent_role;
+            if (!r.str(username) || !r.str(password) || !r.u8(reset_to_parent) ||
+                !r.str(parent_role) || r.rem() != 0) {
+                if (!send_error(tx, ErrorCode::InvalidArgument, "Malformed DB_USER_SWITCH frame"))
+                    return;
+                break;
+            }
+            if (reset_to_parent != 0u) {
+                if (effective_require_auth_) {
+                    if (!send_error(tx, ErrorCode::PermissionDenied,
+                                    "Parent re-authentication required via AUTH"))
+                        return;
+                    break;
+                }
+                const auto parsed_role =
+                    parent_role.empty() ? std::optional<UserRole>{UserRole::ParentSuperuser}
+                                        : auth::parse_user_role(parent_role);
+                if (!parsed_role) {
+                    if (!send_error(tx, ErrorCode::InvalidArgument, "Invalid parent role"))
+                        return;
+                    break;
+                }
+                AuthPrincipal p;
+                p.username = username;
+                p.role = *parsed_role;
+                p.is_parent = true;
+                session->set_principal(std::move(p));
+                BeWriter w;
+                w.str(auth::role_to_string(*parsed_role));
+                if (!send_frame(tx, kRespAuthOk, w.buf)) return;
+                break;
+            }
+            auto sw = session->authenticate(username, password);
+            if (!sw) {
+                if (!send_error(tx, sw.error().code, sw.error().message)) return;
+                break;
+            }
+            BeWriter w;
+            w.str(auth::role_to_string(session->principal_copy().role));
+            if (!send_frame(tx, kRespAuthOk, w.buf)) return;
+            break;
+        }
+
+        case kOpDbUserList: {
+            if (r.rem() != 0) {
+                if (!send_error(tx, ErrorCode::InvalidArgument, "Malformed DB_USER_LIST frame"))
+                    return;
+                break;
+            }
+            auto users = db_->list_users(*session);
+            if (!users) {
+                if (!send_error(tx, users.error().code, users.error().message)) return;
+                break;
+            }
+            std::string json = "[";
+            for (std::size_t i = 0; i < users->size(); ++i) {
+                if (i > 0) json.push_back(',');
+                const auto& u = (*users)[i];
+                json += "{\"username\":";
+                append_json_string(json, u.username);
+                json += ",\"role\":";
+                append_json_string(json, auth::role_to_string(u.role));
+                json += ",\"allowedTables\":[";
+                for (std::size_t j = 0; j < u.allowed_tables.size(); ++j) {
+                    if (j > 0) json.push_back(',');
+                    append_json_string(json, u.allowed_tables[j]);
+                }
+                json += "]}";
+            }
+            json += "]";
+            BeWriter w;
+            w.str(json);
+            if (!send_frame(tx, kRespDbUsersResponse, w.buf)) return;
+            break;
+        }
+
         case kOpQuery: {
             std::string sql;
             if (!r.str(sql) || r.rem() != 0) {
-                (void)send_error(client_fd, ErrorCode::InvalidArgument, "Malformed QUERY frame");
+                (void)send_error(tx, ErrorCode::InvalidArgument, "Malformed QUERY frame");
                 break;
             }
-            if (!send_query_result(client_fd, session->execute(sql))) {
+            if (!send_query_result(tx, session->execute(sql))) {
                 return;
             }
             break;
@@ -661,13 +972,13 @@ void WireServer::handle_client(int client_fd)
         case kOpCheckpoint: {
             auto ck = session->checkpoint();
             if (!ck) {
-                if (!send_error(client_fd, ck.error().code, ck.error().message)) return;
+                if (!send_error(tx, ck.error().code, ck.error().message)) return;
             } else {
                 BeWriter w;
                 w.i64(0);
                 w.f64(0.0);
                 w.str("Checkpoint completed");
-                if (!send_frame(client_fd, kRespUpdateOk, w.buf)) return;
+                if (!send_frame(tx, kRespUpdateOk, w.buf)) return;
             }
             break;
         }
@@ -677,7 +988,7 @@ void WireServer::handle_client(int client_fd)
             w.i64(0);
             w.f64(0.0);
             w.str("Session closed");
-            (void)send_frame(client_fd, kRespUpdateOk, w.buf);
+            (void)send_frame(tx, kRespUpdateOk, w.buf);
             return;
         }
 
@@ -728,24 +1039,24 @@ void WireServer::handle_client(int client_fd)
                 }
             }
             w.i32(0); // views
-            if (!send_frame(client_fd, kRespSchemaInfo, w.buf)) return;
+            if (!send_frame(tx, kRespSchemaInfo, w.buf)) return;
             break;
         }
 
         case kOpPrepareStmt: {
             std::string sql;
             if (!r.str(sql) || r.rem() != 0) {
-                (void)send_error(client_fd, ErrorCode::InvalidArgument, "Malformed PREPARE_STMT frame");
+                (void)send_error(tx, ErrorCode::InvalidArgument, "Malformed PREPARE_STMT frame");
                 break;
             }
             auto prep = session->prepare(sql);
             if (!prep) {
-                if (!send_error(client_fd, prep.error().code, prep.error().message)) return;
+                if (!send_error(tx, prep.error().code, prep.error().message)) return;
             } else {
                 BeWriter w;
                 w.i64(static_cast<int64_t>(prep->id));
                 w.i32(static_cast<int32_t>(prep->param_count));
-                if (!send_frame(client_fd, kRespStmtPrepared, w.buf)) return;
+                if (!send_frame(tx, kRespStmtPrepared, w.buf)) return;
             }
             break;
         }
@@ -754,7 +1065,7 @@ void WireServer::handle_client(int client_fd)
             int64_t stmt_id = 0;
             int32_t num_params = 0;
             if (!r.i64(stmt_id) || !r.i32(num_params) || num_params < 0) {
-                (void)send_error(client_fd, ErrorCode::InvalidArgument, "Malformed EXEC_PREPARED frame");
+                (void)send_error(tx, ErrorCode::InvalidArgument, "Malformed EXEC_PREPARED frame");
                 break;
             }
             std::vector<Value> params;
@@ -769,11 +1080,11 @@ void WireServer::handle_client(int client_fd)
                 params.push_back(std::move(v));
             }
             if (!ok || r.rem() != 0) {
-                (void)send_error(client_fd, ErrorCode::InvalidArgument, "Malformed EXEC_PREPARED params");
+                (void)send_error(tx, ErrorCode::InvalidArgument, "Malformed EXEC_PREPARED params");
                 break;
             }
             if (!send_query_result(
-                    client_fd, session->execute_prepared(static_cast<uint64_t>(stmt_id), params))) {
+                    tx, session->execute_prepared(static_cast<uint64_t>(stmt_id), params))) {
                 return;
             }
             break;
@@ -782,14 +1093,14 @@ void WireServer::handle_client(int client_fd)
         case kOpCloseStmt: {
             int64_t stmt_id = 0;
             if (!r.i64(stmt_id) || r.rem() != 0) {
-                (void)send_error(client_fd, ErrorCode::InvalidArgument, "Malformed CLOSE_STMT frame");
+                (void)send_error(tx, ErrorCode::InvalidArgument, "Malformed CLOSE_STMT frame");
                 break;
             }
             auto cr = session->close_prepared(static_cast<uint64_t>(stmt_id));
             if (!cr) {
-                if (!send_error(client_fd, cr.error().code, cr.error().message)) return;
+                if (!send_error(tx, cr.error().code, cr.error().message)) return;
             } else {
-                if (!send_frame(client_fd, kRespStmtClosed, {})) return;
+                if (!send_frame(tx, kRespStmtClosed, {})) return;
             }
             break;
         }
@@ -798,13 +1109,13 @@ void WireServer::handle_client(int client_fd)
             std::string sql;
             int32_t raw_batch = 0;
             if (!r.str(sql) || !r.i32(raw_batch) || r.rem() != 0) {
-                (void)send_error(client_fd, ErrorCode::InvalidArgument, "Malformed QUERY_STREAM frame");
+                (void)send_error(tx, ErrorCode::InvalidArgument, "Malformed QUERY_STREAM frame");
                 break;
             }
             const uint32_t batch_size = (raw_batch <= 0) ? 1000u : static_cast<uint32_t>(raw_batch);
             auto opened = session->open_cursor(sql, batch_size);
             if (!opened) {
-                if (!send_error(client_fd, opened.error().code, opened.error().message)) return;
+                if (!send_error(tx, opened.error().code, opened.error().message)) return;
                 break;
             }
 
@@ -846,7 +1157,7 @@ void WireServer::handle_client(int client_fd)
                     w.value(cell);
                 }
             }
-            if (!send_frame(client_fd, kRespStreamOpened, w.buf)) return;
+            if (!send_frame(tx, kRespStreamOpened, w.buf)) return;
             break;
         }
 
@@ -854,7 +1165,7 @@ void WireServer::handle_client(int client_fd)
             int64_t cid_raw = 0;
             int32_t raw_batch = 0;
             if (!r.i64(cid_raw) || !r.i32(raw_batch) || r.rem() != 0) {
-                (void)send_error(client_fd, ErrorCode::InvalidArgument, "Malformed FETCH_BATCH frame");
+                (void)send_error(tx, ErrorCode::InvalidArgument, "Malformed FETCH_BATCH frame");
                 break;
             }
             const auto cid = static_cast<uint64_t>(cid_raw);
@@ -864,7 +1175,7 @@ void WireServer::handle_client(int client_fd)
                 BeWriter w;
                 w.u8(0u);
                 w.i32(0);
-                if (!send_frame(client_fd, kRespBatchData, w.buf)) return;
+                if (!send_frame(tx, kRespBatchData, w.buf)) return;
                 break;
             }
 
@@ -893,7 +1204,7 @@ void WireServer::handle_client(int client_fd)
                 auto fetched = session->fetch_cursor(cid, need);
                 if (!fetched) {
                     cursors.erase(it);
-                    if (!send_error(client_fd, fetched.error().code, fetched.error().message)) return;
+                    if (!send_error(tx, fetched.error().code, fetched.error().message)) return;
                     goto next_frame;
                 }
                 pc.backend_has_more = fetched->has_more;
@@ -929,25 +1240,25 @@ void WireServer::handle_client(int client_fd)
                     w.value(cell);
                 }
             }
-            if (!send_frame(client_fd, kRespBatchData, w.buf)) return;
+            if (!send_frame(tx, kRespBatchData, w.buf)) return;
             break;
         }
 
         case kOpCloseCursor: {
             int64_t cid_raw = 0;
             if (!r.i64(cid_raw) || r.rem() != 0) {
-                (void)send_error(client_fd, ErrorCode::InvalidArgument, "Malformed CLOSE_CURSOR frame");
+                (void)send_error(tx, ErrorCode::InvalidArgument, "Malformed CLOSE_CURSOR frame");
                 break;
             }
             const auto cid = static_cast<uint64_t>(cid_raw);
             cursors.erase(cid);
             (void)session->close_cursor(cid);
-            if (!send_frame(client_fd, kRespCursorClosed, {})) return;
+            if (!send_frame(tx, kRespCursorClosed, {})) return;
             break;
         }
 
         default:
-            (void)send_error(client_fd, ErrorCode::InvalidArgument,
+            (void)send_error(tx, ErrorCode::InvalidArgument,
                              "Unsupported opcode in native tdb serve");
             break;
         }

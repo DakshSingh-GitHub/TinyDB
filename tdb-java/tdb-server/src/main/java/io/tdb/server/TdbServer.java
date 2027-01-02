@@ -484,6 +484,8 @@ public final class TdbServer implements AutoCloseable {
                             case ProtocolMessage.QueryStreamRequest qs -> handleQueryStream(holder, qs);
                             case ProtocolMessage.FetchBatchRequest fb -> handleFetchBatch(holder, fb);
                             case ProtocolMessage.CloseCursorRequest cc -> handleCloseCursor(holder, cc.cursorId());
+                            case ProtocolMessage.SessionSetScopeRequest ss ->
+                                    handleSessionSetScope(socket, holder, ss);
                             case ProtocolMessage.CloseRequest _ ->
                                     new ProtocolMessage.UpdateOkResponse(0L, "Session closed", 0.0);
                         };
@@ -979,6 +981,42 @@ public final class TdbServer implements AutoCloseable {
         } catch (TdbNativeException e) {
             return new ProtocolMessage.ErrorResponse(
                     e.errorCode() >= 0 ? e.errorCode() : ErrorCodes.PERMISSION_DENIED, e.getMessage());
+        } catch (RuntimeException e) {
+            return new ProtocolMessage.ErrorResponse(ErrorCodes.IO_ERROR, e.getMessage());
+        } finally {
+            managed.rwLock.readLock().unlock();
+        }
+    }
+
+    private ProtocolMessage.Response handleSessionSetScope(
+            Socket socket, ClientSessionHolder holder, ProtocolMessage.SessionSetScopeRequest req) {
+        if (holder.authenticated) {
+            if (!holder.isPrivilegedParent()) {
+                return new ProtocolMessage.ErrorResponse(
+                        ErrorCodes.PERMISSION_DENIED,
+                        "Delegating session scope requires privileged parent authentication");
+            }
+        } else if (isAuthRequiredForSocket(socket)) {
+            return new ProtocolMessage.ErrorResponse(
+                    ErrorCodes.PERMISSION_DENIED,
+                    "Authentication required before setting session scope");
+        }
+        ManagedEngine managed = resolveBoundEngine(holder);
+        if (managed == null) {
+            return new ProtocolMessage.ErrorResponse(ErrorCodes.IO_ERROR, "No active database engine");
+        }
+        managed.rwLock.readLock().lock();
+        try {
+            if (managed.engine.isClosed()) {
+                return new ProtocolMessage.ErrorResponse(ErrorCodes.IO_ERROR, "Database engine is closed");
+            }
+            TdbSession session = ensureHolderSessionLocked(holder, managed);
+            session.setScopedPrincipal(req.username(), req.role(), req.allowedTablesCsv());
+            holder.downgradedToDbUser = true;
+            return new ProtocolMessage.ScopeSetResponse(req.username(), req.role());
+        } catch (TdbNativeException e) {
+            return new ProtocolMessage.ErrorResponse(
+                    e.errorCode() >= 0 ? e.errorCode() : ErrorCodes.INVALID_ARGUMENT, e.getMessage());
         } catch (RuntimeException e) {
             return new ProtocolMessage.ErrorResponse(ErrorCodes.IO_ERROR, e.getMessage());
         } finally {

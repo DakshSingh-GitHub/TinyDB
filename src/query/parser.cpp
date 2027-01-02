@@ -272,6 +272,19 @@ Result<Statement> Parser::parse_statement()
         }
         return Statement{std::move(stmt)};
     }
+    case TokenType::KW_BACKUP: {
+        advance();
+        if (auto to = expect(TokenType::KW_TO, "TO"); !to) {
+            return std::unexpected(to.error());
+        }
+        if (!check(TokenType::STRING_LITERAL)) {
+            return make_error(ErrorCode::SyntaxError,
+                              "Expected destination file path string after BACKUP TO");
+        }
+        BackupStmt stmt{};
+        stmt.dest_path = advance().text;
+        return Statement{std::move(stmt)};
+    }
     default: {
         const Token& tok = peek();
         return make_error(ErrorCode::SyntaxError,

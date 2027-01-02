@@ -503,10 +503,13 @@ void print_cli_help()
               << "  tdb [--db <path>] [--user <name>] [--password <pass>] [--exec \"<sql>\"] "
                  "[--version] [--help]\n"
               << "  tdb serve <db_path> [--host 127.0.0.1] [--port 9090] "
-                 "[--max-connections 64] [--encryption-key-env <ENV>]\n"
+                 "[--max-connections 64] [--encryption-key-env <ENV>] "
+                 "[--require-auth] [--allow-insecure-no-auth] "
+                 "[--tls-cert <pem>] [--tls-key <pem>] [--require-tls]\n"
               << "  tdb login [--url https://tdb-studio.web.app] [--token <pat>]\n"
               << "  tdb connect <db-name> [--url <url>] [--token <pat>] [--exec \"<sql>\"]\n"
-              << "  tdb proxy <db-name> [--listen 127.0.0.1:5433] [--url <url>] [--token <pat>]\n\n"
+              << "  tdb proxy <db-name> [--listen 127.0.0.1:5433] [--url <url>] [--token <pat>]\n"
+              << "  tdb backup <source_db> <dest_db> [--encryption-key-env <ENV>]\n\n"
               << "Options:\n"
               << "  --db <path>        Database file path (default: tdb.db)\n"
               << "  --user <name>      Username for authentication\n"
@@ -2626,14 +2629,61 @@ int main(int argc, char* argv[])
     if (argc >= 2 && std::string_view(argv[1]) == "proxy") {
         return run_remote_proxy(argc, argv);
     }
+    if (argc >= 2 && std::string_view(argv[1]) == "backup") {
+        if (argc < 4) {
+            std::cerr << "Usage: tdb backup <source_db> <dest_db> [--encryption-key-env <ENV>]\n";
+            return 1;
+        }
+        const std::filesystem::path src_db = argv[2];
+        const std::filesystem::path dst_db = argv[3];
+        Config db_cfg{};
+        for (int i = 4; i < argc; ++i) {
+            const std::string_view arg = argv[i];
+            if (arg == "--encryption-key-env" && i + 1 < argc) {
+                const char* env_name = argv[++i];
+                const char* env_val = std::getenv(env_name);
+                if (env_val == nullptr || env_val[0] == '\0') {
+                    std::cerr << "Error: Environment variable '" << env_name
+                              << "' is not set or empty\n";
+                    return 1;
+                }
+                db_cfg.encryption_key = env_val;
+            } else {
+                std::cerr << "Error: Unknown backup option '" << arg << "'\n";
+                return 1;
+            }
+        }
+        auto db_res = Database::open(src_db, db_cfg);
+        if (!db_res) {
+            std::cerr << "Failed to open source database ["
+                      << error_code_to_string(db_res.error().code)
+                      << "]: " << db_res.error().message << "\n";
+            return 1;
+        }
+        if (auto br = (*db_res)->backup_to(dst_db); !br) {
+            std::cerr << "Backup failed [" << error_code_to_string(br.error().code)
+                      << "]: " << br.error().message << "\n";
+            return 1;
+        }
+        std::cout << "Backup written to " << dst_db.string() << "\n";
+        return 0;
+    }
     if (argc >= 2 && std::string_view(argv[1]) == "serve") {
         if (argc < 3) {
             std::cerr << "Usage: tdb serve <db_path> [--host 127.0.0.1] [--port 9090] "
-                         "[--max-connections 64] [--encryption-key-env <ENV>]\n";
+                         "[--max-connections 64] [--encryption-key-env <ENV>] "
+                         "[--require-auth] [--allow-insecure-no-auth] "
+                         "[--tls-cert <pem>] [--tls-key <pem>] [--require-tls]\n";
             return 1;
         }
         std::filesystem::path serve_db = argv[2];
         server::WireServerConfig srv_cfg{};
+        if (const char* req_auth_env = std::getenv("TDB_REQUIRE_AUTH"); req_auth_env != nullptr) {
+            const std::string_view val = req_auth_env;
+            if (val == "1" || val == "true" || val == "TRUE" || val == "yes") {
+                srv_cfg.require_auth = true;
+            }
+        }
         Config db_cfg{};
         for (int i = 3; i < argc; ++i) {
             const std::string_view arg = argv[i];
@@ -2653,6 +2703,16 @@ int main(int argc, char* argv[])
                 }
                 db_cfg.encryption_key = env_val;
                 srv_cfg.encryption_key = env_val;
+            } else if (arg == "--require-auth") {
+                srv_cfg.require_auth = true;
+            } else if (arg == "--allow-insecure-no-auth") {
+                srv_cfg.allow_insecure_no_auth = true;
+            } else if (arg == "--tls-cert" && i + 1 < argc) {
+                srv_cfg.tls_cert_path = argv[++i];
+            } else if (arg == "--tls-key" && i + 1 < argc) {
+                srv_cfg.tls_key_path = argv[++i];
+            } else if (arg == "--require-tls") {
+                srv_cfg.require_tls = true;
             } else if (arg == "--help" || arg == "-h") {
                 print_cli_help();
                 return 0;
@@ -2682,8 +2742,15 @@ int main(int argc, char* argv[])
 #if !defined(_WIN32)
         std::signal(SIGTERM, [](int) { g_stop_requested.store(true); });
 #endif
+        const bool auth_enabled =
+            srv_cfg.require_auth ||
+            (!server::is_loopback_host(srv_cfg.host) && !srv_cfg.allow_insecure_no_auth);
+        const bool tls_enabled =
+            srv_cfg.require_tls || !srv_cfg.tls_cert_path.empty() || !srv_cfg.tls_key_path.empty();
         std::cout << "TDB native server listening on " << srv_cfg.host << ":"
-                  << wire_server.bound_port() << " (db=" << serve_db.string() << ")\n"
+                  << wire_server.bound_port() << " (db=" << serve_db.string()
+                  << ", auth=" << (auth_enabled ? "required" : "disabled")
+                  << ", tls=" << (tls_enabled ? "TLSv1.3" : "plaintext") << ")\n"
                   << std::flush;
         while (!g_stop_requested.load()) {
             std::this_thread::sleep_for(std::chrono::milliseconds(100));

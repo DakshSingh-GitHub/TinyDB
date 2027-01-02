@@ -443,5 +443,66 @@ TEST(AuthIntegration, ParentTdbUserAppliesAcrossAllDatabases)
 }
 #endif
 
+TEST(AuthIntegration, Phase10ScopedPrincipalBlocksDisallowedTablesAcrossSubqueriesCtesAndDml)
+{
+    const auto dir = std::filesystem::temp_directory_path() / "tdb_phase10_scope_test";
+    std::filesystem::create_directories(dir);
+    const auto path = dir / "scope.db";
+    std::filesystem::remove(path);
+    std::filesystem::remove(std::filesystem::path(path.string() + ".wal"));
+
+    {
+        auto db_res = Database::open(path);
+        ASSERT_TRUE(db_res.has_value()) << db_res.error().message;
+        Database& db = **db_res;
+
+        ASSERT_TRUE(db.execute("CREATE TABLE pub_t (id INT PRIMARY KEY, v INT);").has_value());
+        ASSERT_TRUE(db.execute("INSERT INTO pub_t VALUES (1, 10);").has_value());
+        ASSERT_TRUE(db.execute("CREATE TABLE sec_t (id INT PRIMARY KEY, v INT);").has_value());
+        ASSERT_TRUE(db.execute("INSERT INTO sec_t VALUES (1, 99);").has_value());
+
+        auto sess = db.create_session();
+        AuthPrincipal viewer;
+        viewer.username = "pat:test_viewer";
+        viewer.role = UserRole::Viewer;
+        viewer.allowed_tables.insert("pub_t");
+        sess->set_principal(viewer);
+
+        // Allowed SELECT
+        EXPECT_TRUE(sess->execute("SELECT * FROM pub_t;").has_value());
+
+        // Disallowed SELECTs (direct, JOIN, subquery, CTE, UNION)
+        for (const char* sql : {
+                 "SELECT * FROM sec_t;",
+                 "SELECT p.id FROM pub_t p INNER JOIN sec_t s ON p.id = s.id;",
+                 "SELECT id FROM pub_t WHERE id IN (SELECT id FROM sec_t);",
+                 "WITH c AS (SELECT id FROM sec_t) SELECT * FROM c;",
+                 "SELECT id FROM pub_t UNION SELECT id FROM sec_t;",
+                 "INSERT INTO pub_t VALUES (2, 20);",
+             }) {
+            auto r = sess->execute(sql);
+            ASSERT_FALSE(r.has_value()) << "Expected denial for: " << sql;
+            EXPECT_EQ(r.error().code, ErrorCode::PermissionDenied) << sql;
+        }
+
+        // Editor scoped to pub_t cannot reference sec_t inside UPDATE/DELETE WHERE subquery
+        AuthPrincipal editor;
+        editor.username = "pat:test_editor";
+        editor.role = UserRole::Editor;
+        editor.allowed_tables.insert("pub_t");
+        sess->set_principal(editor);
+
+        EXPECT_TRUE(sess->execute("UPDATE pub_t SET v = 20 WHERE id = 1;").has_value());
+        auto u_bad = sess->execute("UPDATE pub_t SET v = 30 WHERE id IN (SELECT id FROM sec_t);");
+        ASSERT_FALSE(u_bad.has_value());
+        EXPECT_EQ(u_bad.error().code, ErrorCode::PermissionDenied);
+        auto d_bad = sess->execute("DELETE FROM pub_t WHERE EXISTS (SELECT 1 FROM sec_t);");
+        ASSERT_FALSE(d_bad.has_value());
+        EXPECT_EQ(d_bad.error().code, ErrorCode::PermissionDenied);
+    }
+
+    std::filesystem::remove_all(dir);
+}
+
 } // namespace
 } // namespace tdb

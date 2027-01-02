@@ -644,6 +644,61 @@ class TdbServerTest {
         }
     }
 
+    @Test
+    void phase10SessionSetScopeEnforcesRoleAndAllowedTables() throws Exception {
+        Path dbPath = tempDir.resolve("scope_test.db");
+        ServerConfig cfg = new ServerConfig("127.0.0.1", 0, 16, 30_000, 30_000L);
+        try (TdbServer server = TdbServer.open(dbPath, cfg)) {
+            server.start();
+            try (RawClient client = new RawClient("127.0.0.1", server.port())) {
+                assertInstanceOf(ProtocolMessage.UpdateOkResponse.class,
+                        client.send(new ProtocolMessage.QueryRequest(
+                                "CREATE TABLE pub_t (id INT PRIMARY KEY, v VARCHAR);")));
+                assertInstanceOf(ProtocolMessage.UpdateOkResponse.class,
+                        client.send(new ProtocolMessage.QueryRequest(
+                                "INSERT INTO pub_t VALUES (1, 'ok');")));
+                assertInstanceOf(ProtocolMessage.UpdateOkResponse.class,
+                        client.send(new ProtocolMessage.QueryRequest(
+                                "CREATE TABLE priv_t (id INT PRIMARY KEY, s VARCHAR);")));
+                assertInstanceOf(ProtocolMessage.UpdateOkResponse.class,
+                        client.send(new ProtocolMessage.QueryRequest(
+                                "INSERT INTO priv_t VALUES (1, 'secret');")));
+
+                ProtocolMessage.Response scopeResp = client.send(
+                        new ProtocolMessage.SessionSetScopeRequest("pat:t1", "viewer", "pub_t"));
+                assertInstanceOf(ProtocolMessage.ScopeSetResponse.class, scopeResp);
+
+                // Allowed SELECT succeeds
+                ProtocolMessage.Response okRes = client.send(
+                        new ProtocolMessage.QueryRequest("SELECT * FROM pub_t;"));
+                assertInstanceOf(ProtocolMessage.ResultSetResponse.class, okRes);
+                assertEquals(1, ((ProtocolMessage.ResultSetResponse) okRes).rows().size());
+
+                // Disallowed table SELECT rejected with PERMISSION_DENIED
+                ProtocolMessage.Response deniedTable = client.send(
+                        new ProtocolMessage.QueryRequest("SELECT * FROM priv_t;"));
+                assertInstanceOf(ProtocolMessage.ErrorResponse.class, deniedTable);
+                assertEquals(io.tdb.protocol.ErrorCodes.PERMISSION_DENIED,
+                        ((ProtocolMessage.ErrorResponse) deniedTable).errorCode());
+
+                // Subquery referencing disallowed table rejected
+                ProtocolMessage.Response deniedSub = client.send(
+                        new ProtocolMessage.QueryRequest(
+                                "SELECT id FROM pub_t WHERE id IN (SELECT id FROM priv_t);"));
+                assertInstanceOf(ProtocolMessage.ErrorResponse.class, deniedSub);
+                assertEquals(io.tdb.protocol.ErrorCodes.PERMISSION_DENIED,
+                        ((ProtocolMessage.ErrorResponse) deniedSub).errorCode());
+
+                // Write rejected for viewer
+                ProtocolMessage.Response deniedWrite = client.send(
+                        new ProtocolMessage.QueryRequest("INSERT INTO pub_t VALUES (2, 'no');"));
+                assertInstanceOf(ProtocolMessage.ErrorResponse.class, deniedWrite);
+                assertEquals(io.tdb.protocol.ErrorCodes.PERMISSION_DENIED,
+                        ((ProtocolMessage.ErrorResponse) deniedWrite).errorCode());
+            }
+        }
+    }
+
     private static final class RawClient implements AutoCloseable {
         private final Socket socket;
         private final InputStream in;

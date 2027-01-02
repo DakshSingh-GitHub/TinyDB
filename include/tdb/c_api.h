@@ -275,6 +275,25 @@ TDB_API int32_t tdb_session_list_users_json(tdb_session_t* session,
                                                   char** out_json,
                                                   char** out_err);
 
+/*
+ * Sets session's active principal to an arbitrary role ("admin", "editor", "viewer")
+ * with an optional comma-separated table allowlist (NULL or empty = all tables).
+ * Enforced directly by the C++ AST authorizer on all subsequent queries and prepared statements.
+ */
+TDB_API int32_t tdb_session_set_scoped_principal(tdb_session_t* session,
+                                                 const char* username,
+                                                 const char* role,
+                                                 const char* allowed_tables_csv,
+                                                 char** out_err);
+
+/*
+ * Performs a consistent, checkpointed online hot backup of handle to dest_path.
+ * Returns 0 on success, non-zero on failure with optional *out_err.
+ */
+TDB_API int32_t tdb_backup_to(tdb_handle_t* handle,
+                              const char* dest_path,
+                              char** out_err);
+
 #ifdef __cplusplus
 }
 #endif

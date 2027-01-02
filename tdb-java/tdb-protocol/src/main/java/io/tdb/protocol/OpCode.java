@@ -25,6 +25,7 @@ public final class OpCode {
     public static final byte QUERY_STREAM = 0x11;
     public static final byte FETCH_BATCH = 0x12;
     public static final byte CLOSE_CURSOR = 0x13;
+    public static final byte SESSION_SET_SCOPE = 0x14;
 
     // Responses
     public static final byte PONG = (byte) 0x81;
@@ -40,6 +41,7 @@ public final class OpCode {
     public static final byte STREAM_OPENED = (byte) 0x8B;
     public static final byte BATCH_DATA = (byte) 0x8C;
     public static final byte CURSOR_CLOSED = (byte) 0x8D;
+    public static final byte SCOPE_SET = (byte) 0x8E;
     public static final byte ERROR = (byte) 0xFF;
 
     private OpCode() {

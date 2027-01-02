@@ -432,6 +432,42 @@ public final class TdbSession implements AutoCloseable {
         }
     }
 
+    public void setScopedPrincipal(String username, String role, String allowedTablesCsv) {
+        Objects.requireNonNull(username, "username must not be null");
+        Objects.requireNonNull(role, "role must not be null");
+        ensureOpenFastPath();
+
+        lock.lock();
+        try {
+            ensureOpenLocked();
+            try (Arena callArena = Arena.ofConfined()) {
+                MemorySegment userSeg = callArena.allocateFrom(username, StandardCharsets.UTF_8);
+                MemorySegment roleSeg = callArena.allocateFrom(role, StandardCharsets.UTF_8);
+                MemorySegment tablesSeg = (allowedTablesCsv == null || allowedTablesCsv.isBlank())
+                        ? MemorySegment.NULL
+                        : callArena.allocateFrom(allowedTablesCsv, StandardCharsets.UTF_8);
+                MemorySegment outErr = callArena.allocate(ValueLayout.ADDRESS);
+                outErr.set(ValueLayout.ADDRESS, 0, MemorySegment.NULL);
+
+                int rc = bindings.sessionSetScopedPrincipal(
+                        sessionHandle, userSeg, roleSeg, tablesSeg, outErr);
+                MemorySegment errPtr = outErr.get(ValueLayout.ADDRESS, 0);
+                try {
+                    if (rc != 0) {
+                        String errMsg = errPtr.equals(MemorySegment.NULL)
+                                ? "Failed to set scoped principal (status=" + rc + ")"
+                                : NativeBindings.readCString(errPtr);
+                        throw new TdbNativeException(rc - 1, errMsg);
+                    }
+                } finally {
+                    bindings.freeString(errPtr);
+                }
+            }
+        } finally {
+            lock.unlock();
+        }
+    }
+
     public String listUsersJson() {
         ensureOpenFastPath();
 

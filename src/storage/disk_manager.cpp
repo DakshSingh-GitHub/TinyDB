@@ -154,7 +154,9 @@ std::string errno_message(const std::string& prefix)
 void close_locked_handle(NativeHandle fd) noexcept
 {
     if (fd >= 0) {
+#if !defined(__EMSCRIPTEN__)
         ::flock(fd, LOCK_UN);
+#endif
         ::close(fd);
     }
 }
@@ -162,6 +164,13 @@ void close_locked_handle(NativeHandle fd) noexcept
 Result<void> lock_file_handle(NativeHandle fd, const std::filesystem::path& path, const char* label,
                               bool read_only)
 {
+#if defined(__EMSCRIPTEN__)
+    (void)fd;
+    (void)path;
+    (void)label;
+    (void)read_only;
+    return {};
+#else
     const int op = (read_only ? LOCK_SH : LOCK_EX) | LOCK_NB;
     while (::flock(fd, op) < 0) {
         if (errno == EINTR) {
@@ -176,6 +185,7 @@ Result<void> lock_file_handle(NativeHandle fd, const std::filesystem::path& path
                                         path.string()));
     }
     return {};
+#endif
 }
 
 Result<void> pwrite_all(NativeHandle fd, const std::byte* data, std::size_t size, uint64_t offset)
@@ -410,8 +420,10 @@ void DiskManager::unmap_locked() noexcept
             ::CloseHandle(mmap_handle_);
             mmap_handle_ = kInvalidHandle;
         }
-#else
+#elif !defined(__EMSCRIPTEN__)
         ::munmap(const_cast<std::byte*>(mmap_base_), mapped_bytes_);
+        (void)mmap_handle_;
+#else
         (void)mmap_handle_;
 #endif
         mmap_base_ = nullptr;
@@ -715,12 +727,14 @@ Result<std::unique_ptr<DiskManager>> DiskManager::open(const std::filesystem::pa
                     ::CloseHandle(mapping);
                 }
             }
-#else
+#elif !defined(__EMSCRIPTEN__)
             void* view = ::mmap(nullptr, map_len, PROT_READ, MAP_SHARED, db_fd, 0);
             if (view != MAP_FAILED) {
                 mmap_base = static_cast<const std::byte*>(view);
                 mapped_bytes = map_len;
             }
+#else
+            (void)map_len;
 #endif
         }
     }

@@ -85,6 +85,7 @@ TokenType lookup_keyword(const std::string& upper)
         {"PREPARED", TokenType::KW_PREPARED},
         {"VACUUM", TokenType::KW_VACUUM},
         {"ANALYZE", TokenType::KW_ANALYZE},
+        {"BACKUP", TokenType::KW_BACKUP},
         {"ISOLATION", TokenType::KW_ISOLATION},
         {"LEVEL", TokenType::KW_LEVEL},
         {"READ", TokenType::KW_READ},

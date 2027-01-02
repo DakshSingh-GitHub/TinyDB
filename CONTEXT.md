@@ -250,4 +250,24 @@ A full codebase audit across the C++23 core (`include/`, `src/`), Java 25 FFM/se
 
 ## 11. Status
 
-Phases 1–8 in [`implementation_plan.md`](./implementation_plan.md) and **Phase 9 (SQL Surface Completeness, ABI v5)** in [`CURRENT_PHASES.md`](./CURRENT_PHASES.md) are **completed** and deployed to Cloud Run service `tdb-studio` (revision `tdb-studio-00001-6sq`, live at `https://tdb-studio.web.app`). Legacy `tinydb-studio` (`tinydb-studio-00029-7g4` / `https://tinydb-net.web.app`) remains running intact during migration.
+Phases 1–8 in [`implementation_plan.md`](./implementation_plan.md), **Phase 9 (SQL Surface Completeness, ABI v5)**, **Phase 9.5 (Remote Cloud Access & Ecosystem)**, and **Phase 10 (Security Parity, Engine RBAC, FTS5-Lite, Durability Benchmarks, Fuzzing, Hot Backup & WASM)** are **completed**.
+
+---
+
+## 12. Completed Work — Phase 9.5: Remote Cloud Access & Python SDK (`tdb-client 1.1.0`)
+
+- **PATs & SQL-over-HTTPS (`tdb-net/`):** Scoped SHA-256-hashed PAT store (`src/lib/pat-auth.ts`), `/api/tokens` + `/settings/tokens`, and `/api/v1/{health,databases,schema,query,session/close}`.
+- **Remote CLI & Local PG Proxy:** `src/cli/remote_client.cpp`, `src/cli/pg_proxy.cpp`, `tdb login`, `tdb connect`, `/connect-remote`, `/disconnect-remote`, and `tdb proxy --listen 127.0.0.1:5433`.
+- **Python PEP 249 SDK (`sdk/python/tdb-client/`):** Released `tdb-client 1.1.0` supporting both local `.db` files via C ABI v5 (`open_local`) and remote HTTPS/PAT connections with zero runtime dependencies.
+- **`pg_catalog` Emulation (`tdb-java/`):** `PgCatalogEmulator.java` integrated with `PgWireServer.java` for DBeaver, DataGrip, `psql`, and `psycopg`.
+
+---
+
+## 13. Completed Work — Phase 10: Security Parity, Engine RBAC, FTS5-Lite, Benchmarks, Fuzzing, Backup & WASM
+
+- **10.1 Native `tdb serve` Security Parity:** Added `AUTH` (`0x05`), `DB_USER_UPSERT` (`0x0A`), `DB_USER_SWITCH` (`0x0B`), `DB_USER_LIST` (`0x0C`), `is_loopback_host()`, fail-closed `--require-auth` / `--allow-insecure-no-auth`, optional `-DTDB_ENABLE_TLS=ON` OpenSSL TLS 1.3 (`include/tdb/server/wire_server.hpp`, `src/server/wire_server.cpp`, `main.cpp`, `CMakeLists.txt`).
+- **10.2 Engine-Enforced PAT RBAC & `allowedTables`:** Added additive `tdb_session_set_scoped_principal` (`include/tdb/c_api.h`, `src/c_api.cpp`), recursive DML subquery checks in `src/common/auth.cpp`, opcode `SESSION_SET_SCOPE` (`0x14` → `0x8E`) across Java FFM/protocol/server and `tdb-net/src/lib/tdb-wire.ts` + `v1-session.ts`, HTTP `403` mapping in `/api/v1/query`, and `Allowed Tables` UI in `tdb-net/src/app/settings/tokens/page.tsx`.
+- **10.3 FTS5-Lite:** Upgraded `include/tdb/index/fts_index.hpp` and `src/index/fts_index.cpp` with Porter-lite stemming, English stop words, `prefix*`, `"phrase"`, `-negation`/`NOT`, and per-query cached real corpus BM25 DF/N in `src/query/executor.cpp`; added `tests/unit/fts_test.cpp` and `Phase10FtsStemmingPhrasePrefixNegationAndRealBm25`.
+- **10.4 Durability Benchmarks & Fuzz/Crash Suite:** Upgraded `benchmarks/bench_main.cpp` with `--fast`, `--durable`, `--all`, `--json` (measuring single-row durable `35,680/s`, batched durable `298,842/s`, 8T group commit `65,421/s` @ linger=0us / `7,789/s` @ linger=500us, AES-256-GCM inserts `15,377/s`, warm PK lookups `329,176/s`, durable encrypted commits `4,536/s`). Added `tests/recovery/fuzz_crash_test.cpp` (500-op deterministic SQL model checker + 20 plain/encrypted torn-tail WAL crash recovery cases).
+- **10.5 Online Hot Backup & Experimental WASM:** Added `Database::backup_to()`, `BACKUP TO '<path>';` (`KW_BACKUP`, `BackupStmt`), `tdb_backup_to()`, `tdb backup` CLI, `#if !defined(__EMSCRIPTEN__)` guards in `src/storage/disk_manager.cpp`, `-DTDB_BUILD_WASM=ON` in `CMakeLists.txt`, and `docs/wasm.md`.
+- **10.6 Documentation Refresh:** Updated `USP.md`, `CONTEXT.md`, `upcoming/ROADMAP_TO_10.md`, and `docs/tdb.1`.

@@ -7,6 +7,7 @@
 #include <mutex>
 #include <set>
 #include <string>
+#include <string_view>
 #include <thread>
 
 #include "tdb/common/status.hpp"
@@ -20,7 +21,14 @@ struct WireServerConfig {
     std::size_t max_connections{64};
     uint32_t socket_timeout_ms{30000};
     std::string encryption_key{};
+    bool require_auth{false};
+    bool allow_insecure_no_auth{false};
+    bool require_tls{false};
+    std::string tls_cert_path{};
+    std::string tls_key_path{};
 };
+
+[[nodiscard]] bool is_loopback_host(std::string_view host) noexcept;
 
 /**
  * Single-binary native C++23 TCP server speaking the exact 7-byte TDB Binary Wire Protocol v1
@@ -54,6 +62,8 @@ private:
     std::atomic<uint16_t> bound_port_{0};
     std::atomic<std::size_t> active_connections_{0};
     int listen_fd_{-1};
+    [[maybe_unused]] void* ssl_ctx_{nullptr};
+    bool effective_require_auth_{false};
     std::mutex clients_mutex_;
     std::set<int> client_fds_;
     std::thread accept_thread_;

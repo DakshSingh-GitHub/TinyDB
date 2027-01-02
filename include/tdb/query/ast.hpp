@@ -342,6 +342,9 @@ struct VacuumStmt {
 struct AnalyzeStmt {
     std::optional<std::string> table_name;
 };
+struct BackupStmt {
+    std::string dest_path;
+};
 
 using Statement =
     std::variant<CreateTableStmt, DropTableStmt, DropIndexStmt, AlterTableStmt, CreateIndexStmt,
@@ -349,6 +352,6 @@ using Statement =
                  SelectStmt, UpdateStmt, DeleteStmt, BeginStmt, CommitStmt, RollbackStmt,
                  SavepointStmt, ReleaseSavepointStmt, RollbackToSavepointStmt,
                  PrepareTransactionStmt, CommitPreparedStmt, RollbackPreparedStmt,
-                 SetIsolationLevelStmt, VacuumStmt, AnalyzeStmt>;
+                 SetIsolationLevelStmt, VacuumStmt, AnalyzeStmt, BackupStmt>;
 
 } // namespace tdb::query

@@ -43,6 +43,7 @@ function ApiTokensContent({ session }: { session: ClientSessionState }) {
   const [name, setName] = useState("");
   const [dbScope, setDbScope] = useState("*");
   const [role, setRole] = useState<PatRole>("editor");
+  const [allowedTablesInput, setAllowedTablesInput] = useState("");
   const [expiryDays, setExpiryDays] = useState<string>("30");
 
   const [createdToken, setCreatedToken] = useState<{
@@ -117,6 +118,13 @@ function ApiTokensContent({ session }: { session: ClientSessionState }) {
     setError(null);
     try {
       const parsedDays = expiryDays === "never" ? null : Number(expiryDays);
+      const parsedTables =
+        role === "admin"
+          ? []
+          : allowedTablesInput
+              .split(",")
+              .map((s) => s.trim())
+              .filter(Boolean);
       const res = await fetch("/api/tokens", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -124,6 +132,7 @@ function ApiTokensContent({ session }: { session: ClientSessionState }) {
           name: trimmed,
           dbScope,
           role,
+          allowedTables: parsedTables,
           expiresInDays: parsedDays,
         }),
       });
@@ -139,6 +148,7 @@ function ApiTokensContent({ session }: { session: ClientSessionState }) {
       }
       setCreatedToken({ rawToken: data.rawToken, record: data.token });
       setName("");
+      setAllowedTablesInput("");
       await loadData();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to create token.");
@@ -346,6 +356,21 @@ function ApiTokensContent({ session }: { session: ClientSessionState }) {
               <option value="never">Never</option>
             </select>
           </label>
+
+          {role !== "admin" && (
+            <label className="space-y-1 text-[11.5px] sm:col-span-2">
+              <span style={{ color: "var(--text-secondary)" }}>
+                Allowed Tables (comma-separated, blank = all)
+              </span>
+              <input
+                type="text"
+                value={allowedTablesInput}
+                onChange={(e) => setAllowedTablesInput(e.target.value)}
+                placeholder="e.g. users, orders"
+                className="tdb-input h-[32px] w-full px-2.5 text-[12px]"
+              />
+            </label>
+          )}
         </div>
 
         <div className="flex justify-end pt-1">
@@ -403,6 +428,7 @@ function ApiTokensContent({ session }: { session: ClientSessionState }) {
                   <th className="px-3 py-2 font-medium">Prefix</th>
                   <th className="px-3 py-2 font-medium">Scope</th>
                   <th className="px-3 py-2 font-medium">Role</th>
+                  <th className="px-3 py-2 font-medium">Tables</th>
                   <th className="px-3 py-2 font-medium">Created</th>
                   <th className="px-3 py-2 font-medium">Expires</th>
                   <th className="px-4 py-2 text-right font-medium">Action</th>
@@ -422,6 +448,11 @@ function ApiTokensContent({ session }: { session: ClientSessionState }) {
                       {tok.dbScope === "*" ? "All (*)" : tok.dbScope}
                     </td>
                     <td className="px-3 py-2.5 font-mono text-[11px]">{tok.role}</td>
+                    <td className="px-3 py-2.5 font-mono text-[11px]" style={{ color: "var(--text-secondary)" }}>
+                      {tok.allowedTables && tok.allowedTables.length > 0
+                        ? tok.allowedTables.join(", ")
+                        : "All"}
+                    </td>
                     <td className="px-3 py-2.5 text-[11.5px]" style={{ color: "var(--text-secondary)" }}>
                       {formatDateShort(tok.createdAt)}
                     </td>

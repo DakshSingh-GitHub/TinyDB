@@ -45,6 +45,7 @@ public final class ProtocolCodec {
             case ProtocolMessage.QueryStreamRequest req -> encodeQueryStream(req);
             case ProtocolMessage.FetchBatchRequest req -> encodeFetchBatch(req);
             case ProtocolMessage.CloseCursorRequest req -> encodeLongPayload(OpCode.CLOSE_CURSOR, req.cursorId());
+            case ProtocolMessage.SessionSetScopeRequest req -> encodeSessionSetScope(req);
             case ProtocolMessage.PongResponse _ -> new Frame(OpCode.PONG, EMPTY);
             case ProtocolMessage.ResultSetResponse rs -> encodeResultSet(rs);
             case ProtocolMessage.UpdateOkResponse upd -> encodeUpdateOk(upd);
@@ -58,6 +59,7 @@ public final class ProtocolCodec {
             case ProtocolMessage.StreamOpenedResponse so -> encodeStreamOpened(so);
             case ProtocolMessage.BatchDataResponse bd -> encodeBatchData(bd);
             case ProtocolMessage.CursorClosedResponse _ -> new Frame(OpCode.CURSOR_CLOSED, EMPTY);
+            case ProtocolMessage.ScopeSetResponse ss -> encodeScopeSet(ss);
             case ProtocolMessage.ErrorResponse err -> encodeError(err);
         };
     }
@@ -100,6 +102,7 @@ public final class ProtocolCodec {
             case OpCode.QUERY_STREAM -> decodeQueryStream(payload);
             case OpCode.FETCH_BATCH -> decodeFetchBatch(payload);
             case OpCode.CLOSE_CURSOR -> new ProtocolMessage.CloseCursorRequest(decodeLongPayload(payload, "CLOSE_CURSOR"));
+            case OpCode.SESSION_SET_SCOPE -> decodeSessionSetScope(payload);
             default -> throw new ProtocolException(
                     "Unexpected request OpCode: 0x" + Integer.toHexString(Byte.toUnsignedInt(frame.opCode())));
         };
@@ -131,6 +134,7 @@ public final class ProtocolCodec {
                 requireEmptyPayload(payload, "CURSOR_CLOSED");
                 yield ProtocolMessage.CursorClosedResponse.INSTANCE;
             }
+            case OpCode.SCOPE_SET -> decodeScopeSet(payload);
             case OpCode.ERROR -> decodeError(payload);
             default -> throw new ProtocolException(
                     "Unexpected response OpCode: 0x" + Integer.toHexString(Byte.toUnsignedInt(frame.opCode())));
@@ -956,5 +960,58 @@ public final class ProtocolCodec {
         }
         ensureFullyConsumed(buf, "BATCH_DATA");
         return new ProtocolMessage.BatchDataResponse(hasMore, rows);
+    }
+
+    private static Frame encodeSessionSetScope(ProtocolMessage.SessionSetScopeRequest req) throws ProtocolException {
+        try {
+            ByteArrayOutputStream baos = new ByteArrayOutputStream(96);
+            DataOutputStream dos = new DataOutputStream(baos);
+            writeString(dos, req.username());
+            writeString(dos, req.role());
+            writeString(dos, req.allowedTablesCsv());
+            dos.flush();
+            byte[] bytes = baos.toByteArray();
+            checkPayloadSize(bytes.length);
+            return new Frame(OpCode.SESSION_SET_SCOPE, bytes);
+        } catch (ProtocolException e) {
+            throw e;
+        } catch (IOException e) {
+            throw new ProtocolException("Failed to encode SESSION_SET_SCOPE", e);
+        }
+    }
+
+    private static ProtocolMessage.SessionSetScopeRequest decodeSessionSetScope(byte[] payload)
+            throws ProtocolException {
+        ByteBuffer buf = ByteBuffer.wrap(payload);
+        String username = readString(buf);
+        String role = readString(buf);
+        String allowedTablesCsv = readString(buf);
+        ensureFullyConsumed(buf, "SESSION_SET_SCOPE");
+        return new ProtocolMessage.SessionSetScopeRequest(username, role, allowedTablesCsv);
+    }
+
+    private static Frame encodeScopeSet(ProtocolMessage.ScopeSetResponse resp) throws ProtocolException {
+        try {
+            ByteArrayOutputStream baos = new ByteArrayOutputStream(64);
+            DataOutputStream dos = new DataOutputStream(baos);
+            writeString(dos, resp.username());
+            writeString(dos, resp.role());
+            dos.flush();
+            byte[] bytes = baos.toByteArray();
+            checkPayloadSize(bytes.length);
+            return new Frame(OpCode.SCOPE_SET, bytes);
+        } catch (ProtocolException e) {
+            throw e;
+        } catch (IOException e) {
+            throw new ProtocolException("Failed to encode SCOPE_SET", e);
+        }
+    }
+
+    private static ProtocolMessage.ScopeSetResponse decodeScopeSet(byte[] payload) throws ProtocolException {
+        ByteBuffer buf = ByteBuffer.wrap(payload);
+        String username = readString(buf);
+        String role = readString(buf);
+        ensureFullyConsumed(buf, "SCOPE_SET");
+        return new ProtocolMessage.ScopeSetResponse(username, role);
     }
 }

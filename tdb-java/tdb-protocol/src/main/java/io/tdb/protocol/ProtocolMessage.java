@@ -14,14 +14,16 @@ public sealed interface ProtocolMessage permits
             AuthRequest, ListFolderRequest, OpenDbRequest, SaveAsRequest, SchemaInfoRequest,
             DbUserUpsertRequest, DbUserSwitchRequest, DbUserListRequest, ParentUserCreateRequest,
             PrepareStmtRequest, ExecPreparedRequest, CloseStmtRequest,
-            QueryStreamRequest, FetchBatchRequest, CloseCursorRequest {
+            QueryStreamRequest, FetchBatchRequest, CloseCursorRequest,
+            SessionSetScopeRequest {
     }
 
     sealed interface Response extends ProtocolMessage permits
             PongResponse, ResultSetResponse, UpdateOkResponse, ErrorResponse,
             AuthOkResponse, FolderListResponse, DbOpenedResponse, SchemaInfoResponse,
             DbUsersResponse, StmtPreparedResponse, StmtClosedResponse,
-            StreamOpenedResponse, BatchDataResponse, CursorClosedResponse {
+            StreamOpenedResponse, BatchDataResponse, CursorClosedResponse,
+            ScopeSetResponse {
     }
 
     record PingRequest() implements Request {
@@ -93,6 +95,28 @@ public sealed interface ProtocolMessage permits
 
     record CursorClosedResponse() implements Response {
         public static final CursorClosedResponse INSTANCE = new CursorClosedResponse();
+    }
+
+    record SessionSetScopeRequest(
+            String username,
+            String role,
+            String allowedTablesCsv
+    ) implements Request {
+        public SessionSetScopeRequest {
+            Objects.requireNonNull(username, "username must not be null");
+            Objects.requireNonNull(role, "role must not be null");
+            allowedTablesCsv = Objects.requireNonNullElse(allowedTablesCsv, "");
+        }
+    }
+
+    record ScopeSetResponse(
+            String username,
+            String role
+    ) implements Response {
+        public ScopeSetResponse {
+            Objects.requireNonNull(username, "username must not be null");
+            Objects.requireNonNull(role, "role must not be null");
+        }
     }
 
     record CheckpointRequest() implements Request {

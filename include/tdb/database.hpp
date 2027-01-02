@@ -169,6 +169,7 @@ public:
     [[nodiscard]] Result<QueryResult> execute(std::string_view sql);
     [[nodiscard]] Result<std::string> explain(std::string_view sql) const;
     [[nodiscard]] Result<void> checkpoint();
+    [[nodiscard]] Result<void> backup_to(const std::filesystem::path& dest_path);
 
     void start_vacuum_worker(
         std::chrono::milliseconds interval = std::chrono::milliseconds(500));

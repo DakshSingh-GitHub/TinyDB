@@ -99,6 +99,7 @@ final class NativeBindings {
     private final MethodHandle sessionUpsertUserHandle;
     private final MethodHandle sessionAuthenticateHandle;
     private final MethodHandle sessionSetParentPrincipalHandle;
+    private final MethodHandle sessionSetScopedPrincipalHandle;
     private final MethodHandle sessionListUsersJsonHandle;
     private final MethodHandle sessionPrepareHandle;
     private final MethodHandle sessionExecPreparedHandle;
@@ -169,6 +170,12 @@ final class NativeBindings {
                         ValueLayout.JAVA_INT,
                         ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS,
                         ValueLayout.ADDRESS)))
+                .orElse(null);
+        this.sessionSetScopedPrincipalHandle = lookup.find("tdb_session_set_scoped_principal")
+                .map(sym -> linker.downcallHandle(sym, FunctionDescriptor.of(
+                        ValueLayout.JAVA_INT,
+                        ValueLayout.ADDRESS, ValueLayout.ADDRESS, ValueLayout.ADDRESS,
+                        ValueLayout.ADDRESS, ValueLayout.ADDRESS)))
                 .orElse(null);
         this.sessionListUsersJsonHandle = lookup.find("tdb_session_list_users_json")
                 .map(sym -> linker.downcallHandle(sym, FunctionDescriptor.of(
@@ -474,6 +481,19 @@ final class NativeBindings {
                     session, username, role, outErr);
         } catch (Throwable t) {
             throw new TdbNativeException("Failed to invoke tdb_session_set_parent_principal", t);
+        }
+    }
+
+    int sessionSetScopedPrincipal(MemorySegment session, MemorySegment username, MemorySegment role,
+                                  MemorySegment allowedTablesCsv, MemorySegment outErr) {
+        if (sessionSetScopedPrincipalHandle == null) {
+            throw new UnsupportedOperationException("tdb_session_set_scoped_principal symbol not available");
+        }
+        try {
+            return (int) sessionSetScopedPrincipalHandle.invokeExact(
+                    session, username, role, allowedTablesCsv, outErr);
+        } catch (Throwable t) {
+            throw new TdbNativeException("Failed to invoke tdb_session_set_scoped_principal", t);
         }
     }
 

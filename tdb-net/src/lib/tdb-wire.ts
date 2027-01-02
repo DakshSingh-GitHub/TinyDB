@@ -35,6 +35,7 @@ export const OpCode = {
   QUERY_STREAM: 0x11,
   FETCH_BATCH: 0x12,
   CLOSE_CURSOR: 0x13,
+  SESSION_SET_SCOPE: 0x14,
 
   // Responses
   PONG: 0x81,
@@ -50,6 +51,7 @@ export const OpCode = {
   STREAM_OPENED: 0x8b,
   BATCH_DATA: 0x8c,
   CURSOR_CLOSED: 0x8d,
+  SCOPE_SET: 0x8e,
   ERROR: 0xff,
 } as const;
 
@@ -111,6 +113,11 @@ export type WireResponse =
     }
   | {
       type: "CURSOR_CLOSED";
+    }
+  | {
+      type: "SCOPE_SET";
+      username: string;
+      role: string;
     }
   | {
       type: "ERROR";
@@ -224,6 +231,21 @@ export function buildDbUserSwitchFrame(
 
 export function buildDbUserListFrame(): Buffer {
   return encodeFrame(OpCode.DB_USER_LIST);
+}
+
+export function buildSessionSetScopeFrame(
+  username: string,
+  role: string,
+  allowedTablesCsv = ""
+): Buffer {
+  return encodeFrame(
+    OpCode.SESSION_SET_SCOPE,
+    Buffer.concat([
+      encodeString(username),
+      encodeString(role),
+      encodeString(allowedTablesCsv),
+    ])
+  );
 }
 
 export function buildParentUserCreateFrame(
@@ -707,6 +729,12 @@ export function decodeResponseFrame(opCode: number, payload: Buffer): WireRespon
     case OpCode.CURSOR_CLOSED: {
       reader.ensureConsumed("CURSOR_CLOSED");
       return { type: "CURSOR_CLOSED" };
+    }
+    case OpCode.SCOPE_SET: {
+      const username = reader.readString();
+      const role = reader.readString();
+      reader.ensureConsumed("SCOPE_SET");
+      return { type: "SCOPE_SET", username, role };
     }
     case OpCode.ERROR: {
       const errorCode = reader.readInt32();

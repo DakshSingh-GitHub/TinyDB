@@ -7,6 +7,7 @@ add_executable(tdb_unit_tests
     unit/concurrency_mvcc_test.cpp
     unit/disk_manager_test.cpp
     unit/executor_test.cpp
+    unit/fts_test.cpp
     unit/optimizer_test.cpp
     unit/parser_test.cpp
     unit/remote_cli_test.cpp
@@ -48,6 +49,7 @@ tdb_enable_sanitizers(tdb_integration_tests)
 gtest_discover_tests(tdb_integration_tests)
 
 add_executable(tdb_recovery_tests
+    recovery/fuzz_crash_test.cpp
     recovery/recovery_test.cpp
 )
 
